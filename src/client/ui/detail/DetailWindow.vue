@@ -14,9 +14,9 @@
 
   import { computed, ref } from 'vue';
 
-  import { ItemImage } from '@/shared_ui/components';
   import UDraggableModal from '@/shared_ui/components/UDraggableModal.vue';
 
+  import ItemImage from '../../ui/ItemImage.vue';
   import { MODAL_BUTTON_LABELS } from '../actor/constants';
   import SourceBadge from '../actor/SourceBadge.vue';
   import { WindowHeaderButton } from '../window';

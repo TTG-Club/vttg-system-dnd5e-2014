@@ -3,12 +3,12 @@
 
   import { computed } from 'vue';
 
-  import { ItemImage } from '@/shared_ui/components';
-  import { useItemImageUrl } from '@/shared_ui/composables';
   import { formatItemCost, ITEM_TYPE_ICONS } from '@vtt/shared/system/dnd.js';
 
+  import { useItemImageUrl } from '../../composables/hostItemImage';
   import { useContextMenu } from '../../composables/useContextMenu';
   import { useListRowClass } from '../../composables/useListRowClass';
+  import ItemImage from '../../ui/ItemImage.vue';
   import { GAME_ITEM_MIME, WEIGHT_UNIT_LABEL } from './constants';
   import ContextMenuOverlay from './ContextMenuOverlay.vue';
   import EntityRowBody from './EntityRowBody.vue';

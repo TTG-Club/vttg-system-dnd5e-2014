@@ -8,7 +8,6 @@
 
   import { computed } from 'vue';
 
-  import { ItemImage } from '@/shared_ui/components';
   import {
     canTogglePrepared,
     CANTRIP_SPELL_LEVEL,
@@ -17,6 +16,7 @@
     SPELL_ICON,
   } from '@vtt/shared/system/dnd.js';
 
+  import ItemImage from '../../ui/ItemImage.vue';
   import {
     SHEET_ROW_ARIA_LABELS,
     SPELL_BADGE_HINTS,

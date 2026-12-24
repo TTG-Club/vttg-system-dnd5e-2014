@@ -3,8 +3,6 @@
 
   import { computed } from 'vue';
 
-  import { ItemImage } from '@/shared_ui/components';
-  import { useItemImageUrl } from '@/shared_ui/composables';
   import {
     describeWeaponDamageDisplay,
     formatItemCost,
@@ -16,8 +14,10 @@
     formatDamageTileFormula,
     resolveDamageStatIcon,
   } from '../../composables/damageTypeChoice';
+  import { useItemImageUrl } from '../../composables/hostItemImage';
   import { useContextMenu } from '../../composables/useContextMenu';
   import { useListRowClass } from '../../composables/useListRowClass';
+  import ItemImage from '../../ui/ItemImage.vue';
   import {
     GAME_ITEM_MIME,
     SHEET_ROW_TOOLTIP_LINE_BREAK,

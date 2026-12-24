@@ -11,9 +11,9 @@
 
   import { computed } from 'vue';
 
-  import { ItemImage } from '@/shared_ui/components';
   import { SPELL_USES_RECOVERY_LABELS } from '@vtt/shared/system/dnd.js';
 
+  import ItemImage from '../../ui/ItemImage.vue';
   import {
     SHEET_ROW_ARIA_LABELS,
     SPELL_BADGE_HINTS,

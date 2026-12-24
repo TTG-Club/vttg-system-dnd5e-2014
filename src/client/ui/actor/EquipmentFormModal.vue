@@ -7,11 +7,14 @@
 
   import { computed, ref } from 'vue';
 
-  import { ItemImageField } from '@/shared_ui/components';
   import RichTextEditor from '@/shared_ui/components/RichTextEditor.vue';
   import { useModalManager } from '@/shared_ui/composables/useModalManager';
   import { getEquipmentCategoryIcon } from '@vtt/shared/system/dnd.js';
 
+  import {
+    HostItemImageField,
+    isItemImageSupported,
+  } from '../../composables/hostItemImage';
   import { createItemFormCloseHandler } from '../../composables/itemFormClose';
   import { useEquipmentForm } from '../../composables/useEquipmentForm';
   import {
@@ -263,7 +266,8 @@
                 </div>
 
                 <!-- Своя картинка вместо значка -->
-                <ItemImageField
+                <HostItemImageField
+                  v-if="isItemImageSupported"
                   v-model="image"
                   :icon="equipmentIcon"
                   :name="name"

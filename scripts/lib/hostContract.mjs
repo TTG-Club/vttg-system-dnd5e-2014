@@ -37,10 +37,11 @@ import { HOST_SHARED_PACKAGE } from './serverBuildOptions.mjs';
  * трата предмета из хранилища игроком (`itemStorageService.consumeItem`):
  * выстрел стрелой из колчана, контракт VTTG 1.0.134. 2.10.0 — своя картинка
  * предметов (`ItemImage`, `ItemImageField`, `useItemImageUrl`), контракт VTTG
- * 1.0.161. Поднимать
+ * 1.0.161: её система берёт, только если приложение её отдаёт
+ * (`composables/hostItemImage.ts`), поэтому версию не поднимает. Поднимать
  * вместе с `minimum`, когда новая версия ядра меняет контракт.
  */
-export const HOST_CONTRACT_VERSION = '2.10.0';
+export const HOST_CONTRACT_VERSION = '2.9.0';
 
 /** Манифест контракта в соседнем чекауте приложения (относительно корня). */
 const HOST_CONTRACT_MANIFEST = '../vttg/packages/shared/host-contract.json';

@@ -6,9 +6,7 @@
   import { computed, ref } from 'vue';
 
   import { startHotbarDrag } from '@/core/utils/hotbarDrag';
-  import { ItemImage } from '@/shared_ui/components';
   import FieldGroupReset from '@/shared_ui/components/FieldGroupReset.vue';
-  import { useItemImageUrl } from '@/shared_ui/composables';
   import {
     isSpell,
     resolveHotbarIcon,
@@ -16,6 +14,8 @@
     SPELL_USES_RECOVERY_LABELS,
   } from '@vtt/shared/system/dnd.js';
 
+  import { useItemImageUrl } from '../../composables/hostItemImage';
+  import ItemImage from '../../ui/ItemImage.vue';
   import {
     SHEET_ROW_MENU_LABELS,
     SPELL_BADGE_LABELS,
