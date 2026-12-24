@@ -12,6 +12,8 @@
  * `{ type, url, data }`, дерево разделов и словарь источников. Раскладка повторяет
  * ту, что VTTG пишет для скачиваемых паков: папка раздела — поле `section` записи
  * (или её `type`), файл — `<id>.json`, у каждого листа дерева — `section.json`.
+ * Поля, которые сайт и система понимают по-разному, переводит
+ * `scripts/lib/compendiumFixes.mjs`.
  *
  * Использование:
  *
@@ -27,6 +29,8 @@ import {
 } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+
+import { fixCompendiumRecord } from './lib/compendiumFixes.mjs';
 
 const ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 
@@ -232,7 +236,7 @@ for (const change of changes.upserts) {
 
   writeJsonFile(
     path.join(COMPENDIUM_DIR, folder, `${sanitizePathSegment(data.id)}.json`),
-    data,
+    fixCompendiumRecord(data),
   );
 
   counts.set(folder, (counts.get(folder) ?? 0) + 1);
