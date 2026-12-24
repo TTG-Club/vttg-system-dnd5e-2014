@@ -2,7 +2,8 @@
  * Урон атак существ из текста описания.
  *
  * Выгрузка сайта разбирает урон только в виде «7 (1к8 + 3) рубящего урона» и
- * лишь первую его часть. Запись «Рубящий урон 7 (1к8 + 3)», урон без кубиков
+ * лишь первую его часть, а урон с условием из следующих фраз добавляет к каждому
+ * попаданию. Запись «Рубящий урон 7 (1к8 + 3)», урон без кубиков
  * («1 колющего урона») и часть после «плюс» в неё не попадают, и атака на листе
  * наносит меньше положенного или не наносит ничего.
  *
@@ -63,9 +64,20 @@ const PART_PATTERNS = [
 /** Связка со следующей частью, которая наносится вместе с первой */
 const JOINER_PATTERN = /^,? (?:плюс|и|а также|\+) /i;
 
-/** Условие после части: она наносится не каждым попаданием */
+/**
+ * Вариант «или» между первой частью и «плюс»: «или 6 (1к10 + 1) рубящего урона,
+ * если используется двумя руками, плюс …». Часть после «плюс» наносится при
+ * любом варианте. Сюда же пояснение в скобках: «(колющего в облике паука) плюс».
+ */
+const ALTERNATIVE_PATTERN =
+  /^(?:,? (?:или|либо)(?!\p{L})[^.]*?| \([^)]*\))(?=,? плюс )/iu;
+
+/**
+ * Условие после части: она наносится не каждым попаданием. «При увеличенном
+ * размере» условием не считается — оно относится к варианту «или» перед ней.
+ */
 const CONDITION_PATTERN =
-  /^,? (?:если|когда|при|или|в начале|в конце)(?!\p{L})/iu;
+  /^,? (?:если|когда|при(?! увеличенном)|в начале|в конце)(?!\p{L})/iu;
 
 /** Урон одного из обликов: «1 колющего урона, если в форме ворона» */
 const FORM_CONDITION_PATTERN = /^,? если в (?:форме|облике)(?!\p{L})/iu;
@@ -168,53 +180,54 @@ export function parseAttackDamage(description) {
 
     parts.push(current.part);
 
-    const joiner = JOINER_PATTERN.exec(current.rest);
+    const rest =
+      parts.length === 1
+        ? current.rest.replace(ALTERNATIVE_PATTERN, '')
+        : current.rest;
 
-    current = joiner
-      ? readDamagePart(current.rest.slice(joiner[0].length))
-      : undefined;
+    const joiner = JOINER_PATTERN.exec(rest);
+
+    current = joiner ? readDamagePart(rest.slice(joiner[0].length)) : undefined;
   }
 
   return parts;
 }
 
 /**
- * Проверяет, что сайт уже прочитал из текста не меньше: та же первая часть и
- * частей не меньше. Лишние части сайта — урон с условием — остаются как есть.
+ * Сравнивает части урона по порядку, формуле и типу.
  *
  * @param known - части урона сайта
  * @param parsed - части урона из текста
- * @returns true — текст ничего не добавит
+ * @returns true — урон одинаковый
  */
-function isDamageKnown(known, parsed) {
-  if (known.length < parsed.length) {
-    return false;
-  }
-
-  const compared = known.length === parsed.length ? parsed : parsed.slice(0, 1);
-
-  return compared.every(
-    (part, index) =>
-      part.formula === known[index].formula && part.type === known[index].type,
+function isSameDamage(known, parsed) {
+  return (
+    known.length === parsed.length
+    && parsed.every(
+      (part, index) =>
+        part.formula === known[index].formula
+        && part.type === known[index].type,
+    )
   );
 }
 
 /**
- * Дополняет урон атаки разобранным из текста. Текст главнее данных сайта, когда
- * тот потерял часть урона или приписал ей чужой тип: из «Колющий урон 8
- * (1к10 + 3) плюс урон огнём 3 (1к6)» сайт делает один урон огнём 1к10 + 3.
+ * Приводит урон атаки к её описанию. Текст главнее данных сайта: сайт теряет
+ * части урона, приписывает им чужой тип (из «Колющий урон 8 (1к10 + 3) плюс урон
+ * огнём 3 (1к6)» делает один урон огнём 1к10 + 3) и добавляет к каждому
+ * попаданию урон с условием — за разбег, преимущество или захват в начале хода.
  *
  * @param action - действие существа
- * @returns действие с уроном либо то же действие, если добавить нечего
+ * @returns действие с уроном либо то же действие, если менять нечего
  */
-function fillAttackDamage(action) {
+function fixAttackDamage(action) {
   if (action.attackBonus === undefined || !Array.isArray(action.description)) {
     return action;
   }
 
   const parsed = parseAttackDamage(action.description);
 
-  if (parsed.length === 0 || isDamageKnown(action.damageParts ?? [], parsed)) {
+  if (parsed.length === 0 || isSameDamage(action.damageParts ?? [], parsed)) {
     return action;
   }
 
@@ -222,13 +235,13 @@ function fillAttackDamage(action) {
 }
 
 /**
- * Дополняет урон атак во всех разделах листа существа. Исходная запись не
+ * Приводит урон атак к описаниям во всех разделах листа существа. Исходная запись не
  * меняется.
  *
  * @param record - запись существа
- * @returns запись с уроном либо та же запись, если дополнять нечего
+ * @returns запись с уроном либо та же запись, если менять нечего
  */
-export function fillCreatureAttackDamage(record) {
+export function fixCreatureAttackDamage(record) {
   const changedSections = {};
 
   for (const section of ACTION_SECTIONS) {
@@ -236,12 +249,12 @@ export function fillCreatureAttackDamage(record) {
     const actions = Array.isArray(value) ? value : value?.actions;
 
     if (Array.isArray(actions)) {
-      const filled = actions.map(fillAttackDamage);
+      const fixed = actions.map(fixAttackDamage);
 
-      if (filled.some((action, index) => action !== actions[index])) {
+      if (fixed.some((action, index) => action !== actions[index])) {
         changedSections[section] = Array.isArray(value)
-          ? filled
-          : { ...value, actions: filled };
+          ? fixed
+          : { ...value, actions: fixed };
       }
     }
   }

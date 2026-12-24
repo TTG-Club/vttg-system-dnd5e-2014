@@ -14,7 +14,7 @@
  * `creatureAttackDamage.mjs`.
  */
 
-import { fillCreatureAttackDamage } from './creatureAttackDamage.mjs';
+import { fixCreatureAttackDamage } from './creatureAttackDamage.mjs';
 
 /** Значение характеристики, если в записи его нет */
 const DEFAULT_ABILITY_SCORE = 10;
@@ -67,7 +67,7 @@ export function fixCompendiumRecord(record) {
     case 'species':
       return markFullAbilityIncreases(record);
     case 'creature':
-      return fillCreatureAttackDamage(removeDexterityFromInitiative(record));
+      return fixCreatureAttackDamage(removeDexterityFromInitiative(record));
     default:
       return record;
   }
