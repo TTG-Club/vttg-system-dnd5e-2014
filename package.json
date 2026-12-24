@@ -1,7 +1,7 @@
 {
   "name": "vttg-system-dnd5e-2014",
   "type": "module",
-  "version": "0.8.318",
+  "version": "0.8.319",
   "private": true,
   "description": "Игровая система D&D 5e для VTTG — собирается ВНЕ приложения (редакция 2014)",
   "scripts": {
