@@ -16,9 +16,33 @@ import { loadHandler } from './helpers/sourceHandler.mjs';
  */
 
 const engine = await loadEngineBundle(`
-  export { checkSpellRange } from './src/engine/attackUtils.ts';
-  export { getTokenEdgeDistance } from '@vtt/shared';
+  export {
+    checkSpellRange,
+    roundSceneDistanceLabel,
+    snapSceneDistanceToRulesFoot,
+  } from './src/engine/attackUtils.ts';
+  export {
+    buildLevelModel,
+    measureLevelDistance,
+    toReachDistance,
+  } from './src/engine/sceneLevels.ts';
+  export { resolveWorldUnitShort } from './src/engine/worldDistance.ts';
+  export { getTokenEdgeDistance, WORLD_MEASURES } from '@vtt/shared';
 `);
+
+/**
+ * Мера сцены, как у клиента (`sceneLevelMeasure.ts`), без мира: рост и
+ * масштаб — по умолчанию.
+ *
+ * @param {object} scene - сцена
+ * @returns {Function} мера двух фишек
+ */
+function createSceneLevelMeasure(scene) {
+  const model = engine.buildLevelModel(scene);
+
+  return (tokenA, tokenB) =>
+    engine.measureLevelDistance(model, { token: tokenA }, { token: tokenB });
+}
 
 const RANGE_CHECK_PATH = 'src/client/composables/useSceneRangeCheck.ts';
 
@@ -26,7 +50,7 @@ const RANGE_CHECK_PATH = 'src/client/composables/useSceneRangeCheck.ts';
 const CELL = 100;
 
 /** Сетка сцены: клетка — 5 футов */
-const GRID = { cellSize: CELL, distance: 5, units: 'ft' };
+const GRID = { cellSize: CELL, scale: 5, units: 'ft' };
 
 /** Применение «на цель» с дальностью касания */
 const TOUCH_USE = {
@@ -67,9 +91,13 @@ async function loadRangeCheck(tokens) {
       currentScene: { tokens, gridSettings: GRID },
       currentWorld: null,
     }),
-    resolveTokenScale: () => 1,
-    getTokenEdgeDistance: engine.getTokenEdgeDistance,
-    DISTANCE_UNIT_SHORT: { ft: 'фт' },
+    createSceneLevelMeasure,
+    toReachDistance: engine.toReachDistance,
+    snapSceneDistanceToRulesFoot: engine.snapSceneDistanceToRulesFoot,
+    roundSceneDistanceLabel: engine.roundSceneDistanceLabel,
+    // Мир «футы — мили»: своих подписей единиц у меры нет
+    resolveWorldUnitShort: engine.resolveWorldUnitShort,
+    useWorldMeasureStore: () => ({ measure: engine.WORLD_MEASURES.imperial }),
     checkSpellRange: engine.checkSpellRange,
     Math,
   };

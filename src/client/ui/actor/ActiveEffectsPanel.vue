@@ -40,6 +40,7 @@
   import { startHotbarDrag } from '@/core/utils/hotbarDrag';
   import { useModalManager } from '@/shared_ui/composables/useModalManager';
   import { useItemsStore } from '@/stores/itemsStore';
+  import { useWorldTimeStore } from '@/stores/worldTimeStore';
   import { getActiveSocket } from '@/system-runtime/activeSocket';
   import {
     advanceEffectStage,
@@ -48,6 +49,7 @@
     canPayActivation,
     collectEffectToggleGroup,
     collectEffectUseGroup,
+    describeEffectTimeLeft,
     effectVariantGroupName,
     formatActionCostBlock,
     formatEffectEscapeLabel,
@@ -70,12 +72,14 @@
     runEscapeAs,
   } from '../../composables/effectEscapeAction';
   import { toggleEntityEffect } from '../../composables/effectToggle';
+  import { isEntityInCombat } from '../../composables/encounterTurn';
   import { endEntityConcentration } from '../../composables/spellCasts';
   import { useActiveEffectModal } from '../../composables/useActiveEffectModal';
   import {
     removeEntityCondition,
     useEntityActiveEffects,
   } from '../../composables/useEntityActiveEffects';
+  import { listAmbientEffects } from '../../composables/useResolvedStats';
   import {
     DND_MACRO_TYPES,
     EFFECT_USE_MACRO_ICON,
@@ -95,11 +99,13 @@
     EFFECT_ESCAPE_ICON,
   } from '../effect/escapeLabels';
   import { formatActiveActionLabel } from '../effect/utils/activeActionLabel';
+  import { formatTagStacksName } from '../effect/utils/tagStacksLabel';
   import {
     ACTIVE_EFFECT_DEFAULTS,
     ACTIVE_EFFECT_ICON_CLASS,
     ACTIVE_EFFECT_OPEN_HINT,
     ACTIVE_EFFECT_ROW_CLASS,
+    ACTIVE_EFFECT_TIME_LEFT_ICON,
     CARRIED_EFFECT_BADGES,
     CONCENTRATION_END_LABEL,
     EFFECTS_TAB_LABELS,
@@ -311,6 +317,23 @@
     return classes.join(' ');
   }
 
+  const worldTimeStore = useWorldTimeStore();
+
+  /**
+   * Остаток срока по игровым часам — по id эффекта. Отдельно от строк: часы
+   * тикают каждую секунду, и пересобирать ради них весь список незачем.
+   */
+  const timeLeftById = computed(() => {
+    const worldTime = worldTimeStore.worldTime;
+
+    return new Map(
+      customEffects.value.map((effect) => [
+        effect.id,
+        describeEffectTimeLeft(effect.duration, worldTime),
+      ]),
+    );
+  });
+
   /**
    * Строки своих эффектов с готовыми подписями: разметка только показывает,
    * а не считает.
@@ -324,7 +347,10 @@
 
         return {
           effect,
-          name: props.isEditMode ? effect.name : formatRowName(effect),
+          name: formatTagStacksName(
+            effect,
+            props.isEditMode ? effect.name : formatRowName(effect),
+          ),
           canDrag: canDragToHotbar(effect),
           rowClass: effectRowClass(effect),
           stageLabel: formatEffectStageLabel(effect),
@@ -389,7 +415,13 @@
     // Действие ценой «Реакция» под «Электрошоком» не совершить: причину
     // показывают, а не глотают
     const [action] = listEffectActiveActions(effect);
-    const block = resolveActionCostBlock(owner, action?.cost);
+
+    const block = resolveActionCostBlock(
+      owner,
+      action?.cost,
+      listAmbientEffects(owner.id),
+      isEntityInCombat(owner.id),
+    );
 
     if (block) {
       toast.add({
@@ -697,6 +729,18 @@
               class="mt-0.5 text-[10px] text-toned"
             >
               {{ chargesLabel }}
+            </div>
+
+            <div
+              v-if="timeLeftById.get(effect.id)"
+              class="mt-0.5 flex items-center gap-1 text-[10px] text-toned tabular-nums"
+            >
+              <UIcon
+                :name="ACTIVE_EFFECT_TIME_LEFT_ICON"
+                class="size-3 shrink-0"
+              />
+
+              {{ timeLeftById.get(effect.id) }}
             </div>
 
             <div

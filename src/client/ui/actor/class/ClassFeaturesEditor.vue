@@ -1,6 +1,7 @@
 <script setup lang="ts">
   import type { TypedWebSocketClient } from '@vtt/shared';
 
+  import type { CounterOption } from '../counterEditorTypes';
   import type { SpellOption } from '../grantedSpellsEditorTypes';
   import type { EditableClassFeature } from './classEditorTypes';
 
@@ -12,6 +13,7 @@
 
   import { useExpandedRows } from '../../../composables/useExpandedRows';
   import {
+    CHOICE_REPLACEMENT_NONE,
     CLASS_FEATURE_DEFAULT_NAME,
     CLASS_FEATURES_EDITOR_LABELS,
     DELETE_CONFIRM_TITLE,
@@ -27,6 +29,10 @@
   defineProps<{
     /** Заклинания компендиума по пакам — для подсказок связывания. */
     availableSpells?: SpellOption[];
+    /**
+     * Ресурсы записи — для «без ячейки за счёт ресурса» у выдачи заклинаний.
+     */
+    counterOptions?: CounterOption[];
     /**
      * Сокет для окна выбора заклинания из компендиума. Без него добавить
      * заклинание нечем: другого способа завести запись у редактора нет.
@@ -123,6 +129,17 @@
           ? choiceBadgeLabel(feature)
           : `${CLASS_FEATURES_EDITOR_LABELS.choicesBadge}${feature.choices.length}`,
         color: feature.choiceConfig ? 'primary' : 'neutral',
+      });
+    }
+
+    if (
+      feature.choiceConfig
+      && feature.choiceConfig.replacement !== CHOICE_REPLACEMENT_NONE
+    ) {
+      badges.push({
+        key: 'replacement',
+        label: CLASS_FEATURES_EDITOR_LABELS.replacementBadge,
+        color: 'primary',
       });
     }
 
@@ -309,6 +326,7 @@
         <ClassFeatureFields
           v-model="features[featureIndex]"
           :available-spells="availableSpells"
+          :counter-options="counterOptions"
           :socket="socket"
           @open-spell="forwardOpenSpell"
         />

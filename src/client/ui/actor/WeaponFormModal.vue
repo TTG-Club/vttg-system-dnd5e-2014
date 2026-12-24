@@ -8,42 +8,55 @@
 
   import { computed, ref, toRef } from 'vue';
 
+  import { ItemImageField } from '@/shared_ui/components';
   import RichTextEditor from '@/shared_ui/components/RichTextEditor.vue';
-  import UDraggableModal from '@/shared_ui/components/UDraggableModal.vue';
   import { useModalManager } from '@/shared_ui/composables/useModalManager';
-  import { DISTANCE_UNIT_OPTIONS } from '@vtt/shared';
   import {
     ABILITY_OPTIONS,
+    buildWeaponCustomBonusContext,
     describeWeaponAttack,
     describeWeaponDamage,
     describeWeaponDamageDisplay,
     getActorAbilityModifiers,
-    getEntityProficiencyBonus,
     isThrowableMeleeWeapon,
+    resolveWeaponIcon,
     sumWeaponModifierParts,
     withWeaponAttackKind,
   } from '@vtt/shared/system/dnd.js';
 
   import { formatDamageTileFormula } from '../../composables/damageTypeChoice';
+  import { createItemFormCloseHandler } from '../../composables/itemFormClose';
+  import { useCustomBonusSaveError } from '../../composables/useCustomBonusSaveError';
   import { useResolvedStats } from '../../composables/useResolvedStats';
   import {
     DAMAGE_ABILITY_INHERIT,
     DAMAGE_ABILITY_NONE,
     useWeaponForm,
   } from '../../composables/useWeaponForm';
-  import ActiveEffectFormModal from '../effect/ActiveEffectFormModal.vue';
+  import { useWorldDistance } from '../../composables/worldDistance';
   import {
+    DETAIL_COLUMN_CLASS,
+    DETAIL_KINDS,
+    DETAIL_TABS_UI,
+    DetailWindow,
+  } from '../detail';
+  import ActiveEffectFormModal from '../effect/ActiveEffectFormModal.vue';
+  import SystemTabs from '../tabs/SystemTabs.vue';
+  import {
+    DEFINITION_FORM_LABELS,
     EQUIPMENT_FORM_LABELS,
     FORM_FIELD_LABELS,
+    FORM_SECTION_EDITOR_CLASS,
     FORM_TAB_LABELS,
     ITEM_FORM_LABELS,
     ITEM_USES_LABELS,
     MODAL_BUTTON_LABELS,
     RANGE_FIELD_LABELS,
     WEAPON_FORM_LABELS,
-    WINDOW_TAB_CONTENT_CLASS,
+    WEAPON_REACH_PROPERTY_FEET,
   } from './constants';
   import CustomBonusRows from './CustomBonusRows.vue';
+  import CustomBonusSaveError from './CustomBonusSaveError.vue';
   import DamagePartsEditor from './DamagePartsEditor.vue';
   import FormSection from './FormSection.vue';
   import ItemActiveWhenCarriedField from './ItemActiveWhenCarriedField.vue';
@@ -53,6 +66,7 @@
   import SourceField from './SourceField.vue';
   import { formatSignedNumber } from './utils/formatSignedNumber';
   import { formatWeaponModifierParts } from './utils/formatWeaponModifierParts';
+  import WorldUnitSelect from './WorldUnitSelect.vue';
 
   const props = defineProps<{
     /** Открыто ли модальное окно */
@@ -76,27 +90,25 @@
     positionOffset?: number;
   }>();
 
+  const { recordCellSize, formatRulesFeet } = useWorldDistance();
+
+  /** Подсказка секции «Дистанция»: досягаемость свойства в единице мира */
+  const rangeHint = computed(() =>
+    WEAPON_FORM_LABELS.rangeHint(formatRulesFeet(WEAPON_REACH_PROPERTY_FEET)),
+  );
+
   const emit = defineEmits<{
     'close': [];
     'save': [item: DnDGameItem];
     'bring-to-front': [];
   }>();
 
-  /**
-   * Мемоизированная начальная позиция.
-   * Computed предотвращает пересоздание объекта при re-render.
-   */
-  const initialPosition = computed(() =>
-    props.positionOffset
-      ? { x: props.positionOffset, y: props.positionOffset }
-      : undefined,
-  );
-
   const { getNextZIndex } = useModalManager();
 
   const {
     name,
     nameEn,
+    image,
     description,
     baseType,
     weaponCategory,
@@ -105,12 +117,14 @@
     saveType,
     saveEffect,
     selectedProperties,
+    hasVersatile,
     weight,
     costValue,
     costCurrency,
-    reach,
-    rangeNormal,
-    rangeLong,
+    reachInWorld,
+    rangeNormalInWorld,
+    rangeLongInWorld,
+    distanceUnitInWorld,
     attackAbility,
     proficiencyMode,
     attackBonus,
@@ -132,7 +146,6 @@
     saveEffectOptions,
     toggleProperty,
     buildWeapon,
-    distanceUnit,
     sourceKey,
     source,
     isSRD,
@@ -150,6 +163,9 @@
     () => props.open,
   );
 
+  /** Минимум и шаг досягаемости: клетка правил в выбранной единице */
+  const reachStep = computed(() => recordCellSize(distanceUnitInWorld.value));
+
   const { resolvedStats } = useResolvedStats(toRef(() => props.actor));
 
   /**
@@ -158,15 +174,18 @@
    */
   const draftWeapon = computed(() => buildWeapon());
 
-  /** Числа листа, от которых считается вклад своих бонусов */
-  const bonusContext = computed<DnDCustomBonusContext>(
-    () =>
-      resolvedStats.value?.abilityBonusContext ?? {
-        abilityMods: getActorAbilityModifiers(props.actor),
-        proficiencyBonus: props.actor
-          ? getEntityProficiencyBonus(props.actor)
-          : 0,
-      },
+  /**
+   * Числа листа, от которых считается вклад своих бонусов, — те же, что у
+   * разбора оружия на листе и в броске. Без владельца источников, кроме
+   * числа и характеристик, нет: считать навык или хиты не у кого.
+   */
+  const bonusContext = computed<DnDCustomBonusContext>(() =>
+    props.actor
+      ? buildWeaponCustomBonusContext(props.actor, resolvedStats.value)
+      : {
+          abilityMods: getActorAbilityModifiers(props.actor),
+          proficiencyBonus: 0,
+        },
   );
 
   /**
@@ -336,76 +355,122 @@
     damageParts.value.some((part) => /@mod\./i.test(part.formula)),
   );
 
+  /**
+   * Запрет «Сохранить», пока формула своего бонуса атаки или урона не
+   * разбирается. Бонусы стоят на вкладке «Бой», поэтому причина видна над
+   * кнопками, с какой вкладки ни сохраняй.
+   */
+  const { saveError, isSaveBlocked } = useCustomBonusSaveError(() => [
+    attackCustomBonuses.value,
+    damageCustomBonuses.value,
+  ]);
+
+  /** «Сохранить» гаснет: нет названия, токен в уроне или ошибка в бонусах */
+  const isSaveDisabled = computed(
+    () =>
+      !name.value.trim() || damageFormulaInvalid.value || isSaveBlocked.value,
+  );
+
+  /** Значок оружия без своей картинки — по дальности боя */
+  const weaponIcon = computed(() =>
+    resolveWeaponIcon({
+      rangeType: rangeType.value,
+      baseType: baseType.value,
+    }),
+  );
+
   /** Сохраняет форму */
   function handleSave(): void {
-    if (damageFormulaInvalid.value) {
+    if (damageFormulaInvalid.value || isSaveBlocked.value) {
       return;
     }
 
     emit('save', buildWeapon());
     emit('close');
   }
+
+  /** Подпись над названием: правка записи или создание новой */
+  const windowLabel = computed(() =>
+    props.item ? WEAPON_FORM_LABELS.editTitle : WEAPON_FORM_LABELS.createTitle,
+  );
+
+  const handleOpenChange = createItemFormCloseHandler({
+    isEditing: () => Boolean(props.item),
+    save: handleSave,
+    discard: () => emit('close'),
+  });
 </script>
 
 <template>
-  <UDraggableModal
+  <DetailWindow
     :open="open"
-    :title="
-      item ? WEAPON_FORM_LABELS.editTitle : WEAPON_FORM_LABELS.createTitle
-    "
+    :kind="DETAIL_KINDS.weapon"
+    :kind-label="windowLabel"
+    :title="name"
+    :subtitle="nameEn"
+    :image="image"
+    :icon="weaponIcon"
     :initial-width="720"
     :z-index="zIndex"
-    :saved-position="initialPosition"
-    @update:open="
-      (value: boolean) => {
-        if (!value) {
-          if (item) handleSave();
-          else emit('close');
-        }
-      }
-    "
+    :position-offset="positionOffset"
+    persist-key="WeaponFormModal"
+    @update:open="handleOpenChange"
     @bring-to-front="emit('bring-to-front')"
   >
-    <template #body>
-      <UTabs
+    <template #default>
+      <SystemTabs
         :items="tabItems"
-        variant="pill"
-        class="flex flex-col"
-        :ui="{
-          list: 'mb-3',
-          trigger: 'flex-1 justify-center',
-          content: WINDOW_TAB_CONTENT_CLASS,
-        }"
+        :class="DETAIL_COLUMN_CLASS"
+        :ui="DETAIL_TABS_UI"
       >
         <!-- Вкладка «Общие» -->
         <template #general>
           <div class="flex flex-col gap-4">
-            <!-- Название и Английское название -->
-            <div class="grid grid-cols-2 gap-3">
-              <UFormField :label="FORM_FIELD_LABELS.name">
-                <UInput
-                  v-model="name"
-                  :placeholder="WEAPON_FORM_LABELS.namePlaceholder"
-                  class="w-full"
-                />
-              </UFormField>
+            <FormSection
+              :title="DEFINITION_FORM_LABELS.generalTitle"
+              icon="tabler:id"
+            >
+              <div class="flex flex-col gap-3">
+                <!-- Название и Английское название -->
+                <div class="grid grid-cols-2 gap-3">
+                  <UFormField :label="FORM_FIELD_LABELS.name">
+                    <UInput
+                      v-model="name"
+                      :placeholder="WEAPON_FORM_LABELS.namePlaceholder"
+                      class="w-full"
+                    />
+                  </UFormField>
 
-              <UFormField :label="FORM_FIELD_LABELS.nameEn">
-                <UInput
-                  v-model="nameEn"
-                  :placeholder="WEAPON_FORM_LABELS.nameEnPlaceholder"
-                  class="w-full"
+                  <UFormField :label="FORM_FIELD_LABELS.nameEn">
+                    <UInput
+                      v-model="nameEn"
+                      :placeholder="WEAPON_FORM_LABELS.nameEnPlaceholder"
+                      class="w-full"
+                    />
+                  </UFormField>
+                </div>
+
+                <!-- Своя картинка вместо значка -->
+                <ItemImageField
+                  v-model="image"
+                  :icon="weaponIcon"
+                  :name="name"
                 />
-              </UFormField>
-            </div>
+              </div>
+            </FormSection>
 
             <!-- Описание -->
-            <UFormField :label="FORM_FIELD_LABELS.description">
+            <FormSection
+              :title="FORM_FIELD_LABELS.description"
+              icon="tabler:file-text"
+              flush
+            >
               <RichTextEditor
                 v-model="description"
                 :placeholder="WEAPON_FORM_LABELS.descriptionPlaceholder"
+                :class="FORM_SECTION_EDITOR_CLASS"
               />
-            </UFormField>
+            </FormSection>
 
             <!-- Стоимость + Вес + Редкость -->
             <FormSection
@@ -547,13 +612,11 @@
             <FormSection
               :title="FORM_FIELD_LABELS.range"
               icon="tabler:ruler-measure"
-              :hint="WEAPON_FORM_LABELS.rangeHint"
+              :hint="rangeHint"
             >
               <template #actions>
-                <USelect
-                  v-model="distanceUnit"
-                  :items="DISTANCE_UNIT_OPTIONS"
-                  value-key="value"
+                <WorldUnitSelect
+                  v-model="distanceUnitInWorld"
                   size="xs"
                   class="w-36"
                 />
@@ -563,10 +626,10 @@
                 <!-- Досягаемость -->
                 <UFormField :label="RANGE_FIELD_LABELS.reach">
                   <UInput
-                    v-model.number="reach"
+                    v-model.number="reachInWorld"
                     type="number"
-                    :min="5"
-                    :step="5"
+                    :min="reachStep"
+                    :step="reachStep"
                     class="w-full"
                   />
                 </UFormField>
@@ -574,7 +637,7 @@
                 <!-- Нормальная -->
                 <UFormField :label="RANGE_FIELD_LABELS.normal">
                   <UInput
-                    v-model.number="rangeNormal"
+                    v-model.number="rangeNormalInWorld"
                     type="number"
                     :min="0"
                     :disabled="
@@ -588,7 +651,7 @@
                 <!-- Максимальная -->
                 <UFormField :label="RANGE_FIELD_LABELS.long">
                   <UInput
-                    v-model.number="rangeLong"
+                    v-model.number="rangeLongInWorld"
                     type="number"
                     :min="0"
                     :disabled="
@@ -721,14 +784,13 @@
 
               <!-- Свои бонусы атаки -->
               <div class="mt-3 flex flex-col gap-2">
-                <span
-                  class="text-[10px] font-bold tracking-wider text-muted uppercase"
-                >
+                <span class="font-serif text-xs tracking-wider text-muted">
                   {{ WEAPON_FORM_LABELS.attackBonusesTitle }}
                 </span>
 
                 <CustomBonusRows
                   v-model="attackCustomBonuses"
+                  scope="weapon"
                   :context="bonusContext"
                 />
 
@@ -786,7 +848,7 @@
                   :damage-type-options="damageTypeOptions"
                   :include-spell-modifier="false"
                   :hide-modifiers="true"
-                  :show-versatile="selectedProperties.includes('versatile')"
+                  :show-versatile="hasVersatile"
                   :allow-empty="true"
                 />
 
@@ -813,14 +875,13 @@
 
                 <!-- Свои бонусы урона -->
                 <div class="flex flex-col gap-2">
-                  <span
-                    class="text-[10px] font-bold tracking-wider text-muted uppercase"
-                  >
+                  <span class="font-serif text-xs tracking-wider text-muted">
                     {{ WEAPON_FORM_LABELS.damageBonusesTitle }}
                   </span>
 
                   <CustomBonusRows
                     v-model="damageCustomBonuses"
+                    scope="weapon"
                     :context="bonusContext"
                   />
                 </div>
@@ -882,18 +943,18 @@
             <FormSection
               :title="WEAPON_FORM_LABELS.specialTitle"
               icon="tabler:asterisk"
+              :hint="WEAPON_FORM_LABELS.specialHint"
+              flush
             >
               <UTextarea
                 v-model="special"
+                variant="none"
                 autoresize
                 :rows="2"
                 :placeholder="WEAPON_FORM_LABELS.specialPlaceholder"
                 class="w-full"
+                :ui="{ base: 'px-4 py-3' }"
               />
-
-              <p class="mt-2 text-xs text-dimmed">
-                {{ WEAPON_FORM_LABELS.specialHint }}
-              </p>
             </FormSection>
 
             <!-- Боеприпасы: чем стреляет оружие со свойством «Боеприпасы» -->
@@ -1011,10 +1072,15 @@
             </div>
           </FormSection>
         </template>
-      </UTabs>
+      </SystemTabs>
     </template>
 
     <template #footer>
+      <CustomBonusSaveError
+        :error="saveError"
+        class="mb-2"
+      />
+
       <div class="flex justify-end gap-3">
         <UButton
           :label="MODAL_BUTTON_LABELS.cancel"
@@ -1026,12 +1092,12 @@
         <UButton
           :label="item ? MODAL_BUTTON_LABELS.save : MODAL_BUTTON_LABELS.create"
           color="primary"
-          :disabled="!name.trim() || damageFormulaInvalid"
+          :disabled="isSaveDisabled"
           @click.left.exact.prevent="handleSave"
         />
       </div>
     </template>
-  </UDraggableModal>
+  </DetailWindow>
 
   <ActiveEffectFormModal
     v-model:open="isEffectModalOpen"

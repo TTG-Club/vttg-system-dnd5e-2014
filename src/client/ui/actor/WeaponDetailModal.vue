@@ -6,18 +6,27 @@
   import { computed, toRef } from 'vue';
 
   import ItemDescriptionRenderer from '@/shared_ui/components/ItemDescriptionRenderer.vue';
-  import { DISTANCE_UNIT_SHORT } from '@vtt/shared';
   import {
     describeWeaponAttack,
     describeWeaponDamage,
     formatDiceLetters,
     getWeaponDamageParts,
+    resolveWeaponIcon,
+    stripDamageTypeTokens,
     sumWeaponModifierParts,
     withLoadedAmmunition,
   } from '@vtt/shared/system/dnd.js';
 
+  import { buildAmmunitionPool } from '../../composables/carriedAmmunition';
   import { useResolvedStats } from '../../composables/useResolvedStats';
+  import { useWorldDistance } from '../../composables/worldDistance';
   import { useSystemDataStore } from '../../stores/systemDataStore';
+  import {
+    DETAIL_KINDS,
+    DetailSection,
+    DetailStat,
+    DetailStats,
+  } from '../detail';
   import {
     COPY_TO_ITEMS_LABEL,
     FORM_FIELD_LABELS,
@@ -29,6 +38,10 @@
   import ItemDetailTabs from './ItemDetailTabs.vue';
   import ItemEffectsView from './ItemEffectsView.vue';
   import ItemPropertyBadges from './ItemPropertyBadges.vue';
+  import {
+    formatAttackRange,
+    resolveRecordAttackDistances,
+  } from './utils/formatAttackDistances';
   import { formatSignedNumber } from './utils/formatSignedNumber';
   import { formatWeaponModifierParts } from './utils/formatWeaponModifierParts';
 
@@ -69,6 +82,20 @@
 
   const { resolvedStats } = useResolvedStats(toRef(() => props.actor));
 
+  const { measure } = useWorldDistance();
+
+  /** Дистанция оружия в единице мира: «20/60 фт» либо «6/18 м» */
+  const rangeLabel = computed(() => {
+    const distances = resolveRecordAttackDistances(
+      props.item ?? {},
+      measure.value,
+    );
+
+    return distances.range
+      ? formatAttackRange(distances.range, distances.unitLabel)
+      : '';
+  });
+
   /**
    * Части урона оружия (read-only сводка через общий DamagePartsSummary). У
    * владельца — с заменами от эффектов («Дубинка»: к8 вместо к6).
@@ -79,13 +106,13 @@
 
   /**
    * Versatile-формула первой части (двуручный хват) для показа: кости
-   * по-русски («1d10» → «1к10»). Пустая строка — хват не задан или кость
+   * по-русски и без служебной метки типа («1d10@dmg.slashing» → «1к10»). Пустая строка — хват не задан или кость
    * заменена эффектом, которому хват не важен.
    */
   const versatileLabel = computed(() => {
     const formula = weaponDamageParts.value[0]?.versatileFormula;
 
-    return formula ? formatDiceLetters(formula) : '';
+    return formula ? formatDiceLetters(stripDamageTypeTokens(formula)) : '';
   });
 
   /**
@@ -100,7 +127,10 @@
       return null;
     }
 
-    const weapon = withLoadedAmmunition(actor.equipment ?? [], props.item);
+    const weapon = withLoadedAmmunition(
+      buildAmmunitionPool(actor.id, actor.equipment ?? []),
+      props.item,
+    );
 
     const attackParts = describeWeaponAttack(
       actor,
@@ -182,17 +212,32 @@
 
     return map;
   });
+
+  /** Категория оружия словами; незнакомая — ключом */
+  const categoryLabel = computed(() => {
+    const category = props.item?.weaponCategory ?? 'simple';
+
+    return weaponCategoryMap.value.get(category) ?? category;
+  });
+
+  /** Значок на месте картинки: меч для ближнего боя, лук для дальнего */
+  const fallbackIcon = computed(() =>
+    props.item ? resolveWeaponIcon(props.item) : undefined,
+  );
 </script>
 
 <template>
   <ItemDetailModalShell
     :open="open"
+    :kind="DETAIL_KINDS.weapon"
+    persist-key="WeaponDetailModal"
+    :image="item?.image"
+    :icon="fallbackIcon"
     :title="item?.name ?? WEAPON_DETAIL_LABELS.fallbackTitle"
     :subtitle="item?.nameEn || undefined"
     :source-key="item?.sourceKey"
     :source="item?.source"
     :is-srd="item?.isSRD"
-    :automation="item?.automation"
     card-type="equipment"
     :chat-payload="chatPayload"
     :z-index="zIndex"
@@ -209,155 +254,93 @@
         <template #general>
           <div class="flex flex-col gap-4">
             <!-- Основные характеристики -->
-            <div class="rounded-lg border border-default/50 bg-elevated/30 p-3">
-              <div class="grid grid-cols-2 gap-3 text-sm">
-                <!-- Урон / Лечение (части) — общий со заклинаниями компонент -->
-                <DamagePartsSummary :parts="weaponDamageParts" />
+            <DetailStats>
+              <DamagePartsSummary :parts="weaponDamageParts" />
 
-                <!-- Атака: у владельца — итог с разбором, иначе бонус оружия -->
-                <div v-if="ownerModifiers">
-                  <span class="text-xs text-dimmed">{{
-                    WEAPON_DETAIL_LABELS.attack
-                  }}</span>
+              <DetailStat
+                v-if="versatileLabel"
+                :label="WEAPON_DETAIL_LABELS.versatile"
+                tone="danger"
+              >
+                <span class="font-mono text-base font-semibold">{{
+                  versatileLabel
+                }}</span>
+              </DetailStat>
 
-                  <p class="text-highlighted">
-                    {{ ownerModifiers.attackTotal }}
-                  </p>
+              <!-- У владельца — итог с разбором, иначе бонус самого оружия -->
+              <template v-if="ownerModifiers">
+                <DetailStat
+                  :label="WEAPON_DETAIL_LABELS.attack"
+                  :value="ownerModifiers.attackTotal"
+                  :hint="ownerModifiers.attackDetails"
+                />
 
-                  <p class="text-xs leading-relaxed text-dimmed">
-                    {{ ownerModifiers.attackDetails }}
-                  </p>
-                </div>
+                <DetailStat
+                  :label="WEAPON_DETAIL_LABELS.damageModifier"
+                  :value="ownerModifiers.damageTotal"
+                  :hint="ownerModifiers.damageDetails"
+                />
+              </template>
 
-                <div v-else>
-                  <span class="text-xs text-dimmed">{{
-                    WEAPON_DETAIL_LABELS.attackBonus
-                  }}</span>
+              <DetailStat
+                v-else
+                :label="WEAPON_DETAIL_LABELS.attackBonus"
+                :value="`+${item.attackBonus ?? 0}`"
+              />
 
-                  <p class="text-highlighted">+{{ item.attackBonus ?? 0 }}</p>
-                </div>
+              <DetailStat
+                v-if="item.range"
+                :label="WEAPON_DETAIL_LABELS.range"
+                :value="rangeLabel"
+              />
 
-                <!-- Прибавка к урону владельца -->
-                <div v-if="ownerModifiers">
-                  <span class="text-xs text-dimmed">{{
-                    WEAPON_DETAIL_LABELS.damageModifier
-                  }}</span>
+              <DetailStat
+                :label="WEAPON_DETAIL_LABELS.category"
+                :value="categoryLabel"
+              />
 
-                  <p class="text-highlighted">
-                    {{ ownerModifiers.damageTotal }}
-                  </p>
+              <DetailStat
+                v-if="item.baseType"
+                :label="WEAPON_DETAIL_LABELS.weaponType"
+                :value="baseTypeMap.get(item.baseType) ?? item.baseType"
+              />
 
-                  <p
-                    v-if="ownerModifiers.damageDetails"
-                    class="text-xs leading-relaxed text-dimmed"
-                  >
-                    {{ ownerModifiers.damageDetails }}
-                  </p>
-                </div>
+              <DetailStat
+                v-if="item.ammunitionType"
+                :label="WEAPON_DETAIL_LABELS.ammunition"
+                :value="
+                  ammunitionTypeMap.get(item.ammunitionType)
+                  ?? item.ammunitionType
+                "
+              />
 
-                <!-- Универсальное -->
-                <div v-if="versatileLabel">
-                  <span class="text-xs text-dimmed">{{
-                    WEAPON_DETAIL_LABELS.versatile
-                  }}</span>
-
-                  <p class="flex items-center gap-1.5 text-highlighted">
-                    <span class="font-mono font-semibold">{{
-                      versatileLabel
-                    }}</span>
-                  </p>
-                </div>
-
-                <!-- {{ WEAPON_DETAIL_LABELS.range }} -->
-                <div v-if="item.range">
-                  <span class="text-xs text-dimmed">{{
-                    WEAPON_DETAIL_LABELS.range
-                  }}</span>
-
-                  <p class="text-highlighted">
-                    {{ item.range.normal }}
-                    <span v-if="item.range.long">/{{ item.range.long }}</span>
-                    {{ DISTANCE_UNIT_SHORT[item.distanceUnit ?? 'ft'] }}
-                  </p>
-                </div>
-
-                <!-- {{ WEAPON_DETAIL_LABELS.category }} -->
-                <div>
-                  <span class="text-xs text-dimmed">{{
-                    WEAPON_DETAIL_LABELS.category
-                  }}</span>
-
-                  <p class="text-highlighted">
-                    {{
-                      weaponCategoryMap.get(item.weaponCategory ?? 'simple')
-                      ?? item.weaponCategory
-                    }}
-                  </p>
-                </div>
-
-                <!-- Базовый тип -->
-                <div v-if="item.baseType">
-                  <span class="text-xs text-dimmed">{{
-                    WEAPON_DETAIL_LABELS.weaponType
-                  }}</span>
-
-                  <p class="text-highlighted">
-                    {{ baseTypeMap.get(item.baseType) ?? item.baseType }}
-                  </p>
-                </div>
-
-                <!-- {{ WEAPON_DETAIL_LABELS.ammunition }} -->
-                <div v-if="item.ammunitionType">
-                  <span class="text-xs text-dimmed">{{
-                    WEAPON_DETAIL_LABELS.ammunition
-                  }}</span>
-
-                  <p class="text-highlighted">
-                    {{
-                      ammunitionTypeMap.get(item.ammunitionType)
-                      ?? item.ammunitionType
-                    }}
-                  </p>
-                </div>
-              </div>
-            </div>
+              <ItemCostWeightRarity
+                :cost="item.cost"
+                :weight="item.weight"
+                :rarity="item.rarity"
+              />
+            </DetailStats>
 
             <!-- Свойства оружия -->
             <ItemPropertyBadges :properties="weaponPropertyBadges" />
 
-            <!-- {{ WEAPON_DETAIL_LABELS.special }} -->
-            <div
+            <!-- Особые правила оружия -->
+            <DetailSection
               v-if="item.special"
-              class="rounded-lg border border-default/50 bg-elevated/30 p-3"
+              :title="WEAPON_DETAIL_LABELS.special"
             >
-              <span
-                class="mb-1.5 block text-xs font-semibold tracking-wider text-dimmed uppercase"
-              >
-                {{ WEAPON_DETAIL_LABELS.special }}
-              </span>
-
               <p class="text-sm leading-relaxed text-toned">
                 {{ item.special }}
               </p>
-            </div>
+            </DetailSection>
 
             <!-- Описание -->
-            <div v-if="item.description">
-              <span
-                class="mb-1.5 block text-xs font-semibold tracking-wider text-dimmed uppercase"
-              >
-                {{ FORM_FIELD_LABELS.description }}
-              </span>
-
+            <DetailSection
+              v-if="item.description"
+              :title="FORM_FIELD_LABELS.description"
+            >
               <ItemDescriptionRenderer :content="item.description" />
-            </div>
-
-            <!-- Стоимость, Вес и Редкость -->
-            <ItemCostWeightRarity
-              :cost="item.cost"
-              :weight="item.weight"
-              :rarity="item.rarity"
-            />
+            </DetailSection>
           </div>
         </template>
 

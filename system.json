@@ -10,8 +10,8 @@
     }
   ],
   "compatibility": {
-    "minimum": "0.9.720",
-    "verified": "0.9.720"
+    "minimum": "1.0.166",
+    "verified": "1.0.166"
   },
   "url": "https://github.com/ttg-club/vttg-system-dnd5e-2014",
   "manifest": "https://github.com/ttg-club/vttg-system-dnd5e-2014/releases/latest/download/system.json",
@@ -20,7 +20,6 @@
   "readme": "https://github.com/ttg-club/vttg-system-dnd5e-2014/blob/main/README.md",
   "bugs": "https://github.com/ttg-club/vttg-system-dnd5e-2014/issues",
   "changelog": "https://github.com/ttg-club/vttg-system-dnd5e-2014/releases",
-  "defaultDistanceUnit": "ft",
   "dataPath": "./data",
   "compendiumSystemId": "dnd5e-2014",
   "client": {

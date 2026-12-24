@@ -10,8 +10,6 @@
  */
 
 import type {
-  AbilityType,
-  DamagePart,
   DiceRollData,
   SystemSceneSurroundings,
   SystemTriggerContext,
@@ -39,8 +37,16 @@ import type {
 import type { SceneOffset } from './forcedMovement.js';
 import type { FormulaContext } from './formulaParser.js';
 import type { SaveSourceTraits } from './saveSourceTraits.js';
+import type { ForcedSaveOutcome } from './savingThrowRequest.js';
 import type { SceneSight } from './sceneSight.js';
 import type { TriggerEventData } from './triggerConditions.js';
+import type { AbilityType, DamagePart } from './types.js';
+
+import {
+  SECONDS_PER_DAY,
+  SECONDS_PER_HOUR,
+  SECONDS_PER_MINUTE,
+} from '@vtt/shared';
 
 import {
   isToggleActivatedEffect,
@@ -52,8 +58,9 @@ import {
   listSavingThrowBonusKeys,
   resolveSavingThrowModifier,
   resolveSavingThrowRollMode,
+  rollD20WithMode,
 } from './attackUtils.js';
-import { ABILITY_LABELS } from './consts.js';
+import { ABILITY_LABELS, DND_SECONDS_PER_ROUND } from './consts.js';
 import { resolveDamageTypeLabel } from './damageConstants.js';
 import { damageReachesTarget } from './damageTargetGate.js';
 import { settleDamageTypeChoices } from './damageTypeChoice.js';
@@ -88,6 +95,7 @@ import {
   resolveSaveSourceAdjustments,
   withExtraFlags,
 } from './saveSourceConditions.js';
+import { FORCED_SAVE_SUMMARY_LABELS } from './savingThrowRequest.js';
 import { expandDamageParts } from './spellUtils.js';
 
 /** Период лимита, который заканчивается с концом хода */
@@ -102,9 +110,284 @@ const ROUND_LIMIT_PERIODS = ['round'] as const;
  */
 const ROUNDS_PER_DURATION_UNIT: Partial<Record<EffectDurationType, number>> = {
   rounds: 1,
-  minutes: 10,
-  hours: 600,
+  minutes: SECONDS_PER_MINUTE / DND_SECONDS_PER_ROUND,
+  hours: SECONDS_PER_HOUR / DND_SECONDS_PER_ROUND,
 };
+
+/**
+ * Сколько игровых секунд в единице временного срока — для сроков по игровым
+ * часам мира. Единицы времени берутся у ядра (`@vtt/shared`, VTTG 0.9.742+).
+ */
+const SECONDS_PER_DURATION_UNIT: Partial<Record<EffectDurationType, number>> = {
+  rounds: DND_SECONDS_PER_ROUND,
+  minutes: SECONDS_PER_MINUTE,
+  hours: SECONDS_PER_HOUR,
+  days: SECONDS_PER_DAY,
+};
+
+/**
+ * Сколько игровых секунд осталось эффекту — для момента окончания по часам.
+ * Остаток в раундах (`remaining`), если он уже идёт, точнее исходного срока:
+ * эффект мог отсчитываться раундами до перехода на часы.
+ *
+ * @param duration - длительность эффекта
+ * @returns секунды либо `undefined`, если срок не временной
+ */
+function remainingDurationSeconds(
+  duration: EffectDuration,
+): number | undefined {
+  const secondsPerUnit = SECONDS_PER_DURATION_UNIT[duration.type];
+
+  if (secondsPerUnit === undefined) {
+    return undefined;
+  }
+
+  if (typeof duration.remaining === 'number' && duration.type !== 'days') {
+    return duration.remaining * DND_SECONDS_PER_ROUND;
+  }
+
+  return typeof duration.value === 'number'
+    ? duration.value * secondsPerUnit
+    : undefined;
+}
+
+/**
+ * Ждёт ли эффект «до хода» границы хода в идущем бою: якорь (носитель или
+ * наложивший) — участник боя. Такой эффект снимает граница хода, а не часы.
+ */
+export type TurnBoundaryPending = (effect: ActiveEffect) => boolean;
+
+/** Боя нет — ни один эффект хода границы не ждёт */
+const NO_TURN_BOUNDARY_PENDING: TurnBoundaryPending = () => false;
+
+/**
+ * Длительность без момента окончания по часам: срок начнётся заново.
+ *
+ * @param duration - длительность эффекта
+ * @returns та же длительность без `expiresAt`
+ */
+function withoutClockEnd(duration: EffectDuration): EffectDuration {
+  const { expiresAt: _expiresAt, ...rest } = duration;
+
+  return rest;
+}
+
+/**
+ * Идёт ли эффект «до хода» по часам вне боя. Переключатель («Ярость») часы не
+ * трогают: истёкший по часам эффект снимается, а переключатель снимать с
+ * листа нельзя — его выключает граница хода. Выключенному отсчитывать нечего.
+ *
+ * @param effect - эффект с длительностью `turn`
+ * @returns `true`, если без боя срок эффекту ставят часы
+ */
+function runsTurnOnClock(effect: ActiveEffect): boolean {
+  return (
+    expiresOnTurnBoundary(effect)
+    && !isToggleActivatedEffect(effect)
+    && effect.disabled !== true
+  );
+}
+
+/**
+ * Ждёт ли эффект «до хода» границы хода в бою — тогда часы ему срок не ведут.
+ *
+ * @param effect - эффект сущности
+ * @param isTurnPending - ждёт ли эффект хода в идущем бою
+ * @returns `true` для эффекта хода, якорь которого в бою
+ */
+function waitsForCombatTurn(
+  effect: ActiveEffect,
+  isTurnPending: TurnBoundaryPending,
+): boolean {
+  return effect.duration.type === 'turn' && isTurnPending(effect);
+}
+
+/**
+ * Сколько игровых секунд эффекту ставят часы. Эффект «до хода» вне боя
+ * своего хода не дождётся — его срок раунд, а с пропуском хода наложения
+ * два: «до конца следующего хода».
+ *
+ * @param effect - эффект сущности
+ * @returns секунды либо `undefined`, если часы эффект не ведут
+ */
+function resolveClockSeconds(effect: ActiveEffect): number | undefined {
+  const { duration } = effect;
+
+  if (duration.type !== 'turn') {
+    return remainingDurationSeconds(duration);
+  }
+
+  if (!runsTurnOnClock(effect)) {
+    return undefined;
+  }
+
+  return duration.turnSkipFirst
+    ? 2 * DND_SECONDS_PER_ROUND
+    : DND_SECONDS_PER_ROUND;
+}
+
+/**
+ * Нужно ли отметить, что эффект ждёт границы хода в бою: часы ведут его вне
+ * боя, а отметки ещё нет.
+ *
+ * @param effect - эффект хода, якорь которого в бою
+ * @returns `true`, если отметку надо поставить
+ */
+function needsCombatWaitMark(effect: ActiveEffect): boolean {
+  return runsTurnOnClock(effect) && effect.turnWaitedInCombat !== true;
+}
+
+/**
+ * Пережил ли эффект бой, в котором ждал границы хода: бой кончился или
+ * удалён (якорь больше не участник), а граница так и не пришла. По правилам
+ * «до конца хода» в бою, которого больше нет, уже наступило — эффект
+ * кончается. Эффект, наложенный вне боя, отметки не несёт и идёт по часам.
+ *
+ * @param effect - эффект сущности, якорь которого в бою не участвует
+ * @returns `true`, если эффект пора снять
+ */
+function outlivedItsCombat(effect: ActiveEffect): boolean {
+  return effect.turnWaitedInCombat === true && runsTurnOnClock(effect);
+}
+
+/**
+ * Нужна ли эффекту правка по игровым часам: срок ещё не начат или уже вышел.
+ * Эффекту хода, который ждёт границы в бою, — только снять момент окончания,
+ * поставленный до боя.
+ *
+ * @param effect - эффект сущности
+ * @param worldTime - текущее игровое время, секунды
+ * @param isTurnPending - ждёт ли эффект хода в идущем бою
+ * @returns `true`, если эффекту нужно поставить момент окончания или снять его
+ */
+function needsWorldTimeUpdate(
+  effect: ActiveEffect,
+  worldTime: number,
+  isTurnPending: TurnBoundaryPending,
+): boolean {
+  const { expiresAt } = effect.duration;
+
+  if (waitsForCombatTurn(effect, isTurnPending)) {
+    return typeof expiresAt === 'number' || needsCombatWaitMark(effect);
+  }
+
+  if (outlivedItsCombat(effect)) {
+    return true;
+  }
+
+  if (typeof expiresAt === 'number') {
+    return worldTime >= expiresAt;
+  }
+
+  return resolveClockSeconds(effect) !== undefined;
+}
+
+/**
+ * Есть ли у сущности эффект, которому игровые часы что-то меняют: срок ещё не
+ * начат или уже вышел. Быстрая проверка до любой работы.
+ *
+ * @param entity - сущность
+ * @param worldTime - текущее игровое время, секунды
+ * @param isTurnPending - ждёт ли эффект хода в идущем бою; по умолчанию боя нет
+ * @returns `true`, если сверка что-то изменит
+ */
+export function hasEffectsToSettleByWorldTime(
+  entity: DnDSceneEntity,
+  worldTime: number,
+  isTurnPending: TurnBoundaryPending = NO_TURN_BOUNDARY_PENDING,
+): boolean {
+  return (
+    entity.activeEffects?.some((effect) =>
+      needsWorldTimeUpdate(effect, worldTime, isTurnPending),
+    ) ?? false
+  );
+}
+
+/**
+ * Ведёт сроки эффектов по игровым часам мира: эффекту с временным сроком без
+ * момента окончания ставит «сейчас + срок», эффект с наступившим моментом
+ * снимает. Зовётся часто (раз в секунду, пока часы идут), поэтому без работы
+ * выходит сразу и ничего не создаёт.
+ *
+ * Эффект «до хода» вне боя получает срок по часам (раунд), иначе висел бы
+ * вечно: своего хода у носителя нет. В бою его снимает точная граница хода,
+ * и момент окончания, поставленный до боя, снимается. Ждавший границы в бою
+ * получает отметку `turnWaitedInCombat`: бой кончился или удалён раньше
+ * границы — эффект снимается, а не живёт вне боя дальше. Хука «бой
+ * закончен» у ядра нет, но сверку по часам оно зовёт и при конце боя (часы
+ * снова идут), и при каждой записи сущности.
+ *
+ * Длительность пересоздаётся, а не правится на месте — по той же причине, что
+ * в {@link decrementActorEffectDurations}: копии эффектов делят объект
+ * `duration` с оригиналом.
+ *
+ * @param entity - сущность, чьи эффекты сверяются
+ * @param worldTime - текущее игровое время, секунды
+ * @param isTurnPending - ждёт ли эффект хода в идущем бою; по умолчанию боя нет
+ * @returns `true`, если сущность изменилась
+ */
+export function settleEffectsByWorldTime(
+  entity: DnDSceneEntity,
+  worldTime: number,
+  isTurnPending: TurnBoundaryPending = NO_TURN_BOUNDARY_PENDING,
+): boolean {
+  const effects = entity.activeEffects;
+
+  if (
+    !effects
+    || !hasEffectsToSettleByWorldTime(entity, worldTime, isTurnPending)
+  ) {
+    return false;
+  }
+
+  entity.activeEffects = effects.reduce<
+    NonNullable<DnDSceneEntity['activeEffects']>
+  >((kept, effect) => {
+    const { duration } = effect;
+
+    if (waitsForCombatTurn(effect, isTurnPending)) {
+      const marked: ActiveEffect = needsCombatWaitMark(effect)
+        ? { ...effect, turnWaitedInCombat: true }
+        : effect;
+
+      kept.push(
+        typeof duration.expiresAt === 'number'
+          ? { ...marked, duration: withoutClockEnd(duration) }
+          : marked,
+      );
+
+      return kept;
+    }
+
+    // Бой, в котором эффект ждал границы хода, кончился раньше неё
+    if (outlivedItsCombat(effect)) {
+      return kept;
+    }
+
+    if (typeof duration.expiresAt === 'number') {
+      if (worldTime < duration.expiresAt) {
+        kept.push(effect);
+      }
+
+      return kept;
+    }
+
+    const seconds = resolveClockSeconds(effect);
+
+    kept.push(
+      seconds === undefined
+        ? effect
+        : {
+            ...effect,
+            duration: { ...duration, expiresAt: worldTime + seconds },
+          },
+    );
+
+    return kept;
+  }, []);
+
+  return true;
+}
 
 /**
  * Отсчитывается ли длительность раундами боя: у неё есть и число, и перевод в
@@ -158,6 +441,28 @@ export function decrementActorEffectDurations(entity: DnDSceneEntity): boolean {
     }
 
     const remaining = duration.remaining - 1;
+
+    // Срок по игровым часам снимает `settleEffectsByWorldTime`: раунд лишь
+    // уменьшает остаток для показа и не снимает эффект — иначе срок шёл бы
+    // дважды. Остаток, упёршийся в 1, не меняется — и сущность не пишется
+    if (typeof duration.expiresAt === 'number') {
+      const shownRemaining = Math.max(remaining, 1);
+
+      if (shownRemaining === duration.remaining) {
+        kept.push(effect);
+
+        return kept;
+      }
+
+      hasChanges = true;
+
+      kept.push({
+        ...effect,
+        duration: { ...duration, remaining: shownRemaining },
+      });
+
+      return kept;
+    }
 
     hasChanges = true;
 
@@ -257,13 +562,22 @@ export function stampTurnDuration(
     && context.activeTurnActorId != null
     && anchorId === context.activeTurnActorId;
 
+  // Новое наложение ждёт своей границы: отметка прошлого боя не переносится
+  const { turnWaitedInCombat: _turnWaitedInCombat, ...fresh } = effect;
+
   return {
-    ...effect,
+    ...fresh,
     sourceActorId:
       anchor === 'source'
         ? (context.sourceId ?? effect.sourceActorId)
         : effect.sourceActorId,
-    duration: { ...duration, turnTiming: timing, turnSkipFirst: skipFirst },
+    // Срок по часам начинается заново: продлённый вне боя эффект иначе
+    // кончился бы по прежнему моменту
+    duration: {
+      ...withoutClockEnd(duration),
+      turnTiming: timing,
+      turnSkipFirst: skipFirst,
+    },
   };
 }
 
@@ -285,6 +599,49 @@ export function stampAppliedEffect(
     { ...effect, sourceActorId: context.sourceId ?? effect.sourceActorId },
     context,
   );
+}
+
+/**
+ * Эффект с отсчётом срока заново — действие срабатывания «Продлить срок»
+ * («Ярость» продлевается атакой). Срок хода штампуется той же функцией, что
+ * при наложении: атака на своём ходу снова даёт «до конца следующего хода».
+ * Раунды, минуты и часы получают остаток, равный полному сроку.
+ *
+ * Выключенный переключатель не трогается: продление его не включает. Эффект
+ * без идущего срока (постоянный, до отдыха) возвращается как был.
+ *
+ * @param effect - эффект на носителе
+ * @param context - носитель и текущий ход
+ * @returns эффект с новым сроком либо `undefined`, если продлевать нечего
+ */
+export function restartEffectDuration(
+  effect: ActiveEffect,
+  context: TurnDurationContext,
+): ActiveEffect | undefined {
+  if (effect.disabled) {
+    return undefined;
+  }
+
+  const { duration } = effect;
+
+  if (duration.type === 'turn') {
+    // Наложивший остаётся прежним: продление — не новое наложение
+    return stampTurnDuration(effect, {
+      ...context,
+      sourceId: effect.sourceActorId,
+    });
+  }
+
+  const perUnit = roundsPerUnit(duration);
+
+  if (perUnit === undefined || typeof duration.value !== 'number') {
+    return undefined;
+  }
+
+  return {
+    ...effect,
+    duration: { ...duration, remaining: duration.value * perUnit },
+  };
 }
 
 /**
@@ -339,7 +696,7 @@ function expiresOnTurnBoundary(effect: ActiveEffect): boolean {
  * @param isInCombat - участвует ли сущность с таким id в бою
  * @returns id наложившего либо `undefined`, если якорь не он или он не в бою
  */
-function resolveReachableSourceId(
+export function resolveReachableSourceId(
   effect: ActiveEffect,
   isInCombat: (entityId: string) => boolean,
 ): string | undefined {
@@ -470,6 +827,8 @@ export interface TurnSaveOutcome {
   total: number;
   /** Успешен ли спас (эффект снят) */
   passed: boolean;
+  /** Исход засчитан без броска (успех или провал); числа тогда условные */
+  forced?: ForcedSaveOutcome;
   /**
    * Спасбросок против урона каждый ход: что даёт успех. Не задан — это
    * повторный спасбросок, снимающий эффект.
@@ -603,7 +962,7 @@ export interface TurnEffectsOptions extends SceneMoveOptions {
   /**
    * Участвует ли наложивший в бою. Срабатывание «ход наложившего», чей
    * наложивший не в бою (или неизвестен), идёт на ходу носителя — так же
-   * деградирует якорь длительности `source`. Без поля (старое ядро) — не в бою.
+   * деградирует якорь длительности `source`. Без поля — не в бою.
    */
   isSourceInCombat?: (sourceId: string) => boolean;
   /** Закончить каст эффекта: действие «Закончить каст» */
@@ -745,9 +1104,6 @@ export function buildEffectSavingThrowContext(
   };
 }
 
-/** Грани кости спасброска */
-const SAVING_THROW_DIE_SIDES = 20;
-
 /**
  * Катает спасбросок сущности против сложности с учётом флагов её состояний.
  *
@@ -806,21 +1162,7 @@ export function rollEffectSavingThrow(
     mode: circumstances?.mode,
   });
 
-  const hasAdvantage = rollMode === 'advantage';
-  const hasDisadvantage = rollMode === 'disadvantage';
-
-  const firstRoll = Math.floor(Math.random() * SAVING_THROW_DIE_SIDES) + 1;
-
-  let roll = firstRoll;
-
-  // Преимущество и помеха гасят друг друга — остаётся обычный бросок
-  if (hasAdvantage !== hasDisadvantage) {
-    const secondRoll = Math.floor(Math.random() * SAVING_THROW_DIE_SIDES) + 1;
-
-    roll = hasAdvantage
-      ? Math.max(firstRoll, secondRoll)
-      : Math.min(firstRoll, secondRoll);
-  }
+  const roll = rollD20WithMode(rollMode);
 
   const bonusDiceFormulas = listSavingThrowBonusKeys(
     ability,
@@ -830,8 +1172,8 @@ export function rollEffectSavingThrow(
       context.effects,
       bonusKey,
       {
-        hasAdvantage,
-        hasDisadvantage,
+        hasAdvantage: rollMode === 'advantage',
+        hasDisadvantage: rollMode === 'disadvantage',
         self: context.self,
         ...(circumstances?.sourceCreatureType
           ? { source: { creatureType: circumstances.sourceCreatureType } }
@@ -1298,8 +1640,8 @@ export interface EntryEffectOptions extends SceneMoveOptions {
    */
   activeTurnActorId?: string | null;
   /**
-   * Закончить каст эффекта: действие «Закончить каст». Без поля (клиент,
-   * старое ядро) снимается только сам эффект.
+   * Закончить каст эффекта: действие «Закончить каст». Без поля (клиент)
+   * снимается только сам эффект.
    */
   endCast?: (effect: ActiveEffect) => void;
   /** Урон события: `@damage` действия «Максимум хитов уменьшается» */
@@ -1734,8 +2076,13 @@ export function formatEffectsSummary(
   for (const save of saveOutcomes) {
     const abilityLabel = ABILITY_LABELS[save.ability];
 
+    // Засчитанный без броска исход костей не имеет — честно так и пишем
+    const rolled = save.forced
+      ? FORCED_SAVE_SUMMARY_LABELS[save.forced]
+      : `[${save.roll}] = ${save.total} vs ${save.dc}`;
+
     lines.push(
-      `${save.effectName}: спас ${abilityLabel} [${save.roll}] = ${save.total} vs ${save.dc} — ${formatSaveStatus(save)}`,
+      `${save.effectName}: спас ${abilityLabel} ${rolled} — ${formatSaveStatus(save)}`,
     );
   }
 

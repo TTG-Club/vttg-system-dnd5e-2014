@@ -1,6 +1,7 @@
 <script setup lang="ts">
-  import type { AbilityType, ActorArmorClass } from '@vtt/shared';
   import type {
+    AbilityType,
+    ActorArmorClass,
     AttackRollMode,
     DeathSavesState,
     DnDActor,
@@ -18,6 +19,7 @@
   import FieldsetLabel from '@/shared_ui/components/FieldsetLabel.vue';
   import { useChatStore } from '@/stores/chatStore';
   import {
+    armorDexterityBonus,
     BASE_UNARMORED_AC,
     buildDeathSavePatch,
     calculateAbilityModifier,
@@ -26,8 +28,11 @@
     DEATH_SAVE_KEY,
     formatDeathSaveSummary,
     getActorAbilityModifiers,
+    getCustomBonusDisplayLabel,
+    getCustomBonusLevels,
     getCustomBonusValue,
     getEntityExhaustionLevel,
+    getLanguageLabel,
     getTotalLevel,
     isActorDead,
     isEntityAtZeroHp,
@@ -79,6 +84,7 @@
   import SheetSettingsGear from './SheetSettingsGear.vue';
   import ToolProficiencyModal from './ToolProficiencyModal.vue';
   import { formatSignedNumber } from './utils/formatSignedNumber';
+  import { isProficiencyCategorySelected } from './utils/proficiencySelection';
   import { getSheetBlockClass } from './utils/sheetBlockClass';
   import WeaponProficiencyModal from './WeaponProficiencyModal.vue';
 
@@ -211,21 +217,23 @@
     const selected = new Set(props.actor.system.proficiencies.armor);
     const badges: string[] = [];
 
-    for (const cat of ARMOR_BADGE_CATEGORIES) {
-      const catKeys = systemDataStore.armorBaseTypes
-        .filter((bt) => bt.category === cat.key)
-        .map((bt) => bt.key);
+    for (const category of ARMOR_BADGE_CATEGORIES) {
+      const categoryItems = systemDataStore.armorBaseTypes.filter(
+        (baseType) => baseType.category === category.key,
+      );
 
-      const allSelected =
-        catKeys.length > 0
-        && catKeys.every((armorKey) => selected.has(armorKey));
+      const allSelected = isProficiencyCategorySelected(
+        selected,
+        category.key,
+        categoryItems,
+      );
 
       if (allSelected) {
-        badges.push(cat.label);
+        badges.push(category.label);
       } else {
-        for (const key of catKeys) {
-          if (selected.has(key)) {
-            badges.push(armorProfNameMap.value.get(key) ?? key);
+        for (const item of categoryItems) {
+          if (selected.has(item.key)) {
+            badges.push(armorProfNameMap.value.get(item.key) ?? item.key);
           }
         }
       }
@@ -273,21 +281,28 @@
     const selected = new Set(props.actor.system.proficiencies.weapons);
     const badges: string[] = [];
 
-    const simpleKeys = systemDataStore.weaponBaseTypes
-      .filter((bt) => bt.category === 'simple')
-      .map((bt) => bt.key);
+    const simpleItems = systemDataStore.weaponBaseTypes.filter(
+      (baseType) => baseType.category === 'simple',
+    );
 
-    const martialKeys = systemDataStore.weaponBaseTypes
-      .filter((bt) => bt.category === 'martial')
-      .map((bt) => bt.key);
+    const martialItems = systemDataStore.weaponBaseTypes.filter(
+      (baseType) => baseType.category === 'martial',
+    );
 
-    const allSimple =
-      simpleKeys.length > 0
-      && simpleKeys.every((weaponKey) => selected.has(weaponKey));
+    const simpleKeys = simpleItems.map((item) => item.key);
+    const martialKeys = martialItems.map((item) => item.key);
 
-    const allMartial =
-      martialKeys.length > 0
-      && martialKeys.every((weaponKey) => selected.has(weaponKey));
+    const allSimple = isProficiencyCategorySelected(
+      selected,
+      'simple',
+      simpleItems,
+    );
+
+    const allMartial = isProficiencyCategorySelected(
+      selected,
+      'martial',
+      martialItems,
+    );
 
     if (allSimple) {
       badges.push(ACTOR_LEFT_PANEL_LABELS.weaponsAllSimple);
@@ -353,10 +368,14 @@
     resolvedValue: () => resolvedStats.value?.proficiencyBonus,
   });
 
+  /** Уровни персонажа для источников «Уровень» своих бонусов */
+  const customBonusLevels = computed(() => getCustomBonusLevels(props.actor));
+
   /** Числа листа, от которых считается вклад своих бонусов */
   const bonusContext = computed<DnDCustomBonusContext>(() => ({
     abilityMods: sheetAbilityMods.value,
     proficiencyBonus: proficiencyBonus.value,
+    ...customBonusLevels.value,
   }));
 
   /** Сводка по костям хитов (Hit Dice) для текущего актора */
@@ -478,12 +497,7 @@
             : undefined;
 
         if (armor) {
-          const maxDex = armor.maxDexBonus;
-
-          const effectiveDex =
-            maxDex === null || maxDex === undefined
-              ? dexMod
-              : Math.min(dexMod, maxDex);
+          const effectiveDex = armorDexterityBonus(dexMod, armor);
 
           const magicBonus = armor.magicBonus ?? 0;
 
@@ -527,7 +541,10 @@
     const parts = [buildArmorClassText()];
 
     for (const bonus of props.actor.system.armorClassBonuses ?? []) {
-      const label = bonus.label.trim() || CUSTOM_BONUS_LABELS.unnamed;
+      const label = getCustomBonusDisplayLabel(
+        bonus,
+        CUSTOM_BONUS_LABELS.unnamed,
+      );
 
       parts.push(
         `${label} ${formatSignedNumber(
@@ -1294,7 +1311,7 @@
           <UBadge
             v-for="language in actor.system.proficiencies.languages"
             :key="language"
-            :label="language"
+            :label="getLanguageLabel(language)"
             color="neutral"
             variant="subtle"
           />
@@ -1396,6 +1413,7 @@
     :settings="actor.system.savingThrowSettings"
     :ability-mods="sheetAbilityMods"
     :proficiency-bonus="proficiencyBonus"
+    :levels="customBonusLevels"
     :saves="savingThrowValues"
     @apply="onSavingThrowSettingsApply"
   />

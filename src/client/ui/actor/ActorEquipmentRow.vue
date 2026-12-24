@@ -2,19 +2,34 @@
   // Корневой вход `@nuxt/ui` — это Nuxt-модуль, типы компонентов он не отдаёт
   import type { DropdownMenuItem } from '@nuxt/ui/components/DropdownMenu.vue';
 
-  import type { DnDGameItem } from '@vtt/shared/system/dnd.js';
+  import type {
+    DnDGameItem,
+    InventoryDropPosition,
+  } from '@vtt/shared/system/dnd.js';
 
   import type { EquipmentAmmunitionBadge, SheetRowStat } from './sheetRowTypes';
 
   import { computed } from 'vue';
 
-  import { isItemDepleted } from '@vtt/shared/system/dnd.js';
+  import { ItemImage } from '@/shared_ui/components';
+  import {
+    canHoldInOffHand,
+    isAwaitingAttunement,
+    isItemDepleted,
+    isOffHandWeapon,
+    isVersatileWeapon,
+  } from '@vtt/shared/system/dnd.js';
 
   import {
     EQUIPMENT_BADGE_HINTS,
     EQUIPMENT_BADGE_LABELS,
+    EQUIPMENT_CONTAINER_LABELS,
+    EQUIPMENT_CONTAINER_OPEN_BUTTON_CLASS,
+    EQUIPMENT_CONTAINER_OPEN_ICON,
     EQUIPMENT_EQUIP_ACTION_LABELS,
+    EQUIPMENT_ROW_MENU_UI,
     SHEET_ROW_ARIA_LABELS,
+    SHEET_ROW_DAMAGE_STAT_KEY,
   } from './constants';
   import SheetRowStats from './SheetRowStats.vue';
   import { getItemIcon } from './utils/itemIcon';
@@ -35,7 +50,34 @@
     isEditMode?: boolean;
     /** Чем заряжено стрелковое оружие; нет — значка нет */
     ammunition?: EquipmentAmmunitionBadge;
+    /** Предмет — мешок, и его можно открыть: показать кнопку «Открыть» */
+    canOpenContainer?: boolean;
+    /**
+     * Тащат ли сейчас эту строку на новое место. Функцией — по той же причине,
+     * что и `resolveDropPosition`
+     */
+    resolveIsDragged?: (itemId: string) => boolean;
+    /**
+     * С какой стороны строки показать черту вставки. Функцией, а не готовым
+     * значением: значение читал бы список, и каждая смена места под курсором
+     * перерисовывала бы все строки разом — жест шёл рывками. Так место читает
+     * сама строка, и перерисовываются только две: откуда черта ушла и куда
+     * пришла
+     */
+    resolveDropPosition?: (itemId: string) => InventoryDropPosition | undefined;
   }
+
+  /**
+   * Черта места вставки. Рисуется псевдоэлементом в промежутке между строками:
+   * отдельный элемент сдвигал бы список под курсором, и цель убегала бы
+   */
+  const DROP_MARK_BASE_CLASS =
+    'before:pointer-events-none before:absolute before:inset-x-0 before:h-0.5 before:rounded-full before:bg-primary';
+
+  const DROP_MARK_POSITION_CLASSES: Record<InventoryDropPosition, string> = {
+    before: 'before:-top-1.25',
+    after: 'before:-bottom-1.25',
+  };
 
   const props = withDefaults(defineProps<Props>(), {
     subtitle: '',
@@ -44,33 +86,74 @@
     isEquipBlocked: false,
     isEditMode: false,
     ammunition: undefined,
+    canOpenContainer: false,
+    resolveIsDragged: undefined,
+    resolveDropPosition: undefined,
   });
+
+  /** Строку сейчас тащат на новое место в списке */
+  const isDragged = computed(
+    () => props.resolveIsDragged?.(props.item.id) ?? false,
+  );
+
+  /** Сторона строки, с которой встанет перетаскиваемый предмет */
+  const dropPosition = computed(() =>
+    props.resolveDropPosition?.(props.item.id),
+  );
 
   const emit = defineEmits<{
     /** Открыть описание предмета */
     'open': [];
     /** Надеть или снять предмет */
     'toggle-equip': [];
-    /** Бросок с плитки параметра (атака и урон катятся вместе) */
+    /** Бросок атаки с плитки «Атака»: попадание, затем урон */
     'roll': [];
+    /** Бросок только урона с плитки «Урон» */
+    'roll-damage': [];
     /** Новое количество предмета */
     'update:quantity': [quantity: number];
     /** Начало перетаскивания строки (хотбар и передача предмета) */
     'dragstart': [event: DragEvent];
+    /**
+     * Над строкой что-то держат: верхняя половина — «перед», нижняя — «после».
+     * Предмет строки едет в событии: списку хватает одного обработчика на все
+     * строки, без замыкания на каждую
+     */
+    'dragover': [
+      event: DragEvent,
+      item: DnDGameItem,
+      position: InventoryDropPosition,
+    ];
+    /** Перетаскивание строки закончилось — где бы её ни отпустили */
+    'dragend': [];
+    /** Открыть окно мешка */
+    'open-container': [];
   }>();
 
   /** Значок предмета для не-оружия: у оружия его рисует `WeaponIcon` */
   const itemIcon = computed(() => getItemIcon(props.item));
 
   /** Универсальное оружие: хват меняется пунктом меню */
-  const isVersatile = computed(
-    () =>
-      props.item.type === 'weapon'
-      && Boolean(props.item.weaponProperties?.includes('versatile')),
-  );
+  const isVersatile = computed(() => isVersatileWeapon(props.item));
 
   const isTwoHanded = computed(
     () => isVersatile.value && Boolean(props.item.twoHandedGrip),
+  );
+
+  /** Оружие во второй руке: отметка ставится пунктом меню */
+  const isOffHand = computed(() => isOffHandWeapon(props.item));
+
+  /**
+   * Надетое одноручное оружие вне второй руки — в основной. Значок парный ко
+   * «Второй руке»: по двум строкам одинаковых кинжалов видно, какой где.
+   * При двуручном хвате руку называет его значок.
+   */
+  const isMainHand = computed(
+    () =>
+      Boolean(props.item.equipped)
+      && canHoldInOffHand(props.item)
+      && !isOffHand.value
+      && !isTwoHanded.value,
   );
 
   /**
@@ -78,9 +161,7 @@
    * не работают, и значок об этом предупреждает. У необязательной настройки
    * (`optional`) предупреждения нет — предмет работает и без неё.
    */
-  const isAttunementRequired = computed(
-    () => props.item.magicAttunement === 'required' && !props.item.isAttuned,
-  );
+  const isAttunementRequired = computed(() => isAwaitingAttunement(props.item));
 
   const isAttuned = computed(
     () =>
@@ -120,13 +201,29 @@
   const isDepleted = computed(() => isItemDepleted(props.item));
 
   /**
-   * Надетый предмет виден в списке издалека — по тёплой обводке строки,
-   * закончившийся — по тусклой строке.
+   * Закончившийся предмет виден по тусклой строке. Надетый строку не красит:
+   * о нём говорят горящий значок и метка «Надет» — так же, как значок у
+   * подготовленного заклинания, и списки обеих вкладок читаются одинаково.
    */
-  const rowClass = computed(() => [
-    props.item.equipped ? 'bg-primary/5 ring-1 ring-primary/50 ring-inset' : '',
-    isDepleted.value ? 'opacity-60' : '',
-  ]);
+  const rowClass = computed(() => {
+    const classes: string[] = [];
+
+    // Строка в пути тускнеет сильнее закончившегося предмета: видно, что тащат
+    if (isDragged.value) {
+      classes.push('opacity-40');
+    } else if (isDepleted.value) {
+      classes.push('opacity-60');
+    }
+
+    if (dropPosition.value) {
+      classes.push(
+        DROP_MARK_BASE_CLASS,
+        DROP_MARK_POSITION_CLASSES[dropPosition.value],
+      );
+    }
+
+    return classes;
+  });
 
   const quantity = computed(() => props.item.quantity ?? 1);
 
@@ -171,28 +268,72 @@
     emit('update:quantity', Number(event.target.value));
   }
 
+  function handleOpenContainer(): void {
+    emit('open-container');
+  }
+
   function handleDragStart(event: DragEvent): void {
     emit('dragstart', event);
   }
 
   /**
-   * Бросок с плитки: у листа он один на попадание и урон, поэтому обе плитки
-   * оружия открывают одну и ту же модалку — какую нажали, неважно.
+   * Сообщает, с какой стороны строки держат перетаскиваемое: граница — середина
+   * строки. Принять ли жест, решает список — строка не знает, что тащат.
+   *
+   * @param event - событие dragover
    */
-  function handleRoll(): void {
+  function handleDragOver(event: DragEvent): void {
+    const row = event.currentTarget;
+
+    if (!(row instanceof HTMLElement)) {
+      return;
+    }
+
+    const bounds = row.getBoundingClientRect();
+
+    emit(
+      'dragover',
+      event,
+      props.item,
+      event.clientY < bounds.top + bounds.height / 2 ? 'before' : 'after',
+    );
+  }
+
+  function handleDragEnd(): void {
+    emit('dragend');
+  }
+
+  /**
+   * Бросок с плитки: «Атака» ведёт обычным путём удара (попадание, затем
+   * урон), «Урон» катит только урон — игроки бросают его и отдельно от атаки.
+   *
+   * @param stat - нажатая плитка
+   */
+  function handleRoll(stat: SheetRowStat): void {
+    if (stat.key === SHEET_ROW_DAMAGE_STAT_KEY) {
+      emit('roll-damage');
+
+      return;
+    }
+
     emit('roll');
   }
 </script>
 
 <template>
-  <UContextMenu :items="menuItems">
+  <UContextMenu
+    :items="menuItems"
+    :ui="EQUIPMENT_ROW_MENU_UI"
+  >
     <!-- Свой @container: строка перестраивается по ширине самого списка, а не
       окна — лист персонажа бывает узким и на широком экране -->
     <div
-      class="@container flex flex-col rounded-lg border border-default/50 bg-elevated/20 transition-colors hover:border-primary/60"
+      class="@container relative flex flex-col rounded-lg border border-default/50 bg-elevated/20 transition-colors hover:border-primary/60"
       :class="rowClass"
       :draggable="true"
       @dragstart="handleDragStart"
+      @dragover="handleDragOver"
+      @dragend="handleDragEnd"
     >
       <!-- Перестроение по ступени контейнера, а не по факту переполнения: до
         @xl (36rem) значок с названием занимают всю первую строку, а плитки,
@@ -212,17 +353,26 @@
               :aria-label="`${equipActionLabel}: ${item.name}`"
               @click.left.exact.prevent.stop="handleEquipToggle"
             >
-              <WeaponIcon
-                v-if="item.type === 'weapon'"
-                :base-type="item.baseType"
-                class="size-5"
-              />
+              <!-- Картинка меньше кнопки: по её рамке и фону видно, надет ли
+                предмет -->
+              <ItemImage
+                :image="item.image"
+                :icon="itemIcon"
+                class="size-8"
+              >
+                <WeaponIcon
+                  v-if="item.type === 'weapon'"
+                  :base-type="item.baseType"
+                  :range-type="item.rangeType"
+                  class="size-5"
+                />
 
-              <UIcon
-                v-else
-                :name="itemIcon"
-                class="size-5"
-              />
+                <UIcon
+                  v-else
+                  :name="itemIcon"
+                  class="size-5"
+                />
+              </ItemImage>
             </button>
           </UTooltip>
 
@@ -231,7 +381,7 @@
             остаётся прежним -->
           <button
             type="button"
-            class="flex min-w-0 grow cursor-pointer flex-col text-left after:absolute after:inset-0 after:cursor-pointer"
+            class="flex min-w-0 grow cursor-pointer flex-col gap-1 text-left after:absolute after:inset-0 after:cursor-pointer"
             :aria-label="`${SHEET_ROW_ARIA_LABELS.openItem}: ${item.name}`"
             @click.left.exact.prevent="handleOpen"
           >
@@ -269,6 +419,31 @@
                   class="relative z-10 shrink-0"
                 >
                   {{ EQUIPMENT_BADGE_LABELS.twoHanded }}
+                </UBadge>
+              </UTooltip>
+
+              <UBadge
+                v-if="isMainHand"
+                color="primary"
+                variant="subtle"
+                size="sm"
+                class="shrink-0"
+              >
+                {{ EQUIPMENT_BADGE_LABELS.mainHand }}
+              </UBadge>
+
+              <!-- Без значка урон без плюса характеристики выглядел бы ошибкой -->
+              <UTooltip
+                v-if="isOffHand"
+                :text="EQUIPMENT_BADGE_HINTS.offHand"
+              >
+                <UBadge
+                  color="primary"
+                  variant="subtle"
+                  size="sm"
+                  class="relative z-10 shrink-0"
+                >
+                  {{ EQUIPMENT_BADGE_LABELS.offHand }}
                 </UBadge>
               </UTooltip>
 
@@ -357,6 +532,22 @@
         <!-- Количество и меню держатся вместе и прижимаются вправо. Слой z-10
           поднимает их над подложкой названия, накрывающей всю строку -->
         <div class="relative z-10 ml-auto flex shrink-0 items-center gap-1">
+          <UTooltip
+            v-if="canOpenContainer"
+            :text="EQUIPMENT_CONTAINER_LABELS.open"
+          >
+            <UButton
+              :icon="EQUIPMENT_CONTAINER_OPEN_ICON"
+              color="neutral"
+              variant="ghost"
+              size="sm"
+              square
+              :class="EQUIPMENT_CONTAINER_OPEN_BUTTON_CLASS"
+              :aria-label="`${EQUIPMENT_CONTAINER_LABELS.open}: ${item.name}`"
+              @click.left.exact.prevent.stop="handleOpenContainer"
+            />
+          </UTooltip>
+
           <UButton
             icon="tabler:minus"
             color="neutral"
@@ -395,6 +586,7 @@
           <UDropdownMenu
             :items="menuItems"
             :content="{ align: 'end' }"
+            :ui="EQUIPMENT_ROW_MENU_UI"
           >
             <UButton
               icon="tabler:dots-vertical"

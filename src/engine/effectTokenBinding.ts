@@ -16,18 +16,21 @@
  * @module system/dnd/effectTokenBinding
  */
 
-import type { DamagePart } from '@vtt/shared';
-
 import type { ActiveEffect, EffectChange } from './activeEffectTypes.js';
 import type { EffectPay } from './effectPayTypes.js';
 import type {
   EffectTrigger,
   EffectTriggerAction,
 } from './effectTriggerTypes.js';
+import type { DamagePart } from './types.js';
 
 import { resolveDiceCountExpressions } from './diceCountExpressions.js';
 import { priceHasAmount } from './effectPayTypes.js';
 import { listEffectSaveDcs, mapEffectSaveDcs } from './effectSaveDc.js';
+import {
+  listTriggerBranches,
+  mapTriggerBranches,
+} from './effectTriggerTypes.js';
 
 /**
  * Токен целиком: `@classLevels` или `@castLevelX` — не он, и подменять в них
@@ -263,6 +266,20 @@ export function triggerUsesToken(
   trigger: EffectTrigger,
   token: string,
 ): boolean {
+  // Варианты «на выбор» несут свои действия и цену
+  return listTriggerBranches(trigger).some((branch) =>
+    branchUsesToken(branch, token),
+  );
+}
+
+/**
+ * Есть ли токен в формулах одной ветки срабатывания.
+ *
+ * @param trigger - ветка срабатывания (без вариантов)
+ * @param token - токен с `@`
+ * @returns `true`, если подставлять есть куда
+ */
+function branchUsesToken(trigger: EffectTrigger, token: string): boolean {
   return (
     trigger.actions.some((action) =>
       listActionFormulas(action).some((formula) => hasToken(formula, token)),
@@ -289,6 +306,24 @@ export function bindTriggerToken(
     return trigger;
   }
 
+  return mapTriggerBranches(trigger, (branch) =>
+    bindBranchToken(branch, token, replacement),
+  );
+}
+
+/**
+ * Ветка срабатывания с числом вместо токена в формулах действий и цены.
+ *
+ * @param trigger - ветка срабатывания (без вариантов)
+ * @param token - токен с `@`
+ * @param replacement - число
+ * @returns ветка с подставленным числом
+ */
+function bindBranchToken(
+  trigger: EffectTrigger,
+  token: string,
+  replacement: number,
+): EffectTrigger {
   /**
    * Подставляет число в одну формулу.
    *

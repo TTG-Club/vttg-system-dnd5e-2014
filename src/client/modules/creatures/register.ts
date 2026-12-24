@@ -13,6 +13,7 @@ import type { CreatureEntry } from '../../composables/useEntityDetailModals';
 import { useWorldStore } from '@/stores/worldStore';
 import { getCompendiumMediaUrl, isRecord } from '@vtt/shared';
 
+import { registerCreatureSizeChoice } from '../../composables/creatureSizeChoice';
 import { useEntityDetailModals } from '../../composables/useEntityDetailModals';
 import CreatureListItem from '../../ui/creature/CreatureListItem.vue';
 
@@ -35,9 +36,6 @@ function isCreatureEntry(entry: unknown): entry is CreatureEntry {
  * «слишком часто», и строки оставались пустыми. Мир скачивает картинку один раз
  * и дальше отдаёт с диска.
  *
- * Маршрут кэша появился в VTTG 0.9.473 — отсюда `compatibility.minimum` в
- * манифесте: на приложении постарше система просто не запустится.
- *
  * @param imageUrl - ссылка на картинку токена из записи компендиума
  * @returns ссылку для строки списка; `undefined`, если картинки у записи нет
  */
@@ -49,6 +47,9 @@ function resolveListImageUrl(imageUrl: string | undefined): string | undefined {
 
 /** Регистрирует существ D&D 5e: карточка сущности (через SDK). */
 export function register(api: ClientSystemAPI): void {
+  // Существо «Средний или Маленький» спрашивает размер, встав на сцену
+  registerCreatureSizeChoice();
+
   api.entityCard({
     type: 'creature',
     listItemComponent: CreatureListItem,

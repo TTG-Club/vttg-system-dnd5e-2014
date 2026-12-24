@@ -146,7 +146,7 @@
 <template>
   <div class="flex flex-col gap-2">
     <div class="flex items-center justify-between gap-2">
-      <span class="text-xs font-medium text-default">
+      <span class="text-sm text-toned">
         {{ EFFECT_MODIFIERS_STEP_LABELS.flagsTitle }}
       </span>
 
@@ -179,7 +179,7 @@
 
     <p
       v-if="rows.length === 0"
-      class="rounded-md border border-dashed border-default px-3 py-2 text-center text-xs text-dimmed"
+      class="py-2 text-center text-xs text-dimmed"
     >
       {{ EFFECT_MODIFIERS_STEP_LABELS.flagsEmpty }}
     </p>

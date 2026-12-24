@@ -17,53 +17,71 @@ import type {
   Spell,
 } from '@vtt/shared/system/dnd.js';
 
+import type { AttackChoiceView } from './attackKindChoice';
+import type { TargetedAttackRoll } from './attackRollMode';
 import type { AttackRollSnapshot } from './attackRollSnapshot';
+import type { BonusPartsRollContext } from './useBonusDamageParts';
 import type { RolledSpellDamagePart } from './useSpellResolution';
 
 import { useChatStore } from '@/stores/chatStore';
 import { useTargetStore } from '@/stores/targetStore';
 import { useWorldStore } from '@/stores/worldStore';
 import {
+  buildWeaponRollContext,
   calculateWeaponAttackModifier,
   checkRange,
   evaluateConditionalBonuses,
   getAttackBonusKey,
   getAttackFlagCategory,
   getDamageBonusKey,
+  getWeaponDamageParts,
   getWeaponPrimaryDamageType,
   isSaveAbility,
   isTargetAtFullHp,
+  isUnarmedManeuver,
+  isUnarmedStrikeWeapon,
+  resolveDecidedStrikeBlock,
+  resolveWeaponAttackAbility,
   resolveWeaponSaveDc,
+  withLoadedAmmunition,
 } from '@vtt/shared/system/dnd.js';
 
 import {
   ACTOR_EQUIPMENT_TAB_LABELS,
   ACTOR_SPELLS_TAB_LABELS,
+  DAMAGE_ONLY_ROLL_TITLE_PREFIX,
   SPELL_DAMAGE_ROLL_BUTTON,
 } from '../ui/actor/constants';
 import {
   recordEntityActionSpend,
+  recordEntityFreeStrike,
   runWithWeaponAttackCost,
 } from './actionSpend';
-import { runWeaponAttackChoices } from './attackKindChoice';
+import { offerAfterHitSpells } from './afterHitSpellCast';
+import { runWeaponAttackChoices, withAttackKindNote } from './attackKindChoice';
 import {
   resolveTargetedAttackRoll,
   resolveTargetedCritThreshold,
 } from './attackRollMode';
 import { listAttackResolutionEntities } from './attackRollSnapshot';
+import { buildAmmunitionPool } from './carriedAmmunition';
 import { requestDamageTypeChoiceFor } from './damageTypeChoice';
 import { buildRollSourceKey, openDiceRollWindow } from './diceRollWindow';
 import {
   prepareAmmunitionShot,
   spendShotAmmunition,
 } from './effectActivationUse';
+import { isEntityInCombat, resolveCombatRound } from './encounterTurn';
 import { refuseWhilePaused } from './pauseLock';
 import { buildRollBonusEvaluator } from './rollBonusEvaluator';
 import { refuseWhileSheetEditing } from './sheetEditLock';
+import { openUnarmedManeuverWindow } from './unarmedManeuverRoll';
+import { resolveUnarmedStrikeChatIcon } from './unarmedStrikeIcon';
 import { useBonusDamageParts } from './useBonusDamageParts';
 import {
   buildEntityFormulaContext,
   collectEffectsWithAuras,
+  listAmbientEffects,
   resolveEntityStats,
 } from './useResolvedStats';
 import {
@@ -147,10 +165,24 @@ export function checkWeaponRangeOnScene(
   }
 
   return {
-    ...checkRange(weapon, measurement.distance),
+    ...checkRange(weapon, measurement.distance, measurement.scene),
     distance: measurement.distance,
     unitLabel: measurement.unitLabel,
   };
+}
+
+/**
+ * Свой значок карточек удара в чате: у безоружного удара — кулак (на старом
+ * ядре — запасной меч, `resolveUnarmedStrikeChatIcon`), у оружия своего нет —
+ * карточка берёт значок вида атаки, как раньше.
+ *
+ * @param weapon - оружие удара
+ * @returns имя значка для `ChatBlock.icon` или `undefined`
+ */
+export function resolveWeaponChatIcon(weapon: DnDGameItem): string | undefined {
+  return isUnarmedStrikeWeapon(weapon)
+    ? resolveUnarmedStrikeChatIcon()
+    : undefined;
 }
 
 /**
@@ -188,7 +220,10 @@ export function startWeaponAttack(
     attacker,
     sourceWeapon.name,
     port.refuse,
-    (attackCost) => {
+    (attackCost, strike) => {
+      // Удар из запаса «Шквала ударов»: хода не тратит, тратит единицу запаса
+      const freeStrike = strike?.freeStrike === true;
+
       // Стрелковое оружие стреляет боеприпасом, если лист их ведёт: без него
       // атаки нет, его бонус и эффекты идут в бросок
       const shot = prepareAmmunitionShot(attacker, sourceWeapon);
@@ -199,39 +234,148 @@ export function startWeaponAttack(
 
       const ammunitionId = shot.ammunition?.id;
 
-      runWeaponAttackChoices(shot.weapon, attacker.id, (weapon) => {
-        if (!weapon.damageParts?.length) {
-          return;
-        }
+      runWeaponAttackChoices(
+        shot.weapon,
+        attacker.id,
+        (weapon, attackChoice) => {
+          if (!weapon.damageParts?.length) {
+            return;
+          }
 
-        // Дистанция до выбранной цели (`checkRange`): за пределом — отказ, на
-        // дальней дистанции — помеха
-        const { targetTokenId } = useTargetStore();
+          // Дистанция до выбранной цели (`checkRange`): за пределом — отказ, на
+          // дальней дистанции — помеха
+          const { targetTokenId } = useTargetStore();
 
-        const rangeCheck = targetTokenId
-          ? checkWeaponRangeOnScene(weapon, attacker.id, targetTokenId)
-          : null;
+          const rangeCheck = targetTokenId
+            ? checkWeaponRangeOnScene(weapon, attacker.id, targetTokenId)
+            : null;
 
-        if (rangeCheck && !rangeCheck.allowed) {
-          refuseOutOfReach(weapon.name, rangeCheck);
+          if (rangeCheck && !rangeCheck.allowed) {
+            refuseOutOfReach(weapon.name, rangeCheck);
 
-          return;
-        }
+            return;
+          }
 
-        openWeaponAttackRoll(weapon, attacker, port, {
-          isDisadvantage: Boolean(rangeCheck?.disadvantage),
           // Боеприпас и действие хода тратятся, когда бросок пошёл, а не при
-          // открытии окна
-          commit: () => {
+          // открытии окна. Окно могло простоять: бьющий стал недееспособным,
+          // ход заняло другое действие, запас «Шквала» ушёл другим окном —
+          // тогда отказ с причиной (ляжет и в само окно), и ничего не
+          // тратится. Цена удара уже решена — перепроверяется она же
+          const commit = (): boolean => {
+            const current = port.readAttacker();
+
+            const blocked = current
+              ? resolveDecidedStrikeBlock(
+                  current,
+                  { cost: attackCost, freeStrike },
+                  listAmbientEffects(current.id),
+                  isEntityInCombat(current.id),
+                )
+              : null;
+
+            if (blocked) {
+              port.refuse(blocked);
+
+              return false;
+            }
+
             if (ammunitionId) {
               port.spendAmmunition(ammunitionId);
             }
 
-            recordEntityActionSpend(attacker.id, attackCost, true);
+            if (freeStrike) {
+              recordEntityFreeStrike(attacker.id);
+            } else {
+              recordEntityActionSpend(attacker.id, attackCost, true);
+            }
 
             return true;
-          },
-        });
+          };
+
+          // Захват и толчок: броска атаки нет, цена хода та же, что у удара
+          const { unarmedMode } = attackChoice;
+
+          if (unarmedMode && isUnarmedManeuver(unarmedMode)) {
+            openUnarmedManeuverWindow(weapon, attacker, port, {
+              maneuver: unarmedMode,
+              shoveOutcome: attackChoice.shoveOutcome,
+              attackChoice,
+              commit,
+              // Эффект приёма ложится тем же разбором, что удар оружием
+              apply: (spell, dc) =>
+                applyWeaponAttackParts(attacker.id, spell, [], dc, {
+                  chatIcon: resolveWeaponChatIcon(weapon),
+                }),
+            });
+
+            return;
+          }
+
+          openWeaponAttackRoll(weapon, attacker, port, {
+            isDisadvantage: Boolean(rangeCheck?.disadvantage),
+            attackChoice,
+            commit,
+            ...(freeStrike ? { flurryStrike: true } : {}),
+          });
+        },
+        {},
+        // Приёмы «Захват» и «Толчок» — у безоружного удара с броском атаки
+        { maneuvers: true },
+      );
+    },
+    // Безоружный удар носителя «Боевых искусств» идёт и бонусным действием
+    { unarmed: isUnarmedStrikeWeapon(sourceWeapon) },
+  );
+}
+
+/**
+ * Бросает только урон оружия — без броска попадания: игроки кидают урон и
+ * отдельно от атаки (атаку бросили настоящими костями, мастер попросил
+ * перебросить урон). Без цели урон уходит в чат; по выбранной цели он
+ * ложится как попадание.
+ *
+ * Действие хода и боеприпас не тратятся: их тратит атака, а бросок костей
+ * урона — не удар. Числа при этом те же, что у выстрела: бонус заряженного
+ * боеприпаса в счёте.
+ *
+ * @param sourceWeapon - оружие; вид атаки ещё не выбран
+ * @param port - вход удара
+ */
+export function startWeaponDamageRoll(
+  sourceWeapon: DnDGameItem,
+  port: WeaponAttackPort,
+): void {
+  // Лист в режиме правки — числа урона ещё не сохранены
+  if (refuseWhileSheetEditing(port.attackerId)) {
+    return;
+  }
+
+  // Игра на паузе: урон по выбранной цели меняет её хиты
+  if (refuseWhilePaused()) {
+    return;
+  }
+
+  const attacker = port.readAttacker();
+
+  if (!attacker) {
+    return;
+  }
+
+  runWeaponAttackChoices(
+    withLoadedAmmunition(
+      buildAmmunitionPool(attacker.id, attacker.equipment ?? []),
+      sourceWeapon,
+    ),
+    attacker.id,
+    (weapon, attackChoice) => {
+      if (!weapon.damageParts?.length) {
+        return;
+      }
+
+      openWeaponAttackRoll(weapon, attacker, port, {
+        isDisadvantage: false,
+        damageOnly: true,
+        attackChoice,
       });
     },
   );
@@ -247,13 +391,26 @@ export function startWeaponAttack(
  * @param port - вход удара
  * @param options - помеха по дистанции и расход перед броском
  * @param options.isDisadvantage - стартовать с помехой
- * @param options.commit - расход боеприпаса и хода, когда бросок пошёл
+ * @param options.commit - расход боеприпаса и хода, когда бросок пошёл; нет —
+ *   бросок ничего не тратит
+ * @param options.damageOnly - только урон: броска попадания нет, урон по
+ *   выбранной цели ложится как попадание
+ * @param options.attackChoice - выбор перед атакой: вид атаки для подписи
+ *   броска и переключатели вида и хвата в окне; нет — выбирать не из чего
+ * @param options.flurryStrike - удар из запаса бесплатных ударов («Шквал
+ *   ударов»): условие «удар из запаса» у бонусов и срабатываний
  */
 export function openWeaponAttackRoll(
   weapon: DnDGameItem,
   attacker: DnDSceneEntity,
   port: WeaponAttackPort,
-  options: { isDisadvantage: boolean; commit: () => boolean },
+  options: {
+    isDisadvantage: boolean;
+    commit?: () => boolean;
+    damageOnly?: boolean;
+    attackChoice?: AttackChoiceView;
+    flurryStrike?: boolean;
+  },
 ): void {
   const resolvedStats = resolveEntityStats(attacker);
 
@@ -269,6 +426,9 @@ export function openWeaponAttackRoll(
 
   // Оружие со спасброском: цель кидает спас, броска попадания нет
   const hasSave = isSaveAbility(weapon.saveType);
+
+  // Бросок попадания: его нет у оружия со спасброском и у «только урона»
+  const rollsAttack = !hasSave && !options.damageOnly;
   const weaponSaveDC = resolveWeaponSaveDc(baseMod);
   const incomingAttackType = getAttackFlagCategory(weapon.rangeType);
 
@@ -277,6 +437,22 @@ export function openWeaponAttackRoll(
     incomingAttackType,
     { forceDisadvantage: options.isDisadvantage },
   );
+
+  // Цель сменили при открытом окне: режим считается по новой цели, и помеха
+  // дистанции — тоже по ней. Атакующий перечитывается: окно живёт дольше
+  // момента открытия
+  const resolveRollMode = (): TargetedAttackRoll => {
+    const current = port.readAttacker() ?? attacker;
+    const { targetTokenId } = useTargetStore();
+
+    const rangeCheck = targetTokenId
+      ? checkWeaponRangeOnScene(weapon, current.id, targetTokenId)
+      : null;
+
+    return resolveTargetedAttackRoll(current, incomingAttackType, {
+      forceDisadvantage: Boolean(rangeCheck?.disadvantage),
+    });
+  };
 
   const { buildWeaponRollSetup, buildTargetHpContext, buildTargetTypeContext } =
     useBonusDamageParts();
@@ -293,55 +469,81 @@ export function openWeaponAttackRoll(
   });
 
   // Тип урона на выбор спрашивает окно броска: части урона решает оно само,
-  // а эффекты оружия на цель получают тот же тип здесь
+  // а эффекты оружия на цель получают тот же тип здесь. Вопрос — по частям
+  // урона с заменами эффектов: тип на выбор «Усиленных ударов» лежит в них
   let weaponSpell = weaponPartsSetup.pseudoSpell;
 
   const damageTypeChoice = requestDamageTypeChoiceFor(
-    weapon,
+    { ...weapon, damageParts: getWeaponDamageParts(weapon, resolvedStats) },
     weaponPartsSetup.pseudoSpell,
     (chosen) => {
       weaponSpell = chosen;
     },
   );
 
+  // Вид атаки — в подписи броска: с ней он попадает в запись броска в чате.
+  // В заголовке окна его нет: там он виден переключателем
+  const rollLabel = withAttackKindNote(weapon.name, options.attackChoice?.note);
+
+  // Значок карточек этого удара: шапка броска атаки и отдельная карточка
+  // урона («только урон», урон без карточки атаки)
+  const chatIcon = resolveWeaponChatIcon(weapon);
+
   openDiceRollWindow(
     {
-      title: `${ACTOR_EQUIPMENT_TAB_LABELS.attackRollPrefix}${weapon.name}`,
-      rollLabel: weapon.name,
+      title: `${options.damageOnly ? DAMAGE_ONLY_ROLL_TITLE_PREFIX : ACTOR_EQUIPMENT_TAB_LABELS.attackRollPrefix}${weapon.name}`,
+      rollLabel,
+      rollSwitches: options.attackChoice?.rollSwitches,
       actorName: attacker.name,
-      rollButtonText: hasSave
-        ? SPELL_DAMAGE_ROLL_BUTTON
-        : ACTOR_SPELLS_TAB_LABELS.attackRoll,
+      rollButtonText: rollsAttack
+        ? ACTOR_SPELLS_TAB_LABELS.attackRoll
+        : SPELL_DAMAGE_ROLL_BUTTON,
       // Формула для показа: бросок идёт многочастным путём по частям
       formula: weaponPartsSetup.baseParts[0]?.formula ?? '',
-      attackModifier: hasSave ? undefined : baseMod,
-      evaluateBonusRollFormulas: hasSave
-        ? undefined
-        : buildRollBonusEvaluator(
+      attackModifier: rollsAttack ? baseMod : undefined,
+      evaluateBonusRollFormulas: rollsAttack
+        ? buildRollBonusEvaluator(
             () =>
               useWorldEntities().findCurrentDndEntity(attacker.id)
               ?? port.readAttacker(),
             attackKey,
-          ),
+            {
+              ...buildWeaponRollContext(weapon),
+              ...(options.flurryStrike ? { flurryStrike: true } : {}),
+            },
+          )
+        : undefined,
       initialRollMode: weaponAttackRoll.mode,
       rollModeReasons: weaponAttackRoll.reasons,
+      resolveRollMode,
+      sneakAttack: rollsAttack ? weaponPartsSetup.sneakAttack : undefined,
       critThreshold: resolveTargetedCritThreshold(
         attacker,
         resolvedStats.critThreshold,
       ),
       incomingAttackType,
-      evaluateConditionalBonuses: (modalContext: {
-        hasAdvantage: boolean;
-        hasDisadvantage: boolean;
-      }) => {
+      // Безоружный удар — не оружие: срабатывания видят вид «безоружная»
+      unarmedAttack: isUnarmedStrikeWeapon(weapon),
+      chatIcon,
+      // Удар из запаса «Шквала ударов» — для условия «удар из запаса»
+      flurryStrike: options.flurryStrike === true,
+      // Характеристика атаки — для условия срабатываний «атака Силой»
+      attackAbility: resolveWeaponAttackAbility(
+        attacker,
+        weapon,
+        resolvedStats,
+      ),
+      evaluateConditionalBonuses: (modalContext: BonusPartsRollContext) => {
         // Хиты цели читаются в момент броска — для условий target.hp.*
         // («Убийца»); предмет броска — для «только этим предметом»
         const rollContext = {
           ...modalContext,
           target: buildTargetHpContext(undefined, attacker.id),
-          itemId: weapon.id,
-          // Свойства оружия — для условия «метательным оружием»
-          weaponProperties: weapon.weaponProperties ?? [],
+          combatRound: resolveCombatRound(),
+          // Предмет, свойства и дальность оружия, признак безоружного удара —
+          // для «метательным оружием», «дальнобойного» и «безоружной атаки»
+          ...buildWeaponRollContext(weapon),
+          ...(options.flurryStrike ? { flurryStrike: true } : {}),
         };
 
         // Условный бонус может быть формулой (`@prof`, `@mod.dex`) — от
@@ -374,14 +576,20 @@ export function openWeaponAttackRoll(
       onRollParts: (
         parts: RolledSpellDamagePart[],
         attack?: AttackRollSnapshot,
-      ) =>
-        applyWeaponAttackParts(
-          attacker.id,
-          weaponSpell,
-          parts,
-          weaponSaveDC,
+      ) => {
+        applyWeaponAttackParts(attacker.id, weaponSpell, parts, weaponSaveDC, {
           attack,
-        ),
+          chatIcon,
+        });
+
+        // Урон удара брошен — после попадания можно наложить заклинание
+        // «сразу после попадания» (кары): его урон — урон этой атаки
+        offerAfterHitSpells(attacker.id, {
+          attack,
+          critical: parts.some((part) => part.critical === true),
+          attackType: incomingAttackType,
+        });
+      },
       damageTypeChoice,
       // Расход одноразовых эффектов «следующей атаки» (Злая насмешка и т.п.)
       attackerId: attacker.id,
@@ -390,7 +598,9 @@ export function openWeaponAttackRoll(
     // боеприпас тратит бросок — замена ничего не тратит
     {
       sourceKey: buildRollSourceKey(attacker.id, 'weapon', weapon.id),
-      commit: options.commit,
+      ...(options.commit ? { commit: options.commit } : {}),
+      // Выбор из самого окна (вид атаки, хват) обновляет его на месте
+      ...(options.attackChoice?.inPlace ? { inPlace: true } : {}),
     },
   );
 }
@@ -403,16 +613,21 @@ export function openWeaponAttackRoll(
  * @param pseudoSpell - псевдо-заклинание оружия (со спасброском оружия)
  * @param parts - брошенные части урона
  * @param spellSaveDC - Сл спасброска оружия
- * @param attack - снимок броска атаки: стороны удара считаются с эффектами,
- *   которые бросок израсходовал
+ * @param options - снимок броска и значок карточки
+ * @param options.attack - снимок броска атаки: стороны удара считаются с
+ *   эффектами, которые бросок израсходовал
+ * @param options.chatIcon - значок шапки отдельной карточки итога
+ *   ({@link resolveWeaponChatIcon}); нет — шапка без значка
  */
 export function applyWeaponAttackParts(
   attackerId: string,
   pseudoSpell: Spell,
   parts: RolledSpellDamagePart[],
   spellSaveDC: number,
-  attack?: AttackRollSnapshot,
+  options: { attack?: AttackRollSnapshot; chatIcon?: string } = {},
 ): void {
+  const { attack, chatIcon } = options;
+
   const socket = useChatStore().getSocket();
   const actors = listAttackResolutionEntities(attack);
 
@@ -429,6 +644,7 @@ export function applyWeaponAttackParts(
       socket,
       casterId: attackerId,
       attack,
+      ...(chatIcon ? { chatIcon } : {}),
     },
     parts,
     { scene: useWorldStore().currentScene },

@@ -45,15 +45,20 @@
     hasCreatureSpellGroupUsesLeft,
     isCreatureSpellPoolMode,
     isSpell,
+    resolveHotbarIcon,
+    resolveSpellGroupLimit,
+    SPELL_ICON,
     SPELL_SCHOOL_LABELS,
     SPELL_USES_RECOVERY_LABELS,
     syncCreatureSpellcastingUses,
   } from '@vtt/shared/system/dnd.js';
 
   import { refuseSpellCast } from '../../composables/actionRefusal';
+  import { findSpellGroupLimitBlock } from '../../composables/creatureActionLimit';
   import {
     createCreatureSpellCasterPort,
     startCreatureSpellCast,
+    startCreatureSpellDamageRoll,
   } from '../../composables/creatureSpellCast';
   import {
     describeDamageVariantsStat,
@@ -76,6 +81,7 @@
     MODAL_BUTTON_LABELS,
     REF_PICKER_LABELS,
     SHEET_FILTER_LABELS,
+    SHEET_ROW_DAMAGE_STAT_KEY,
     SHEET_ROW_MENU_LABELS,
     SPELL_MENU_LABELS,
     SPELL_MIME,
@@ -84,15 +90,15 @@
   } from '../actor/constants';
   import FilterChip from '../actor/FilterChip.vue';
   import FilterResetButton from '../actor/FilterResetButton.vue';
+  import SheetSearchInput from '../actor/SheetSearchInput.vue';
   import { describeSpellDamageDisplay } from '../actor/utils/formatSpellDamageDisplay';
   import {
     CREATURE_EMPTY_LABELS,
-    CREATURE_RECHARGE_HINTS,
-    CREATURE_RECHARGE_LABELS,
     CREATURE_SPELL_BLOCKS_LABELS,
     CREATURE_SPELL_RECOVERY_CHIPS,
     CREATURE_SPELL_REF_MIME,
     CREATURE_SPELLCASTING_LABELS,
+    describeActionLimitBadge,
     getCreatureSpellGroupLabel,
   } from './constants';
   import CreatureSpellBlockCard from './CreatureSpellBlockCard.vue';
@@ -343,10 +349,6 @@
     pickedRecoveries.value = next;
   }
 
-  function clearSearch(): void {
-    searchQuery.value = '';
-  }
-
   /** Нажатие на «Сбросить»: список возвращается целиком */
   function resetFilters(): void {
     pickedRecoveries.value = new Set();
@@ -430,7 +432,7 @@
 
     if (damage.formula) {
       stats.push({
-        key: 'damage',
+        key: SHEET_ROW_DAMAGE_STAT_KEY,
         label: SPELL_STAT_LABELS.damage,
         value: formatDamageTileFormula(damage.baseFormula),
         accent: true,
@@ -621,6 +623,15 @@
 
           const isPool = isCreatureSpellPoolMode(group.mode);
 
+          // Перезарядка и «раз в N ходов» — тем же значком, что у действий
+          const limitBadge = describeActionLimitBadge(
+            resolveSpellGroupLimit(group),
+          );
+
+          const isLimitSpent = props.creature
+            ? findSpellGroupLimitBlock(props.creature, group) !== null
+            : false;
+
           return {
             group,
             title: getCreatureSpellGroupLabel(group),
@@ -628,13 +639,9 @@
               isPool && group.uses
                 ? `${group.uses.current}/${group.uses.max}`
                 : undefined,
-            isExhausted: !hasCreatureSpellGroupUsesLeft(group),
-            rechargeLabel: group.recharge
-              ? CREATURE_RECHARGE_LABELS[group.recharge]
-              : undefined,
-            rechargeHint: group.recharge
-              ? CREATURE_RECHARGE_HINTS[group.recharge]
-              : undefined,
+            isExhausted: !hasCreatureSpellGroupUsesLeft(group) || isLimitSpent,
+            rechargeLabel: limitBadge?.label,
+            rechargeHint: limitBadge?.hint,
             rows,
           };
         },
@@ -721,7 +728,7 @@
       id: `${props.creatureId}-spell-${spell.id}`,
       type: 'creature-spell',
       label: spell.name,
-      icon: 'tabler:wand',
+      icon: resolveHotbarIcon(spell, SPELL_ICON),
       ref: spell.id,
       actorId: props.creatureId,
     });
@@ -1384,6 +1391,24 @@
 
     startCreatureSpellCast(sourceSpell, placement, createSheetCreaturePort());
   }
+
+  /**
+   * Бросает только урон заклинания существа — плитка «Урон»: без каста,
+   * применение и ход не тратятся.
+   *
+   * @param sourceSpell - заклинание существа
+   * @param placement - группа, из которой заклинание
+   */
+  function rollSpellDamage(
+    sourceSpell: Spell,
+    placement?: CreatureSpellPlacement,
+  ): void {
+    if (props.isReadOnly) {
+      return;
+    }
+
+    startCreatureSpellDamageRoll(sourceSpell, placement, props.creatureId);
+  }
 </script>
 
 <template>
@@ -1408,28 +1433,10 @@
             @toggle="toggleRecoveryFilter(chip.key)"
           />
 
-          <UInput
+          <SheetSearchInput
             v-model="searchQuery"
-            icon="tabler:search"
-            :placeholder="SHEET_FILTER_LABELS.search"
-            :size="FILTER_ROW_CONTROL_SIZE"
-            class="ml-auto w-40 shrink-0"
-            :ui="{ trailing: 'pe-0.5' }"
-          >
-            <template
-              v-if="searchQuery"
-              #trailing
-            >
-              <UButton
-                icon="tabler:x"
-                color="neutral"
-                variant="link"
-                :size="FILTER_ROW_CONTROL_SIZE"
-                :aria-label="SHEET_FILTER_LABELS.clear"
-                @click.left.exact.prevent="clearSearch"
-              />
-            </template>
-          </UInput>
+            class="ml-auto"
+          />
 
           <FilterResetButton
             v-if="hasPickedChips"
@@ -1475,6 +1482,7 @@
         @add-spells="openSpellPicker($event)"
         @open-spell="openDetail($event)"
         @cast-spell="castSpell($event, findPlacement($event.id))"
+        @roll-spell-damage="rollSpellDamage($event, findPlacement($event.id))"
         @spell-dragstart="
           handleSpellDragStart($event.event, $event.spell, $event.groupId)
         "

@@ -15,12 +15,15 @@
   import {
     ABILITY_LABELS,
     getFeatChoiceDefaultPool,
+    getLanguageLabel,
     isSkillType,
+    parseWeaponPropertyProficiencyKey,
     SKILL_ABILITY_MAP,
     TOOL_CATEGORIES,
     TOOLS_LIST,
   } from '@vtt/shared/system/dnd.js';
 
+  import { useWeaponProficiencyLabels } from '../../../composables/useWeaponProficiencyLabels';
   import { useSystemDataStore } from '../../../stores/systemDataStore';
   import ChoiceScalingRows from '../ChoiceScalingRows.vue';
   import { featCategoryFilterValue } from '../compendiumFilters';
@@ -97,6 +100,7 @@
   );
 
   const systemDataStore = useSystemDataStore();
+  const { propertyProficiencyOptions } = useWeaponProficiencyLabels();
 
   const modeOptions = [
     { value: 'all', label: FEAT_GRANTS_LABELS.modeAll },
@@ -132,6 +136,17 @@
     { value: 'martial', name: WEAPON_PROF_LABELS.martial },
   ];
 
+  /**
+   * Категория со свойством («Воинское: фехтовальное») — владение, как у плута;
+   * персонажу оно ляжет конкретными видами этой категории с этим свойством.
+   */
+  const weaponPropertyOptions = computed<FeatChoiceOption[]>(() =>
+    propertyProficiencyOptions.value.map(({ value, label }) => ({
+      value,
+      name: label,
+    })),
+  );
+
   const armorOptions: FeatChoiceOption[] = Object.entries(
     ARMOR_PROF_LABELS,
   ).map(([value, name]) => ({ value, name }));
@@ -148,7 +163,11 @@
     }
 
     if (kind === 'weapon') {
-      return [...weaponCategoryOptions, ...weaponOptions.value];
+      return [
+        ...weaponCategoryOptions,
+        ...weaponPropertyOptions.value,
+        ...weaponOptions.value,
+      ];
     }
 
     // Черты приезжают из компендиума — их выбирают окном, а не селектом
@@ -215,6 +234,22 @@
     return row.kinds.some(isChoiceOnlyKind);
   }
 
+  /**
+   * Подпись отмеченного значения. Язык подписывается по справочнику: в записи
+   * лежит хранимое значение, а показывать надо название с сайта.
+   *
+   * @param row - строка дара
+   * @param option - отмеченное значение
+   */
+  function optionLabel(
+    row: EditableGrantRow,
+    option: FeatChoiceOption,
+  ): string {
+    const label = option.name || option.value;
+
+    return row.kinds.includes('language') ? getLanguageLabel(label) : label;
+  }
+
   /** Отмеченные значения строки. */
   function selectedValues(row: EditableGrantRow): string[] {
     return row.options.map((option) => option.value);
@@ -251,8 +286,15 @@
    */
   function facetOf(kind: GrantRowKind, value: string): string | undefined {
     if (kind === 'weapon') {
-      // Категория целиком («Простое оружие») попадает в свой же раздел фильтра:
-      // отобрав «Простое», автор видит и её, и всё простое оружие поимённо
+      // Категория целиком («Простое оружие») и категория со свойством попадают
+      // в свой же раздел фильтра: отобрав «Простое», автор видит и её, и всё
+      // простое оружие поимённо
+      const propertyProficiency = parseWeaponPropertyProficiencyKey(value);
+
+      if (propertyProficiency) {
+        return WEAPON_PROF_LABELS[propertyProficiency.category];
+      }
+
       return value === 'simple' || value === 'martial'
         ? WEAPON_PROF_LABELS[value]
         : WEAPON_PROF_LABELS[
@@ -832,7 +874,7 @@
                   class="flex max-w-full items-center gap-0.5 rounded-md border border-default/60 bg-elevated/40 py-0.5 pr-0.5 pl-2 text-xs"
                 >
                   <span class="truncate">
-                    {{ option.name || option.value }}
+                    {{ optionLabel(row, option) }}
                   </span>
 
                   <UButton
@@ -840,7 +882,7 @@
                     color="neutral"
                     variant="ghost"
                     size="xs"
-                    :aria-label="option.name || option.value"
+                    :aria-label="optionLabel(row, option)"
                     @click.left.exact.prevent="removeOption(row, optionIndex)"
                   />
                 </span>

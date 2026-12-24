@@ -8,15 +8,13 @@
  * (заклинания-источники, флаги защит, синтетический эффект черты).
  */
 
-import type { AbilityType, DefensibleDamageType } from '@vtt/shared';
-
 import type {
   ActiveEffect,
   EffectChange,
   EffectFlagKey,
 } from './activeEffectTypes.js';
 import type { DamageDefenseKind } from './damageConstants.js';
-import type { DnDActor } from './dndEntities.js';
+import type { DnDActor, Spell } from './dndEntities.js';
 import type {
   FeatChoice,
   FeatChoiceOption,
@@ -31,7 +29,11 @@ import type {
   GrantedSpellSource,
 } from './grantedSpells.js';
 import type { DamageDefenseEntry, GrantedSpellRef } from './speciesTypes.js';
-import type { ActorCounterState } from './types.js';
+import type {
+  AbilityType,
+  ActorCounterState,
+  DefensibleDamageType,
+} from './types.js';
 
 import { generateId } from '@vtt/shared';
 
@@ -49,9 +51,14 @@ import {
 } from './counterResource.js';
 import {
   ABILITY_INCREASE_CHOICE_KEY,
+  collectGrantedSpellAbilityChoices,
   openFeatChoicesAtLevel,
 } from './featChoices.js';
 import { hasSpellcastingFeature } from './featPrerequisites.js';
+import {
+  normalizeSpellName,
+  resolveGrantedSpellGroupAbility,
+} from './grantedSpells.js';
 import { buildResolvedFormulaContext } from './resolvedFormulaContext.js';
 import { getMaxSpellSlotLevel } from './spellSlotTable.js';
 
@@ -348,6 +355,10 @@ export function resolveFeatSpellcastingAbility(feat: {
  * Собирает заклинания, которые запись даёт знать: перечисленные записью,
  * выбранные игроком и открытые уровнем персонажа.
  *
+ * У ссылки «при ячейке круга» (`fromSlots`) источник получает `maxLevel` —
+ * наибольший круг ячеек листа; заклинание круга выше отсеет разбор по пакам
+ * (`resolveGrantedSpellSourcesInPacks`), когда круг записи станет известен.
+ *
  * @param feat - запись с её `featData` и ответами игрока
  * @param feat.name - имя записи: им подписан источник выдачи и отката
  * @param feat.featData - блок даров записи с выдаваемыми заклинаниями
@@ -364,38 +375,82 @@ export function collectFeatGrantedSpellSources(
   actor?: DnDActor | null,
 ): GrantedSpellSource[] {
   const sources: GrantedSpellSource[] = [];
-  const seenSpellIds = new Set<string>();
+  // id заклинания → место его источника в `sources`
+  const sourceIndexById = new Map<string, number>();
   const castingAbility = resolveFeatSpellcastingAbility(feat);
 
   const characterLevel = actor
     ? getTotalLevel(actor.system.classes)
     : undefined;
 
+  // Наибольший круг ячеек листа — для выдачи «при ячейке круга»; считается, только
+  // когда такая выдача есть. Листа нет — границы нет, по той же причине, что и у
+  // уровня доступа: потерять заклинание хуже, чем выдать его раньше срока
+  const maxSlotLevel =
+    actor && feat.featData?.grantedSpells?.some((ref) => ref.fromSlots)
+      ? getMaxSpellSlotLevel(actor)
+      : undefined;
+
   const push = (
     spellId: string | undefined,
     packId?: string,
     // Значения группы выдачи: они старше значений записи — ради того группа и
     // заводится, чтобы один набор заклинаний считался не так, как другой
-    group?: { alwaysPrepared?: boolean; spellcastingAbility?: AbilityType },
+    group?: Pick<
+      GrantedSpellRef,
+      | 'alwaysPrepared'
+      | 'fromSlots'
+      | 'freeCastCounter'
+      | 'spellcastingAbility'
+      | 'spellcastingAbilityOptions'
+    >,
     // Ответ игрока на выбор, а не выдача записи: мастер класса кладёт такое
     // заклинание подготовленным, пока есть место
     chosenByPlayer = false,
   ): void => {
-    if (!spellId || seenSpellIds.has(spellId)) {
+    if (!spellId) {
       return;
     }
 
-    seenSpellIds.add(spellId);
+    // Круг самого заклинания здесь неизвестен — только id, — поэтому граница
+    // едет с источником, а сверяет её разбор по найденной записи
+    const maxLevel = group?.fromSlots ? maxSlotLevel : undefined;
 
-    sources.push({
+    const seenIndex = sourceIndexById.get(spellId);
+
+    // Повтор того же заклинания: первое вхождение остаётся, но граница круга у
+    // него не строже повторного — заклинание, выданное ещё и без «при ячейке
+    // круга» (или выбранное игроком), не должно пропасть из-за порядка записей
+    if (seenIndex !== undefined) {
+      const seen = sources[seenIndex];
+
+      if (seen?.maxLevel !== undefined && maxLevel === undefined) {
+        const { maxLevel: _bound, ...unbounded } = seen;
+
+        sources[seenIndex] = unbounded;
+      }
+
+      return;
+    }
+
+    const source: GrantedSpellSource = {
       spellId,
       featureName: feat.name,
       packId,
       alwaysPrepared:
         group?.alwaysPrepared ?? feat.featData?.grantedSpellsAlwaysPrepared,
-      castingAbility: group?.spellcastingAbility ?? castingAbility,
+      // Характеристика группы — заданная либо названная игроком из её вариантов
+      castingAbility:
+        resolveGrantedSpellGroupAbility(group, feat.choices) ?? castingAbility,
       ...(chosenByPlayer ? { chosenByPlayer: true } : {}),
-    });
+      ...(maxLevel === undefined ? {} : { maxLevel }),
+      ...(group?.freeCastCounter
+        ? { freeCastCounter: group.freeCastCounter }
+        : {}),
+    };
+
+    sourceIndexById.set(spellId, sources.length);
+    sources.push(source);
   };
 
   for (const ref of feat.featData?.grantedSpells ?? []) {
@@ -433,6 +488,89 @@ export function collectFeatGrantedSpellSources(
   // ({@link collectActorSpellListExpansions})
 
   return sources;
+}
+
+/**
+ * Снимает с листа заклинания черт, которые персонажу уже не открыты: уровень
+ * понизили или убрали класс, и пропал нужный уровень персонажа (`requiredLevel`)
+ * или ячейка нужного круга (`fromSlots`).
+ *
+ * Выдача на повышении ({@link collectFeatGrantedSpellSources}) только
+ * добавляет; без этого прохода «Огненный шар» Адепта Воплощения остался бы у
+ * персонажа, у которого ячеек третьего круга больше нет.
+ *
+ * Снимается только запись, которую выдала сама черта (`grantedByFeature` —
+ * её имя), и только когда каждая ссылка черты с тем же названием закрыта:
+ * заклинание, выданное той же чертой ещё и без условия, остаётся. Запись игрока
+ * не трогается — у неё нет `grantedByFeature`. Заговор не снимается никогда.
+ *
+ * @param actor - лист персонажа с уже изменёнными классами
+ * @returns новый список заклинаний; снимать нечего — тот же массив
+ */
+export function withdrawLockedFeatSpells(actor: DnDActor): Spell[] {
+  const spells = actor.spells ?? [];
+  const features: FeatureWithGrants[] = actor.features ?? [];
+
+  // Имя черты → название заклинания → её ссылки с этим названием
+  const refsByFeat = new Map<string, Map<string, GrantedSpellRef[]>>();
+
+  for (const feature of features) {
+    const refs = feature.featData?.grantedSpells ?? [];
+
+    if (!feature.name || refs.length === 0) {
+      continue;
+    }
+
+    const byName =
+      refsByFeat.get(feature.name) ?? new Map<string, GrantedSpellRef[]>();
+
+    for (const ref of refs) {
+      const name = normalizeSpellName(ref.name);
+
+      byName.set(name, [...(byName.get(name) ?? []), ref]);
+    }
+
+    refsByFeat.set(feature.name, byName);
+  }
+
+  if (refsByFeat.size === 0) {
+    return spells;
+  }
+
+  const characterLevel = getTotalLevel(actor.system.classes);
+
+  let maxSlotLevel: number | undefined;
+
+  const isOpen = (ref: GrantedSpellRef, spell: Spell): boolean => {
+    if (!isSpellUnlocked(ref.requiredLevel, characterLevel)) {
+      return false;
+    }
+
+    if (!ref.fromSlots) {
+      return true;
+    }
+
+    maxSlotLevel ??= getMaxSpellSlotLevel(actor);
+
+    return spell.level <= maxSlotLevel;
+  };
+
+  const kept = spells.filter((spell) => {
+    const refs = spell.grantedByFeature
+      ? refsByFeat
+          .get(spell.grantedByFeature)
+          ?.get(normalizeSpellName(spell.name))
+      : undefined;
+
+    // Не из ссылок черты (выбор игрока, список класса) или заговор — остаётся
+    if (!refs || spell.level === 0) {
+      return true;
+    }
+
+    return refs.some((ref) => isOpen(ref, spell));
+  });
+
+  return kept.length === spells.length ? spells : kept;
 }
 
 /**
@@ -498,7 +636,8 @@ export function collectFeatGrantedClassSpellRequests(
       // Значения группы старше значений записи — см. {@link collectFeatGrantedSpellSources}
       alwaysPrepared:
         group.alwaysPrepared ?? feat.featData?.grantedSpellsAlwaysPrepared,
-      castingAbility: group.spellcastingAbility ?? castingAbility,
+      castingAbility:
+        resolveGrantedSpellGroupAbility(group, feat.choices) ?? castingAbility,
     });
   }
 
@@ -533,6 +672,8 @@ function isSpellUnlocked(
  */
 interface FeatureWithGrants {
   id: string;
+  /** Название: им подписаны выданные записью заклинания (`grantedByFeature`) */
+  name?: string;
   featData?: FeatData;
   /** Ответы игрока: от них зависит `@mod.spell` в максимуме ресурса */
   choices?: Record<string, string[]>;
@@ -800,8 +941,9 @@ export function collectFeatAbilityIncreaseChoice(
 
 /**
  * Все выборы, на которые черта ждёт ответа прямо сейчас: заданные автором и
- * открытые на уровне персонажа плюс заведённый листом выбор под повышение
- * характеристики. Выбор с уровнем открытия выше текущего отложен — его спросит
+ * открытые на уровне персонажа плюс заведённые листом — характеристика групп
+ * выдачи заклинаний, где она на выбор, и выбор под повышение характеристики.
+ * Выбор с уровнем открытия выше текущего отложен — его спросит
  * повышение уровня ({@link collectFeatsAwaitingLeveledChoices}).
  *
  * @param featData - блоб даров черты
@@ -818,6 +960,7 @@ export function resolveFeatChoicesToAsk(
       featData?.choices,
       getTotalLevel(actor.system.classes),
     ),
+    ...collectGrantedSpellAbilityChoices(featData),
     ...(abilityChoice ? [abilityChoice] : []),
   ];
 }

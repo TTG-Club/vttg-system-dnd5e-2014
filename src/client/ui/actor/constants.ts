@@ -6,25 +6,35 @@
  * чтобы избежать дублирования в компонентах.
  */
 
-import type {
-  AbilityType,
-  ArmorCalculation,
-  ProficiencyLevel,
-  SpellCastingTimeUnit,
-  WeaponRangeType,
-} from '@vtt/shared';
+import type { ChatBadge, DistanceUnit } from '@vtt/shared';
 import type {
   AbilityDelimiter,
+  AbilityType,
   ActiveEffectDetailSectionKey,
+  ArmorCalculation,
   AttackKind,
   AttackRollModeReasonLineKind,
   CarriedEffectSourceKind,
+  ClassFeatureChoiceReplacement,
   CounterRecoveryChoice,
   CounterRestKey,
+  DnDCustomBonusSourceKind,
+  GmApprovalVerdict,
   HitDie,
+  InventoryGroup,
+  InventorySortMode,
+  PersonalityTextFieldKey,
+  ProficiencyLevel,
+  RestType,
   SkillInfluenceTone,
+  SpellCastingTimeUnit,
   SpellCastRollKind,
+  SpellComponentKey,
+  WeaponGrip,
+  WeaponRangeType,
 } from '@vtt/shared/system/dnd.js';
+
+import type { SheetColumnsConfig } from '../../composables/useSheetColumnWidths';
 
 import {
   CASTING_TIME_LABELS,
@@ -36,10 +46,15 @@ import {
   DEATH_SAVE_DOUBLE_FAILURE_ROLL,
   DEATH_SAVE_REVIVE_ROLL,
   DEATH_SAVE_REVIVED_HP,
+  DEFAULT_ITEM_TYPE_ICON,
   FEET_UNIT_LABEL,
   HIT_DICE_FORMULA_LETTER,
   HIT_DIE_OPTIONS,
+  ITEM_TYPE_ICONS,
+  METER_DISTANCE_UNIT,
+  RULES_DISTANCE_UNIT,
   SAVING_THROW_REQUEST_TITLE_PARTS,
+  SNEAK_ATTACK_LABEL,
 } from '@vtt/shared/system/dnd.js';
 
 // Реэкспорт из единого shared-источника (производные от ABILITY_OPTIONS и SKILLS_LIST)
@@ -75,6 +90,12 @@ export const DRAG_OVER_RESET_DELAY_MS = 100;
 export const GAME_ITEM_MIME = 'application/game-item';
 /** MIME-тип для черт и особенностей (drag-and-drop) */
 export const GAME_FEATURE_MIME = 'application/game-feature';
+/**
+ * MIME-тип перестановки предмета внутри инвентаря. Нужен самому жесту: без
+ * данных часть браузеров перетаскивание не начинает, а в режиме правки листа
+ * нагрузки передачи предмета нет
+ */
+export const INVENTORY_REORDER_MIME = 'application/game-item-reorder';
 /** Re-export: определение перенесено в core/mimeTypes.ts */
 export { GAME_ITEM_TRANSFER_MIME } from '@/core/mimeTypes';
 
@@ -233,19 +254,41 @@ export const COMPENDIUM_PACK_BUTTON_CLASS =
 export const LIST_ROW_FLAT_CLASS = 'px-2 hover:bg-primary/10';
 
 /**
- * Оформление круглой кнопки в шапке окна: настройки, свернуть, закрыть. Одно на
- * лист персонажа, лист существа и окно раздела компендиума — кнопки шапки
- * означают везде одно и то же и не должны выглядеть по-разному.
+ * Подложка кнопок шапки листа. Полупрозрачная и с сильным размытием: под шапкой
+ * лежит фоновая картинка, размытие гасит её детали, и значки с подписями не
+ * теряются на светлых местах.
  */
-export const HEADER_ROUND_BUTTON_CLASS =
-  'flex h-8 w-8 items-center justify-center rounded-full border border-default/50 bg-elevated/30 text-muted transition-colors hover:bg-accented/50 hover:text-highlighted';
+export const HEADER_BUTTON_SURFACE_CLASS =
+  'border border-default/50 bg-elevated/60 backdrop-blur-md';
+
+/**
+ * Оформление круглой кнопки в шапке листа: настройки, свернуть, закрыть. Одно на
+ * лист персонажа и лист существа. Подложка плотнее, чем у кнопок шапки обычного
+ * окна (`WINDOW_HEADER_BUTTON_CLASS`): под шапкой листа лежит картинка.
+ */
+export const HEADER_ROUND_BUTTON_CLASS = `flex h-8 w-8 items-center justify-center rounded-full ${HEADER_BUTTON_SURFACE_CLASS} text-muted transition-colors hover:bg-accented hover:text-highlighted`;
+
+/** Кнопки отдыха в шапке листа персонажа и листа существа */
+export const HEADER_REST_BUTTON_CLASS = `${HEADER_BUTTON_SURFACE_CLASS} text-muted hover:bg-accented hover:text-highlighted`;
+
+/** Кнопка замка (режим правки) в шапке листа; цвет значка — `HEADER_EDIT_MODE_ICON_CLASSES` */
+export const HEADER_EDIT_TOGGLE_CLASS = `flex h-8 w-8 items-center justify-center rounded-full ${HEADER_BUTTON_SURFACE_CLASS} transition-colors hover:bg-accented`;
+
+/** Цвет значка замка: акцентный, пока замок снят */
+export const HEADER_EDIT_MODE_ICON_CLASSES = {
+  active: 'text-primary',
+  idle: 'text-muted hover:text-highlighted',
+} as const;
 
 /**
  * Та же строка на листе персонажа: там она стоит порознь с соседями, и без
  * плашки её не отличить от фона.
+ *
+ * Цвет общий с карточками ядра (записи журнала, группы звуков, актёры):
+ * плашка `bg-elevated/40`, под курсором `bg-elevated/70`.
  */
 export const LIST_ROW_CARD_CLASS =
-  'rounded-lg bg-elevated/30 px-3 hover:bg-accented/40';
+  'rounded-lg bg-elevated/40 px-3 hover:bg-elevated/70';
 
 /**
  * Строка черты на листе персонажа: выше и темнее остальных — с ней там работают
@@ -259,7 +302,7 @@ export const LIST_ROW_SHEET_FEAT_CLASS =
  * остальных, и рамка отделяет наведённую от соседних.
  */
 export const LIST_ROW_CARD_BORDERED_CLASS =
-  'rounded-lg border border-transparent bg-elevated/30 px-3 hover:border-default/50 hover:bg-accented/40';
+  'rounded-lg border border-transparent bg-elevated/40 px-3 hover:border-default/50 hover:bg-elevated/70';
 
 /**
  * Колонка в начале строки списка — флажок окна выбора или стрелка подвидов.
@@ -349,8 +392,8 @@ export const REF_PICKER_LABELS = {
   pick: 'Выбрать',
   /** Плашка фильтра, когда вызывающий не назвал, что именно фильтруют */
   filterPlaceholder: 'Фильтр',
-  /** Снять все отметки фильтра */
-  filterReset: 'Сбросить фильтр',
+  /** Заголовок фильтра по источнику (книге) в панели фильтров */
+  filterSource: 'Источник',
   /** Подписи фильтра по типам записей */
   filterFeatCategory: 'Категория',
   filterSpellLevel: 'Круг',
@@ -461,6 +504,9 @@ export const ABILITY_LABEL_GEAR_SPACE = 18;
  * существа: окно броска у них одно, и вразнобой кнопка читалась бы как разная.
  */
 export const DICE_ROLL_DEFAULT_BUTTON = 'Бросить';
+
+/** Формула одной кости для переброса: дальше идёт грань («1d6») */
+export const SINGLE_DIE_PREFIX = '1d';
 
 /** Надпись на кнопке броска урона — она одна у заклинаний и действий */
 export const SPELL_DAMAGE_ROLL_BUTTON = 'Бросить урон';
@@ -641,6 +687,42 @@ export const INITIATIVE_SETTINGS_LABELS = {
     'Складываются с модификатором характеристики. Бонус от мастерства нужен '
     + 'умениям вроде «Ловкача», а не отдельным числом.',
 } as const;
+
+/**
+ * Подписи поля единицы в записях (оружие, заклинание, передвижение, действие
+ * существа). Систему мер мира выбирает мастер в настройках мира, в поле —
+ * только единицы её пары.
+ */
+export const WORLD_UNIT_FIELD_LABELS = {
+  /** Подсказка поля единицы */
+  hint: 'Система мер задаётся в настройках мира',
+} as const;
+
+/**
+ * Подпись поля «сколько единиц» (расстояние перемещения, цена хода) по
+ * мелкой единице мира: «Футов» либо «Метров»
+ */
+export const WORLD_UNIT_COUNT_LABELS: Readonly<
+  Partial<Record<DistanceUnit, string>>
+> = {
+  [RULES_DISTANCE_UNIT]: 'Футов',
+  [METER_DISTANCE_UNIT]: 'Метров',
+};
+
+/** Наибольший рост вида в форме, футы правил */
+export const SPECIES_HEIGHT_MAX_FEET = 200;
+
+/** Наибольшая скорость вида и особенности вида в форме, футы правил */
+export const SPECIES_SPEED_MAX_FEET = 200;
+
+/** Наибольшая дальность обычного зрения вида в форме, футы правил */
+export const SPECIES_VISION_MAX_FEET = 1000;
+
+/** Наибольшее тёмное зрение особенности вида в форме, футы правил */
+export const SPECIES_DARKVISION_MAX_FEET = 300;
+
+/** Шаг тёмного зрения особенности вида в форме, футы правил */
+export const SPECIES_DARKVISION_STEP_FEET = 30;
 
 /** Подписи настройки передвижения */
 export const MOVEMENT_SETTINGS_LABELS = {
@@ -1090,8 +1172,13 @@ export const FILTER_CHIP_SELECTED_CLASS =
 /** Подписи строк своего бонуса — они одни у всех настроек листа */
 export const CUSTOM_BONUS_LABELS: Record<
   | 'source'
-  | 'flatSource'
-  | 'proficiencySource'
+  | 'option'
+  | 'formula'
+  | 'formulaPlaceholder'
+  | 'formulaFunctions'
+  | 'inactive'
+  | 'inactiveSource'
+  | 'inactiveValue'
   | 'labelPlaceholder'
   | 'add'
   | 'remove'
@@ -1099,12 +1186,41 @@ export const CUSTOM_BONUS_LABELS: Record<
   string
 > = {
   source: 'Источник бонуса',
-  flatSource: 'Своё число',
-  proficiencySource: 'Бонус мастерства',
+  option: 'Что именно берётся',
+  formula: 'Формула бонуса',
+  formulaPlaceholder: 'Например, floor(@level / 2)',
+  formulaFunctions:
+    'Можно + − * / и скобки, min(a, b), max(a, b), floor(x), ceil(x), '
+    + 'abs(x), steps(x, порог, …). Дробь округляется вниз.',
+  inactive:
+    'Здесь этот бонус не действует и считается нулём: его число в этом окне '
+    + 'ещё не известно.',
+  inactiveSource: 'не действует здесь',
+  /** Вклад недействующего бонуса: числа нет, а не ноль */
+  inactiveValue: '—',
   labelPlaceholder: 'Откуда бонус',
   add: 'Добавить бонус',
   remove: 'Удалить бонус',
   unnamed: 'Свой бонус',
+};
+
+/**
+ * Токены формулы своего бонуса по источникам — подсказка поля формулы.
+ * Показываются только токены источников, доступных в окне.
+ */
+export const CUSTOM_BONUS_FORMULA_TOKEN_HINTS: Readonly<
+  Record<Exclude<DnDCustomBonusSourceKind, 'flat' | 'formula'>, string>
+> = {
+  ability: '@mod.str … @mod.cha — модификатор характеристики',
+  proficiency: '@prof — бонус мастерства',
+  level: '@level — уровень персонажа',
+  classLevel:
+    '@classLevel.<класс> — уровень в классе (@classLevel.fighter; дефис '
+    + 'в ключе пишется как _)',
+  hitPoints:
+    '@hp.value, @hp.max, @hp.temp — текущие, максимальные и '
+    + 'временные хиты',
+  skill: '@skill.<навык> — итог навыка (@skill.athletics, @skill.stealth)',
 };
 
 /** Подписи настройки бонуса мастерства */
@@ -1174,10 +1290,36 @@ export const SAVING_THROW_ROLL_LABELS = {
   /** Хвост подписи броска в чате при провале */
   failureSuffix: ' ✗ Провал',
   /**
-   * Хвост сообщения в чат, когда окно спасброска закрыли, не бросив: действие
-   * сворачивается целиком. Впереди подставляется его название.
+   * Перед словами «успех/провал засчитан без броска» (сами слова — общие с
+   * сервером, `FORCED_SAVE_SUMMARY_LABELS`) и перед именем того, кто засчитал
    */
-  cancelledSuffix: ' — действие отменено: спасбросок не брошен',
+  forcedSeparator: ' — ',
+  /** Строка в чат об отказе от спасброска цели (впереди — имя цели) */
+  declinedSuffix: ': спасбросок отклонён — эффект не применён',
+  /**
+   * Пояснение подтверждения отказа при закрытии окна (впереди — имя цели):
+   * отказ прерывает цепочку действия для этой цели целиком
+   */
+  declineConfirmSuffix:
+    ' не получит от этого действия ни урона, ни эффектов — спасбросок не будет брошен',
+} as const;
+
+/**
+ * Строка в чат о цели, у которой нет результата спасброска по запросу (впереди
+ * — имя цели): цель выпадает из урона и эффектов, и чат говорит почему.
+ * Явный отказ адресата пишет свою строку (`declinedSuffix`).
+ */
+export const SAVE_REQUEST_MISS_SUFFIXES = {
+  /** Запрос сняли без ответа: отозвали, отклонил мастер */
+  withdrawn: ': спасбросок не состоялся — эффект не применён',
+  /** Истёк срок ожидания */
+  timeout: ': ответа на спасбросок нет — эффект не применён',
+  /** Ответ пришёл в незнакомой форме */
+  unreadable: ': ответ на спасбросок не прочитан — эффект не применён',
+  /** Ответить было некому */
+  noRecipient: ': спасбросок некому бросить — эффект не применён',
+  /** Сервер не принял запрос */
+  rejected: ': запрос спасброска не принят — эффект не применён',
 } as const;
 
 /** Подписи настройки спасбросков */
@@ -1287,6 +1429,9 @@ export const SHEET_FILTER_LABELS: Record<
   empty: 'Под отбор ничего не подошло',
 };
 
+/** Значок кнопки, раскрывающей меню в ряду отбора */
+export const SHEET_FILTER_MENU_ICON = 'tabler:filter';
+
 /** Подписи чипов отбора на вкладке заклинаний */
 export const SPELL_FILTER_LABELS: Record<
   | 'prepared'
@@ -1296,6 +1441,8 @@ export const SPELL_FILTER_LABELS: Record<
   | 'filters'
   | 'filtersHint'
   | 'castingTime'
+  | 'damageType'
+  | 'components'
   | 'properties',
   string
 > = {
@@ -1305,21 +1452,24 @@ export const SPELL_FILTER_LABELS: Record<
   cantrip: 'Зг',
   cantripHint: 'Заговоры',
   filters: 'Отбор заклинаний',
-  filtersHint: 'Отбор по времени накладывания и свойствам заклинания',
+  filtersHint:
+    'Отбор по времени накладывания, типу урона, компонентам и свойствам заклинания',
   castingTime: 'Время накладывания',
+  damageType: 'Тип урона',
+  components: 'Компоненты',
   properties: 'Свойства',
 };
 
 /**
- * Значки меню отбора на вкладке заклинаний: сам чип, раскрывающий меню, и его
- * категории.
+ * Значки категорий в меню отбора на вкладке заклинаний.
  */
 export const SPELL_FILTER_MENU_ICONS: Record<
-  'menu' | 'castingTime' | 'properties',
+  'castingTime' | 'damageType' | 'components' | 'properties',
   string
 > = {
-  menu: 'tabler:filter',
   castingTime: 'tabler:clock',
+  damageType: 'tabler:flame',
+  components: 'tabler:components',
   properties: 'tabler:adjustments-horizontal',
 };
 
@@ -1345,6 +1495,46 @@ export const SPELL_PROPERTY_FILTERS: SpellPropertyFilter[] = [
   { key: 'healing', label: 'Лечение', icon: 'tabler:heart-filled' },
   { key: 'concentration', label: 'Концентрация', icon: 'tabler:focus-2' },
   { key: 'ritual', label: 'Ритуал', icon: 'tabler:book' },
+];
+
+/** Расшифровки значков компонентов */
+export const SPELL_COMPONENT_BADGE_HINTS: Record<SpellComponentKey, string> = {
+  verbal: 'Вербальный компонент',
+  somatic: 'Соматический компонент',
+  material: 'Материальный компонент',
+};
+
+/** Пункт отбора по компоненту заклинания */
+export interface SpellComponentFilter {
+  /** Ключ компонента */
+  key: SpellComponentKey;
+  /** Название компонента — подпись пункта меню */
+  label: string;
+  /** Значок компонента */
+  icon: string;
+}
+
+/**
+ * Компоненты, по которым сужается список: отмеченный оставляет заклинания,
+ * которым он нужен. Несколько отмеченных складываются через «и» — как свойства:
+ * «В» и «М» вместе оставляют заклинания, которым нужны оба.
+ */
+export const SPELL_COMPONENT_FILTERS: SpellComponentFilter[] = [
+  {
+    key: 'verbal',
+    label: SPELL_COMPONENT_BADGE_HINTS.verbal,
+    icon: 'tabler:message',
+  },
+  {
+    key: 'somatic',
+    label: SPELL_COMPONENT_BADGE_HINTS.somatic,
+    icon: 'tabler:hand-stop',
+  },
+  {
+    key: 'material',
+    label: SPELL_COMPONENT_BADGE_HINTS.material,
+    icon: 'tabler:diamond',
+  },
 ];
 
 /**
@@ -1459,6 +1649,69 @@ export const FEATURE_ORIGIN_HINTS: Record<FeatureOriginKey, string> = {
  */
 export const SHEET_ROLL_HINT_LABEL = 'нажмите, чтобы бросить';
 
+/** Фоновая картинка шапки листа персонажа (файл приложения VTTG) */
+export const ACTOR_SHEET_BACKGROUND_URL = '/assets/modals/actor_bg.webp';
+
+/** Фоновая картинка шапки листа существа (файл приложения VTTG) */
+export const CREATURE_SHEET_BACKGROUND_URL = '/assets/modals/creature_bg.webp';
+
+/**
+ * Фоновая картинка листа персонажа и листа существа. Картинка в родном
+ * размере и прибита к правому верхнему углу: при `object-cover` она
+ * растягивалась вслед за окном и съезжала относительно текста листа.
+ * Сама картинка — угловая виньетка с прозрачным затуханием влево и вниз,
+ * поэтому её размер не зависит от ширины окна.
+ */
+export const SHEET_BACKGROUND_IMAGE_CLASS =
+  'pointer-events-none absolute inset-0 h-full w-full object-none object-right-top opacity-20';
+
+/**
+ * Высота плитки параметра строки. Задана явно, а не набирается из строк
+ * текста: кнопка «Применить» рядом берёт ту же высоту и стоит с плиткой
+ * урона вровень.
+ */
+export const SHEET_ROW_TILE_HEIGHT_CLASS = 'min-h-9';
+
+/** Классы плитки боевого параметра (атака, урон, КД) и кнопки «Применить» */
+export const SHEET_ROW_ACCENT_TILE_CLASSES = {
+  container: 'border-primary/40 bg-primary/10',
+  value: 'text-primary',
+  label: 'text-primary/80',
+} as const;
+
+/** Классы справочной плитки (цена, вес) и погасшей кнопки «Применить» */
+export const SHEET_ROW_PLAIN_TILE_CLASSES = {
+  container: 'border-default/50 bg-default/40',
+  value: 'text-highlighted',
+  label: 'text-dimmed',
+} as const;
+
+/** Добавка нажимаемой плитки: под курсором она теплеет, как кнопка */
+export const SHEET_ROW_ROLL_TILE_CLASS =
+  'cursor-pointer hover:border-primary hover:bg-primary/20';
+
+/**
+ * Ключ плитки урона в строках листа. По нему строка отличает «бросить только
+ * урон» от броска атаки и применения: плитки собирают вкладки, а нажатие
+ * разбирает строка — ключ у них обязан быть один.
+ */
+export const SHEET_ROW_DAMAGE_STAT_KEY = 'damage';
+
+/**
+ * Кнопка «Применить» в строке заклинания: квадрат высотой с плитку урона, со
+ * скруглением и рамкой плитки. Заливку и цвет даёт набор классов плитки —
+ * кнопка стоит в одном ряду с плитками и выглядит как они. Слой z-10
+ * поднимает её над подложкой названия, накрывающей всю строку.
+ */
+export const SHEET_ROW_CAST_BUTTON_CLASS =
+  'relative z-10 flex size-9 shrink-0 items-center justify-center rounded border transition-colors';
+
+/** Значок кнопки «Применить» */
+export const SHEET_ROW_CAST_BUTTON_ICON = 'tabler:sparkles';
+
+/** Заголовок окна броска «только урон» — дальше идёт название источника */
+export const DAMAGE_ONLY_ROLL_TITLE_PREFIX = 'Урон — ';
+
 /**
  * Подписи для скринридера в строках списков листа. К каждой дописывается
  * название записи («Открыть предмет: Кинжал»): по одной подписи на всю строку
@@ -1500,29 +1753,11 @@ export const SHEET_ROW_MENU_LABELS: Record<
 };
 
 /**
- * Значки записей по типу предмета. Оружия и снаряжения здесь нет: у оружия
- * значок рисует `WeaponIcon` по базовому типу, а у снаряжения его выбирает
- * категория (`getEquipmentCategoryIcon` из движка).
+ * Значки записей по типу предмета и заглушка неизвестного типа — из движка
+ * (`itemIcon.ts`): по ним же ядро рисует значок предмета на карте.
  */
-export const EQUIPMENT_TYPE_ICONS: Record<string, string> = {
-  'trinket': 'tabler:diamond',
-  'rod': 'tabler:wand',
-  'ring': 'tabler:circle-dotted',
-  'clothing': 'tabler:hanger',
-  'wand': 'tabler:wand',
-  'wondrous': 'tabler:sparkles',
-  'vehicle-equipment': 'tabler:horse',
-  'tool': 'tabler:tools',
-  'spell': 'tabler:sparkles',
-};
-
-/**
- * Значок записи неизвестного типа — когда типа нет в списке выше. У снаряжения
- * заглушка своя, из движка (`getEquipmentCategoryIcon`): там она отвечает за
- * категорию, а не за тип записи, и одно имя на две разные заглушки заставляло
- * бы гадать, какая из них сработала.
- */
-export const DEFAULT_ITEM_TYPE_ICON = 'tabler:box';
+export const EQUIPMENT_TYPE_ICONS = ITEM_TYPE_ICONS;
+export { DEFAULT_ITEM_TYPE_ICON };
 
 /** Подпись типа дальности оружия — вторая часть подписи под названием */
 export const WEAPON_RANGE_TYPE_LABELS: Record<WeaponRangeType, string> = {
@@ -1536,16 +1771,22 @@ export const WEAPON_RANGE_TYPE_LABELS: Record<WeaponRangeType, string> = {
  */
 export const WEAPON_THROWN_RANGE_LABEL = 'Рукопашное или метательное';
 
-/** Варианты вопроса «Удар / Бросок» перед атакой метательным оружием */
+/** Кнопки «Удар / Бросок» в окне броска метательного оружия */
 export const WEAPON_ATTACK_KIND_LABELS: Record<AttackKind, string> = {
   melee: 'Удар',
   ranged: 'Бросок',
 };
 
-/** Выбранный вид атаки оружием в строке чата */
+/** Выбранный вид атаки оружием в подписи броска в чате */
 export const WEAPON_ATTACK_KIND_CHAT_LABELS: Record<AttackKind, string> = {
   melee: 'удар (рукопашная атака)',
   ranged: 'бросок (дальнобойная атака)',
+};
+
+/** Кнопки хвата универсального оружия в окне броска */
+export const WEAPON_GRIP_LABELS: Record<WeaponGrip, string> = {
+  oneHanded: 'Одной рукой',
+  twoHanded: 'Двумя руками',
 };
 
 /**
@@ -1598,13 +1839,34 @@ export const EQUIPMENT_EQUIP_ACTION_LABELS: Record<
   blocked: 'Уже надето другое снаряжение: доспех носят только один',
 };
 
+/** Значки пунктов меню «Надеть» и «Снять» */
+export const EQUIPMENT_EQUIP_ACTION_ICONS: Record<'equip' | 'unequip', string> =
+  {
+    equip: 'tabler:user-check',
+    unequip: 'tabler:user-off',
+  };
+
+/** Значки пунктов меню о руках оружия */
+export const WEAPON_HAND_ICONS: Record<'mainHand' | 'offHand', string> = {
+  mainHand: 'tabler:hand-stop',
+  offHand: 'tabler:hand-two-fingers',
+};
+
 /** Значки состояния предмета рядом с названием */
 export const EQUIPMENT_BADGE_LABELS: Record<
-  'equipped' | 'twoHanded' | 'attuned' | 'attunementRequired' | 'depleted',
+  | 'equipped'
+  | 'twoHanded'
+  | 'mainHand'
+  | 'offHand'
+  | 'attuned'
+  | 'attunementRequired'
+  | 'depleted',
   string
 > = {
   equipped: 'Надет',
   twoHanded: 'Двуручный хват',
+  mainHand: 'Основная рука',
+  offHand: 'Вторая рука',
   attuned: 'Настроен',
   attunementRequired: 'Нужна настройка',
   depleted: 'Закончились',
@@ -1623,13 +1885,15 @@ export const EQUIPMENT_AMMUNITION_BADGE = {
 
 /** Подсказки значков состояния предмета */
 export const EQUIPMENT_BADGE_HINTS: Record<
-  'twoHanded' | 'attuned' | 'attunementRequired' | 'depleted',
+  'twoHanded' | 'offHand' | 'attuned' | 'attunementRequired' | 'depleted',
   string
 > = {
+  offHand:
+    'Оружие во второй руке — им наносят дополнительную атаку бонусным действием. Положительный модификатор характеристики к её урону не прибавляется, отрицательный остаётся. Рука меняется в меню строки',
   depleted:
     'Количество дошло до нуля: предмет не действует, не применяется и не бьёт, пока его не пополнят — кнопкой «+» или числом',
   twoHanded:
-    'Универсальным оружием пользуются двуручным хватом: урон катится большей костью. Хват меняется в меню строки и снятия не боится',
+    'Универсальным оружием пользуются двуручным хватом: урон катится большей костью. Хват меняется в окне броска и в меню строки и снятия не боится',
   attuned: 'Персонаж настроен на предмет — свойства предмета работают',
   attunementRequired:
     'Предмет требует настройки: его свойства не работают, пока персонаж на него не настроен — настройка в меню строки',
@@ -1644,7 +1908,13 @@ export const EQUIPMENT_MENU_LABELS: Record<
   | 'ammunition'
   | 'ammunitionQuantity'
   | 'ammunitionEmpty'
+  | 'ammunitionBagSeparator'
+  | 'ammunitionSpendRefused'
   | 'twoHandedGrip'
+  | 'equipMainHand'
+  | 'equipOffHand'
+  | 'moveToMainHand'
+  | 'moveToOffHand'
   | 'attune'
   | 'unattune'
   | 'spendCharge'
@@ -1657,8 +1927,18 @@ export const EQUIPMENT_MENU_LABELS: Record<
   ammunition: 'Боеприпасы',
   ammunitionQuantity: 'Осталось: ',
   ammunitionEmpty: 'Нет расходуемых предметов',
+  /** Между остатком и мешком, где лежит боеприпас: «Осталось: 19 · Колчан» */
+  ammunitionBagSeparator: ' · ',
+  /** Заголовок уведомления: выстрел сделан, а стрела в мешке не списалась */
+  ammunitionSpendRefused: 'Боеприпас не списан',
   /** Отметка, а не действие: снята — оружием пользуются одной рукой */
   twoHandedGrip: 'Двуручный хват',
+  /** Снятое оружие надевают сразу в нужную руку */
+  equipMainHand: 'Взять в основную руку',
+  /** Вторая рука: дополнительная атака, без плюса характеристики к урону */
+  equipOffHand: 'Взять во вторую руку',
+  moveToMainHand: 'Переложить в основную руку',
+  moveToOffHand: 'Переложить во вторую руку',
   attune: 'Настроить',
   unattune: 'Снять настройку',
   spendCharge: 'Потратить заряд',
@@ -1722,6 +2002,17 @@ export const CLASS_SPELL_LIST_LABELS = {
   loadingPool: 'Список заклинаний загружается…',
 } as const;
 
+/** Шаг мастера класса «Замена заклинаний»: одно выбранное раньше на новое */
+export const CHOICE_SPELL_SWAP_LABELS = {
+  hint: 'Получая уровень, можно заменить одно из выбранных заклинаний другим из того же списка. Замена необязательна: оставьте поля пустыми, чтобы ничего не менять.',
+  remove: 'Какое заклинание заменить',
+  take: 'На какое заклинание',
+  pending:
+    'Выберите и то, что заменить, и то, на что: наполовину сделанную замену применить нельзя.',
+  emptyKnown:
+    'Заклинаний этого умения не нашлось на листе или в компендиуме: заменить здесь нечего.',
+} as const;
+
 /** Значки заклинания рядом с названием — буквой, ряд от них не растёт */
 export const SPELL_BADGE_LABELS: Record<'concentration' | 'ritual', string> = {
   concentration: 'К',
@@ -1740,6 +2031,38 @@ export const SPELL_BADGE_HINTS: Record<
   ritual: 'Ритуал',
   granted: 'Выдано умением',
 };
+
+/**
+ * Подпись под названием заклинания в строке листа: школа, тип урона, время
+ * накладывания. Минуты и часы — коротко: строка узкая, а «10 минута»
+ * по-русски не читается.
+ */
+export const SPELL_ROW_DETAIL_LABELS = {
+  separator: ' · ',
+  /** Хвост типа урона, когда у заклинания их несколько */
+  moreDamageTypes: ' и другие',
+  /** Подсказка над типом урона: до двоеточия, дальше — все типы */
+  damageTypesHint: 'Типы урона',
+  /** Разделитель типов в подсказке и деталей материального компонента */
+  listSeparator: ', ',
+  minuteSuffix: ' мин',
+  hourSuffix: ' ч',
+} as const;
+
+/**
+ * Короткое время накладывания для строки листа там, где в книге целое
+ * предложение. Полная фраза остаётся в карточке заклинания и в подсказке над
+ * этим куском строки. «После попадания» должно читаться сразу: иначе кару не
+ * отличить от обычного бонусного заклинания.
+ */
+export const SPELL_ROW_CASTING_TIME_LABELS: Partial<
+  Record<SpellCastingTimeUnit, string>
+> = {
+  'bonus-action-after-hit': 'Бонусное действие после попадания',
+};
+
+/** Подсказки строки заклинания в несколько строк — как у шапки `FormSection` */
+export const SPELL_ROW_TOOLTIP_UI = { content: 'h-auto max-w-72 py-1.5' };
 
 /**
  * Подписи окна правки заклинания. Общие с другими формами (название, описание,
@@ -2087,6 +2410,15 @@ export const SPECIES_FORM_DEFAULT_NAMES = {
  * `ITEM_FORM_LABELS`.
  */
 export const EQUIPMENT_FORM_LABELS = {
+  containerTitle: 'Контейнер',
+  isContainer: 'Это контейнер',
+  isContainerDescription:
+    'В предмет можно складывать другие вещи: рюкзак, мешок, сундук, кошель.',
+  containerCapacity: 'Вместимость (фунты)',
+  containerCapacityPlaceholder: 'Без ограничения',
+  containerWeightless: 'Содержимое не весит',
+  containerWeightlessDescription:
+    'Вес вещей внутри не идёт в нагрузку — как у Сумки хранения.',
   consumptionTitle: 'Расход',
   consumable: 'Расходуемый',
   consumableDescription:
@@ -2254,6 +2586,72 @@ export const REST_LABELS = {
 } as const;
 
 /**
+ * Короткие подписи кнопок отдыха всей группы в меню часов ведущего: кнопки
+ * стоят в одну строку под заголовком «Отдых всей группы»
+ */
+export const REST_SHORT_LABELS = {
+  short: 'Короткий',
+  long: 'Продолжительный',
+} as const;
+
+/** Виды отдыха по порядку: короткий, продолжительный */
+export const REST_TYPES: readonly RestType[] = ['short', 'long'];
+
+/**
+ * Сколько игровых часов длится отдых: на столько отдых всей группы переводит
+ * часы мира
+ */
+export const REST_DURATION_HOURS: Record<RestType, number> = {
+  short: 1,
+  long: 8,
+};
+
+/**
+ * Значки отдыха — одни на всё: кнопки шапки листа, меню часов ведущего,
+ * счётчики «восстанавливается после отдыха»
+ */
+export const REST_ICONS: Record<RestType, string> = {
+  short: 'tabler:campfire',
+  long: 'tabler:moon',
+};
+
+/** Вопрос ведущему: «Игрок 1 (Плут) просит продолжительный отдых.» */
+export const REST_APPROVAL_QUESTION = 'просит';
+
+/** Что случится по разрешению отдыха: пояснение в карточке вопроса ведущему */
+export const REST_APPROVAL_DETAILS = 'Игровые часы при этом не сдвинутся.';
+
+/** Уведомления, когда ведущий отдых не разрешил */
+export const REST_REFUSAL_TOASTS: Record<
+  Exclude<GmApprovalVerdict, 'approved'>,
+  { title: string; description: string }
+> = {
+  denied: {
+    title: 'Ведущий не разрешил отдых',
+    description: 'Отдых не начался.',
+  },
+  noGameMaster: {
+    title: 'Ведущего нет в сети',
+    description: 'Отдохнуть можно, когда ведущий будет за столом.',
+  },
+  unanswered: {
+    title: 'Ведущий не ответил',
+    description: 'Отдых не начался — попросите ещё раз.',
+  },
+};
+
+/**
+ * Части подписи просящего в вопросе ведущему: «Игрок 1 (Плут)» — имя игрока
+ * и, в скобках, за кого он просит
+ */
+export const GM_APPROVAL_REQUESTER_PARTS = {
+  /** Перед именем персонажа */
+  characterPrefix: ' (',
+  /** После имени персонажа */
+  characterSuffix: ')',
+} as const;
+
+/**
  * Минимальный поворот изображения токена в градусах.
  *
  * Ноль означает «как нарисовано»: поворот текстуры общий для всей сущности и
@@ -2318,42 +2716,47 @@ export function clampVisionAngle(value: number): number {
  * «Виден всем» — про персонажа и про существо там сказано по-разному.
  */
 export const TOKEN_SETTINGS_LABELS = {
-  tabGeneral: 'Общее',
-  tabToken: 'Токен',
+  tabMain: 'Основное',
+  tabAppearance: 'Токен',
+  tabImage: 'Картинка',
   tabVision: 'Зрение',
-  tabLighting: 'Освещение',
-  ownerNone: 'Не назначен',
-  ownerUnknown: 'Неизвестный пользователь',
-  /** Роль в подписи пользователя: мастер мира */
-  roleGm: 'GM',
-  /** Роль в подписи пользователя: обычный игрок */
-  rolePlayer: 'Игрок',
-  owner: 'Владелец',
+  tabLighting: 'Свет',
   savedTitle: 'Настройки сохранены',
-  savedOwnerPrefix: 'Владелец: ',
   errorSave: 'Не удалось сохранить настройки',
   visibleToAll: 'Виден всем',
   autoSaves: 'Авто-спасброски',
   autoSavesHint: 'Спасброски при заклинаниях кидаются автоматически.',
+  sneakAttackAutoAdd: 'Скрытая атака: добавлять сама',
+  sneakAttackAutoAddHint:
+    'В окне атаки переключатель «Скрытая атака» включён сразу. Выключено — '
+    + 'включайте его сами, когда хотите её нанести.',
+  autoRecharge: 'Авто-перезарядка',
+  autoRechargeHint:
+    'к6 в начале хода бросается сам, виден мастеру и бросившему. Выключено — '
+    + 'придёт запрос.',
   showName: 'Показывать имя',
   showNameHint:
     'По умолчанию имя токена скрыто и отображается только при включении этой '
     + 'опции.',
   hpDisplay: 'Отображение ХП',
+  hpWorld: 'Как в мире',
   hpBar: 'Полоска',
   hpState: 'Состояние',
-  tokenSize: 'Размер токена',
-  disposition: 'Отношение токена (Disposition)',
+  hpHidden: 'Скрыть',
+  tokenSize: 'Размер',
+  disposition: 'Отношение',
   dispositionFriendly: 'Дружелюбный',
   dispositionNeutral: 'Нейтральный',
   dispositionHostile: 'Враждебный',
   dispositionHint:
     'Влияет на автоматический расчёт радиусов аур. Враждебный по умолчанию.',
-  preview: 'Превью',
-  previewMove: 'Перемещение',
-  previewZoom: 'Колесо: Зум',
+  previewMove: 'Тяните картинку',
+  previewZoom: 'Колесо — масштаб',
   previewFrame: 'Рамка',
-  imageRotation: 'Поворот изображения',
+  imageScale: 'Масштаб',
+  imageScaleReset: 'Сбросить масштаб',
+  imagePositionReset: 'Вернуть картинку в центр',
+  imageRotation: 'Поворот',
   imageRotationHint:
     'Разворачивает саму картинку внутри токена. Направление взгляда токена на '
     + 'сцене задаётся отдельно — потягиванием за стрелку.',
@@ -2364,40 +2767,41 @@ export const TOKEN_SETTINGS_LABELS = {
     + 'движении он сам разворачивается по ходу. Без неё ни стрелки, ни поворота.',
   facingForcedHint:
     'Включено всегда: угол обзора меньше 360°, и сектору нужно направление.',
-  tokenImage: 'Изображение токена',
-  imageUrl: 'URL изображения',
+  imageUrl: 'Адрес картинки',
+  imageUrlPlaceholder: 'https://...',
+  browseFiles: 'Выбрать файл',
+  browseFilesHide: 'Скрыть файлы',
   visionEnabled: 'Зрение включено',
   visionEnabledHint: 'Токен будет ограничен зрением',
   vision: 'Зрение',
   visionRangeHint:
-    'Дальность в футах (0 — без предела). При глобальном освещении сцены '
-    + 'не действует: днём видно всё до стен',
+    'Как далеко токен видит днём (0 — без предела). При глобальном освещении '
+    + 'сцены не действует: днём видно всё до стен',
   visionAngle: 'Угол обзора',
   visionAngleFull: 'Круговой',
   visionAngleHint:
     'Сектор, который токен видит перед собой. 360° — круговое зрение. Сектор '
     + 'смотрит туда же, куда стрелка направления токена на сцене.',
   darkvision: 'Тёмное зрение',
-  darkvisionRangeHint: 'Дальность зрения в темноте в футах',
+  darkvisionRangeHint:
+    'Как далеко токен видит в темноте (эльфы, дварфы). Без тёмного зрения '
+    + 'ночью видны только освещённые области',
   /**
    * Итог тёмного зрения на сцене, когда его меняют эффекты: поле выше — база
    * токена, а сцена видит базу вместе с эффектами, предметами и умениями
    */
   darkvisionScenePrefix: 'На сцене с эффектами, предметами и умениями: ',
-  darkvisionSceneSuffix: ' фт.',
   /** Эффект дал тёмное зрение токену с выключенным зрением */
   darkvisionSceneEnables: ' Зрение на сцене включают эффекты.',
-  hintPrefix: 'Подсказка:',
-  hintVision: 'Зрение: как далеко токен видит в дневном режиме',
-  hintDarkvision:
-    'Тёмное зрение: как далеко токен видит в темноте (эльфы, дварфы)',
-  hintNoDarkvision:
-    'Без тёмного зрения в ночи токен видит только освещённые области',
 } as const;
+
+/** Значок на месте картинки токена персонажа, когда картинки нет */
+export const ACTOR_TOKEN_PLACEHOLDER_ICON = 'tabler:user';
 
 /** Подписи окна настроек, свои у листа персонажа */
 export const ACTOR_SETTINGS_LABELS = {
   title: 'Настройки персонажа',
+  entityId: 'ID персонажа',
   visibleToAllHint:
     'Игроки смогут видеть этого персонажа, но не смогут управлять им.',
   creatureType: 'Тип существа',
@@ -2623,6 +3027,12 @@ export const FEAT_GRANTS_LABELS = {
   prerequisiteTextPlaceholder: 'Напр. «Эльф или полуэльф»',
 } as const;
 
+/** Наименьшее число строки модификатора листа */
+export const MODIFIER_VALUE_MIN = -99;
+
+/** Наибольшее число строки модификатора листа */
+export const MODIFIER_VALUE_MAX = 999;
+
 /**
  * Подписи видов модификаторов листа — они же пункты меню «Добавить
  * модификатор». Порядок пунктов задаётся порядком ключей.
@@ -2771,10 +3181,18 @@ export const GRANTED_SPELL_GROUPS_LABELS = {
   ability: 'Характеристика',
   abilityHint:
     'От какой характеристики считаются Сл и атака ЭТИХ заклинаний. Пусто — от '
-    + 'класса, чья это магия. У группы, а не у записи целиком: один набор '
-    + 'заклинаний может считаться от одной характеристики, другой — от другой.',
+    + 'класса, чья это магия; одна — от неё; несколько — игрок выберет одну из '
+    + 'них при взятии. У группы, а не у записи целиком: один набор заклинаний '
+    + 'может считаться от одной характеристики, другой — от другой.',
   abilityPlaceholder: 'От класса',
   alwaysPrepared: 'Подготавливать не нужно',
+  fromSlots: 'Открывается, когда есть ячейка круга заклинания',
+  fromSlotsHint:
+    'Заклинание группы приходит, только когда у персонажа есть ячейка его круга '
+    + 'или выше — общая таблица мультикласса или ячейки договора колдуна. '
+    + 'Заговоры — сразу. Так устроены черты «Адепт школы»: паладин 5 уровня '
+    + 'заклинание 3 круга ещё не получит, волшебник 5 уровня — получит. '
+    + 'Складывается с уровнем открытия группы.',
   spellPacks: 'Из компендиумов',
   spellPacksHint:
     'Из каких паков брать заклинания. Пусто — из всех доступных, включая '
@@ -2815,6 +3233,8 @@ export const SPELL_CHOICE_LABELS = {
   /** Круг порции: один список вместо пары полей «круг» и «не выше круга» */
   level: 'Какого круга',
   anyLevel: 'Любой круг',
+  /** Круг по ячейкам персонажа: «Магические открытия» барда */
+  slotsLevel: 'Не выше доступного круга',
   upToLevelPrefix: 'Не выше ',
   upToLevelSuffix: '-го круга',
   count: 'Сколько',
@@ -2840,6 +3260,11 @@ export const SPELL_CHOICE_LABELS = {
     'Количество равно бонусу мастерства и растёт вместе с ним.',
   /** Та же отметка, что у выданных заклинаний, — только у одной порции выбора */
   alwaysPrepared: GRANTED_SPELL_GROUPS_LABELS.alwaysPrepared,
+  rechooseOnLevelUp: 'Можно заменить при повышении уровня',
+  rechooseOnLevelUpHint:
+    'Получая уровень класса, игрок может заменить одно из выбранных заклинаний '
+    + 'другим, подходящим под те же условия: «Магические открытия» барда. '
+    + 'Замену предлагает мастер повышения уровня класса.',
   alwaysPreparedHint:
     'По умолчанию выбранное заклинание занимает место в числе класса наравне с '
     + 'книгой. С отметкой оно всегда подготовлено, а заговор не входит в число '
@@ -2990,6 +3415,8 @@ export const FEAT_CHOICES_LABELS = {
     'Этот выбор лист не применяет сам — он запоминается, а механику проведёт мастер.',
   /** Выбор пересматривается на продолжительном отдыхе */
   rechoose: 'Пересматривается на продолжительном отдыхе',
+  /** Одно выбранное значение можно заменить при повышении уровня */
+  rechooseOnLevelUp: 'Можно заменить при повышении уровня',
   /** Выбранное даёт компетентность, а не владение */
   expertise: 'Даёт компетентность',
   /** Заклинание уже на листе — второй раз его не берут */
@@ -3059,7 +3486,7 @@ export const ACTOR_SHEET_LABELS = {
   replaceBackgroundPrefix: 'У персонажа уже есть предыстория «',
   replaceBackgroundMiddle: '». Если применить предысторию «',
   replaceBackgroundSuffix:
-    '», всё связанное с текущей предысторией (бонусы характеристик, навыки, '
+    '», всё связанное с текущей предысторией (навыки, '
     + 'инструменты и черта) будет удалено.',
   replaceConfirm: 'Заменить',
   classNotFound: 'Определение класса не найдено',
@@ -3119,12 +3546,12 @@ export const BACKGROUND_DETAIL_LABELS = {
   listAnd: ' и ',
   /** Хвост строки выбора инструментов — перед ним идёт их число */
   toolChoiceSuffix: ' на выбор из списка',
-  featTitle: 'ЧЕРТА',
+  featTitle: 'Черта',
   /** Заголовок умения предыстории (редакция 2014): черты у неё нет */
-  featureTitle: 'УМЕНИЕ',
+  featureTitle: 'Умение',
   featChoicePrefix: 'На выбор одна из черт:',
-  extraGrantsTitle: 'ДОПОЛНИТЕЛЬНЫЕ ДАРЫ',
-  equipmentTitle: 'СНАРЯЖЕНИЕ',
+  extraGrantsTitle: 'Дополнительные дары',
+  equipmentTitle: 'Снаряжение',
   /** Буквы вариантов стартового снаряжения */
   equipmentOptionA: 'А',
   equipmentOptionB: 'Б',
@@ -3186,18 +3613,51 @@ export const INITIATIVE_ROLL_LABELS = {
    * именем — и в заголовке окна, и в сообщении чата.
    */
   nameSeparator: ' — ',
-  /**
-   * Что пишется в чат вместо имени существа, у которого выключено «Показывать
-   * имя»: то же слово ядро показывает игрокам в трекере инициативы.
-   */
-  hiddenName: 'Неизвестный',
 } as const;
 
 /** Подписи вкладок листа персонажа */
 export const ACTOR_TAB_LABELS = {
   notes: 'Заметки',
   notesEmpty: 'Нет заметок',
+  personality: 'Личность',
 } as const;
+
+/** Подписи вкладки «Личность» */
+export const PERSONALITY_TAB_LABELS = {
+  appearanceTitle: 'Приметы',
+  alignment: 'Мировоззрение',
+  alignmentPlaceholder: 'Выбери мировоззрение',
+  appearanceModalTitle: 'Приметы персонажа',
+  editAppearance: 'Изменить приметы',
+  editAppearanceTile: 'Изменить',
+  reset: 'Сбросить',
+  backgroundTitle: 'Предыстория',
+  backgroundHint: 'Меняется в шапке листа',
+  backgroundEmpty: 'Предыстория не выбрана — её выбирают в шапке листа',
+  backgroundFeat: 'Умение',
+  descriptionTitle: 'Подробное описание',
+  descriptionEmpty:
+    'Расскажите о персонаже: характер, привычки, прошлое, цели и связи.',
+  descriptionModalTitle: 'Подробное описание персонажа',
+  editDescription: 'Изменить подробное описание',
+  addDescription: 'Добавить описание',
+} as const;
+
+/** Значение незаполненной приметы */
+export const PERSONALITY_EMPTY_VALUE = '—';
+
+/** Подписи и подсказки примет вкладки «Личность» */
+export const PERSONALITY_TEXT_FIELD_LABELS: Record<
+  PersonalityTextFieldKey,
+  { label: string; placeholder: string }
+> = {
+  age: { label: 'Возраст', placeholder: '27 лет' },
+  height: { label: 'Рост', placeholder: '178 см' },
+  weight: { label: 'Вес', placeholder: '74 кг' },
+  eyes: { label: 'Цвет глаз', placeholder: 'Серо-зелёные' },
+  hair: { label: 'Цвет волос', placeholder: 'Русые' },
+  skin: { label: 'Кожа', placeholder: 'Смуглая' },
+};
 
 /**
  * Вкладка «Основное». Есть только у узкого листа (телефон, суженное окно): на
@@ -3329,7 +3789,7 @@ export const SHEET_FRAME_CLASSES = {
 export const ACTOR_SHEET_LAYOUT_CLASSES = {
   wide: {
     content: 'custom-scrollbar flex-1 overflow-y-auto px-2 pt-4 pb-2',
-    grid: 'grid grid-cols-[250px_280px_1fr] gap-4',
+    grid: 'relative grid gap-4',
     summary: 'contents',
   },
   compact: {
@@ -3338,6 +3798,45 @@ export const ACTOR_SHEET_LAYOUT_CLASSES = {
     summary: '@container',
   },
 } as const;
+
+/**
+ * Наименьшая ширина левой колонки широкого листа (rem) — 250 px при обычном
+ * масштабе. Одна у персонажа и существа: в обеих колонках те же блоки сводки,
+ * и уже них содержимое не помещается.
+ */
+export const SHEET_SUMMARY_COLUMN_MIN_WIDTH_REM = 15.625;
+
+/**
+ * Подвижные колонки широкого листа персонажа: характеристики и навыки. Доли по
+ * умолчанию дают нынешние 250 и 280 px в окне по умолчанию (1200 px), а
+ * минимумы — те же 250 и 280 px: уже них содержимое колонок не помещается,
+ * поэтому сузить колонки нельзя, только расширить. Колонке вкладок справа
+ * оставлено не меньше 26 rem.
+ */
+export const ACTOR_SHEET_COLUMNS: SheetColumnsConfig = {
+  storageKey: 'dnd5e:actor-sheet-columns',
+  columns: [
+    { minWidthRem: SHEET_SUMMARY_COLUMN_MIN_WIDTH_REM, defaultShare: 0.217 },
+    { minWidthRem: 17.5, defaultShare: 0.243 },
+  ],
+  restMinWidthRem: 26,
+};
+
+/**
+ * Ручка между колонками листа. Широкая невидимая полоса ловит указатель, а
+ * тонкая линия внутри проступает при наведении и пока ручку тянут.
+ * `touch-none` — чтобы перетаскивание пальцем не прокручивало лист.
+ */
+export const SHEET_COLUMN_HANDLE_CLASSES = {
+  root: 'group absolute top-0 bottom-0 z-10 flex w-3 -translate-x-1/2 cursor-col-resize touch-none justify-center',
+  line: 'h-full w-0.5 rounded-full bg-primary/60 transition-opacity',
+  lineIdle: 'opacity-0 group-hover:opacity-100',
+  lineActive: 'opacity-100',
+} as const;
+
+/** Подсказка ручки между колонками листа */
+export const SHEET_COLUMN_HANDLE_HINT =
+  'Потяните, чтобы изменить ширину колонок. Двойной щелчок — ширина по умолчанию';
 
 /** Вкладка, на которой широкий лист персонажа открывается впервые */
 export const ACTOR_SHEET_DEFAULT_TAB_ID = 'equipment';
@@ -3357,6 +3856,12 @@ export const SHEET_HEADER_CLASSES = {
   nameRow:
     'flex min-h-9 items-center justify-center @2xl:min-h-11 @2xl:justify-start',
   name: 'text-center font-serif text-2xl tracking-wide text-highlighted @2xl:text-left @2xl:text-3xl',
+  /**
+   * Третья строка под именем (опыт персонажа, опасность существа). Высота
+   * задана явно и одна на оба листа: строки разного устройства, и без этого
+   * шапка существа выходила на 4 px ниже шапки персонажа.
+   */
+  metaRow: 'h-6',
   /**
    * Обёртка кнопок: на узкой шапке — верхний ряд, на широкой её как бы нет
    * (`contents`), и обе группы встают по углам сами.
@@ -3499,6 +4004,10 @@ export const PROFICIENCY_MODAL_LABELS = {
   languagesCustomTitle: 'Свои языки',
   languagesCustomPlaceholder: 'Название языка',
   languagesCustomEmpty: 'Своих языков нет',
+  /** Примечание к языкам существа: то, что статблок пишет текстом */
+  languagesNoteTitle: 'Примечание',
+  languagesNotePlaceholder:
+    'Например: плюс пять других языков, телепатия 120 фт.',
   /** Подпись кнопки удаления своего языка — дальше идёт его название */
   languageRemovePrefix: 'Убрать язык «',
   languageRemoveSuffix: '»',
@@ -3545,12 +4054,6 @@ export const ITEM_DETAIL_SHELL_LABELS = {
   cast: 'Применить заклинание',
   /** Подсказка кнопки копирования, когда своей ей не задали */
   copyFallback: COPY_LABEL,
-} as const;
-
-/** Метка записи вне SRD, скачанной без подписки: эффекты у неё вырезаны */
-export const EFFECTS_BY_SUBSCRIPTION_LABELS = {
-  badge: 'Эффекты по подписке',
-  hint: 'Запись скачана без подписки TTG — эффектов у неё нет. Урон, спасброски и счётчики на месте.',
 } as const;
 
 /** Подписи списка эффектов в карточке записи — он только показывает */
@@ -3846,11 +4349,34 @@ export const OUT_OF_RANGE_LABELS = {
   outOfSpellRange: 'Цель вне дистанции (до цели ',
   /** Предел заклинания — показывается, чтобы расстояние не читалось требованием */
   spellRangePrefix: ', дистанция заклинания — ',
+  /** Вместо расстояния: между фишками стена или перекрытие без проёма */
+  behindBarrier: 'за стеной или перекрытием',
   close: ')',
 } as const;
 
 /** Префикс ключа окна броска: у каждого открытия своё окно (`diceRollWindow.ts`) */
 export const DICE_ROLL_MODAL_KEY_PREFIX = 'dice-roll';
+
+/**
+ * Вид кнопок переключателя окна броска: выбранный пункт залит, остальные
+ * прозрачны на общей подложке — переключатель читается одной полосой
+ */
+export const ROLL_SWITCH_BUTTON_STYLES = {
+  selected: { color: 'primary', variant: 'soft' },
+  idle: { color: 'neutral', variant: 'ghost' },
+} as const;
+
+/**
+ * Сетка кнопок переключателя окна броска: по две в ряд, а три пункта
+ * («Урон / Захват / Толчок») — в один ряд, без висящей третьей кнопки
+ */
+export const ROLL_SWITCH_GRID_CLASSES = {
+  pair: 'grid-cols-2',
+  triple: 'grid-cols-3',
+} as const;
+
+/** Сколько пунктов переключателя встают в один ряд по три */
+export const ROLL_SWITCH_TRIPLE_COUNT = 3;
 
 /** Префикс окна распределения снарядов, привязанного к сессии карты. */
 export const PROJECTILE_MODAL_KEY_PREFIX = 'projectile';
@@ -3920,6 +4446,51 @@ export const SPELL_CAST_LEVEL_PROMPT_LABELS = {
   detailSeparator: ' — ',
   confirm: 'Наложить этим кругом',
   cancel: 'Отменить каст',
+} as const;
+
+/**
+ * Подписи вопроса и отказов заклинания «сразу после попадания»
+ * (`afterHitSpellCast.ts`): кары паладина и любое заклинание с этим временем
+ * накладывания
+ */
+export const AFTER_HIT_SPELL_LABELS = {
+  /** Чей вопрос — заголовок плашки */
+  sourceName: 'Попадание',
+  question:
+    'Сотворить заклинание после попадания? Оно ляжет на цель этого удара и займёт бонусное действие.',
+  /** Пометка вопроса у критического удара */
+  criticalSummary: 'критическое попадание — кости урона заклинания удвоятся',
+  /** Между заклинанием и тем, чем за него платят: «Божественная кара — 2-й круг» */
+  optionSeparator: ' — ',
+  /** Пометка в заголовке окна броска у критического удара */
+  criticalTitleSuffix: ' (критическое попадание)',
+  targetChangedTitle: 'Цель удара сменилась',
+  targetChangedText:
+    'заклинание после попадания ложится только на цель этого удара — выберите её снова',
+  bonusSpentText: 'бонусное действие в этом ходу уже потрачено',
+} as const;
+
+/**
+ * Подписи наложения без ячейки за счёт ресурса листа (`freeCastCounter`
+ * выдачи заклинания): вопрос каста, вариант вопроса после попадания,
+ * заголовок окна
+ */
+export const SPELL_FREE_CAST_LABELS = {
+  question: 'Чем сотворить заклинание?',
+  slotOption: 'Ячейкой',
+  slotOptionId: 'slot',
+  freeOptionId: 'free',
+  /** Вариант «без ячейки: Удар паладина 1/1» */
+  optionPrefix: 'без ячейки: ',
+  /** Пометка в заголовке окна: «(без ячейки: Удар паладина)» */
+  titleSuffixPrefix: ' (без ячейки: ',
+  titleSuffixEnd: ')',
+  exhaustedText: 'ресурс для сотворения без ячейки уже потрачен',
+  /** Поле группы выдачи заклинаний в формах записей */
+  fieldLabel: 'Без ячейки за счёт ресурса',
+  fieldHint:
+    'Заклинания группы можно сотворить без ячейки базовым кругом, потратив единицу выбранного ресурса этой записи. Сколько раз и когда возвращается — задаёт сам ресурс.',
+  fieldNone: 'Только ячейками',
 } as const;
 
 /**
@@ -4168,6 +4739,8 @@ export const CLASS_FEATURES_EDITOR_LABELS = {
   /** Бейдж выбираемого списка: «выбор: 1–3 из 8» */
   choiceBadge: 'выбор: ',
   choiceBadgeOf: 'из',
+  /** Бейдж выбираемого списка, вариант которого меняют при повышении уровня */
+  replacementBadge: 'с заменой',
   informationalBadge: 'информирует',
   /** Вопрос окна подтверждения — между приставкой и концовкой идёт название */
   removeConfirmPrefix: 'Удалить умение «',
@@ -4260,6 +4833,16 @@ export const CLASS_WIZARD_LABELS = {
   choiceTakenTitle: 'Уже взято:',
   /** Пояснение строки, чьё умение получено раньше, а выбор открылся сейчас */
   reopenedHint: 'Умение получено раньше — на этом уровне у него новый выбор.',
+  /** Блок замены взятого раньше варианта (воззвание колдуна) */
+  replacementTitle: 'Заменить вариант',
+  replacementOptional: 'необязательно',
+  replacementRemove: 'Что убрать',
+  replacementAdd: 'На что заменить',
+  replacementCancel: 'Не заменять',
+  replacementNoOptions:
+    'Заменить нечем: все доступные варианты уже взяты или выбраны на этом уровне.',
+  /** Пометка строки, где ничего не спрашивают, но можно заменить вариант */
+  replacementBadge: 'можно заменить',
   /**
    * Пояснение справочного списка вариантов: из него не выбирают. Список — тот,
    * чьему умению не задана настройка выбора
@@ -4389,8 +4972,8 @@ export const SPELLCASTING_SETTINGS_LABELS = {
   /** Расчёт по правилам в описании галки: между частями идёт само число */
   ruleValuePrefix: 'По правилам: ',
   bonusesHint:
-    'Свой бонус берётся от характеристики, от бонуса мастерства либо задаётся '
-    + 'числом — и ложится поверх основы.',
+    'Свой бонус берётся от характеристики, от бонуса мастерства, от уровня, '
+    + 'задаётся числом или формулой — и ложится поверх основы.',
   /** Числа у листа нет: ни характеристики заклинаний, ни своего значения */
   none: '—',
 } as const;
@@ -4402,7 +4985,6 @@ export const COMPENDIUM_LABELS = {
   /** Заголовок выбора компендиума в колонке фильтров */
   packsSection: 'Компендиум',
   searchPlaceholder: 'Поиск по названию…',
-  resetAll: 'Сбросить всё',
   dragHint:
     'Перетащите на стол, чтобы поставить токен, или на правую панель — чтобы просто скопировать в мир',
   /**
@@ -4500,8 +5082,8 @@ export const COUNTER_REST_FIELDS: Record<
   CounterRestKey,
   { label: string; icon: string }
 > = {
-  shortRest: { label: REST_LABELS.short, icon: 'tabler:campfire' },
-  longRest: { label: REST_LABELS.long, icon: 'tabler:sun' },
+  shortRest: { label: REST_LABELS.short, icon: REST_ICONS.short },
+  longRest: { label: REST_LABELS.long, icon: REST_ICONS.long },
 };
 
 /**
@@ -4542,7 +5124,7 @@ export const WEAPON_DETAIL_LABELS = {
   attack: 'Атака',
   /** Статическая прибавка к урону владельца */
   damageModifier: 'Прибавка к урону',
-  versatile: 'Двумя руками',
+  versatile: WEAPON_GRIP_LABELS.twoHanded,
   range: 'Дальность',
   category: 'Категория',
   weaponType: 'Тип оружия',
@@ -4733,10 +5315,6 @@ export const ACTOR_EQUIPMENT_TAB_LABELS = {
   attackBlockedTitle: 'Сейчас не ударить',
   weaponsSimple: 'Простое оружие',
   weaponsMartial: 'Воинское оружие',
-  sectionWeapons: 'Оружие',
-  sectionEquipment: 'Экипировка',
-  sectionTools: 'Инструменты',
-  sectionOther: 'Прочее',
   /** Заголовок броска атаки — дальше идёт название оружия */
   attackRollPrefix: 'Атака — ',
   healing: 'Лечение',
@@ -4757,6 +5335,96 @@ export const ACTOR_EQUIPMENT_TAB_LABELS = {
   buy: 'Купить',
   /** Цена в строке окна у записи без цены */
   noCost: '—',
+} as const;
+
+/** Заголовки групп инвентаря (`getInventoryGroup` движка) */
+export const INVENTORY_GROUP_LABELS: Record<InventoryGroup, string> = {
+  meleeWeapon: 'Рукопашное оружие',
+  rangedWeapon: 'Дальнобойное оружие',
+  armor: 'Броня и щиты',
+  ammunition: 'Боеприпасы',
+  consumable: 'Расходники',
+  gear: 'Снаряжение',
+  tool: 'Инструменты',
+};
+
+/** Порядок показа инвентаря: подписи пунктов меню вида */
+export const INVENTORY_SORT_LABELS: Record<InventorySortMode, string> = {
+  manual: 'Вручную',
+  name: 'По имени',
+  weight: 'По весу',
+  cost: 'По цене',
+};
+
+/** Подписи меню вида инвентаря: сортировка и деление на группы */
+export const INVENTORY_VIEW_LABELS = {
+  menu: 'Вид списка снаряжения',
+  menuHint: 'Сортировка и группировка снаряжения',
+  sorting: 'Сортировка',
+  grouping: 'Группировать',
+} as const;
+
+/** Значки пунктов меню вида инвентаря */
+export const INVENTORY_VIEW_ICONS = {
+  sorting: 'tabler:arrows-sort',
+  grouping: 'tabler:layout-list',
+} as const;
+
+/**
+ * Подписи безоружного удара: строка вкладки снаряжения
+ * (`UnarmedStrikeRow`) и окно его настройки (`UnarmedStrikeModal`).
+ * Название удара — `UNARMED_STRIKE_NAME` движка: оно же в чате и окне броска.
+ */
+export const UNARMED_STRIKE_LABELS = {
+  /** Подпись под названием в строке листа */
+  subtitle: 'Рукопашная атака без оружия',
+  /** Нажатие на строку листа: подпись для скринридера */
+  settings: 'Настроить безоружный удар',
+  /** Итог атаки в шапке окна: дальше идёт бонус со знаком */
+  attackSummaryPrefix: 'Атака ',
+  /** Итог урона в шапке окна: дальше идут формула и тип урона */
+  damageSummaryPrefix: 'Урон ',
+  /** Разделитель итогов атаки и урона в шапке окна */
+  summarySeparator: ' · ',
+  attackTitle: 'Атака',
+  damageTitle: 'Урон',
+  attackHint:
+    'По правилам: модификатор Силы и бонус мастерства — владение безоружным '
+    + 'ударом есть всегда. Ниже — каждое слагаемое итога.',
+  damageHint:
+    'По правилам: 1 + модификатор Силы, дробящий урон. Ниже — каждое '
+    + 'слагаемое прибавки к урону.',
+  /** Строка итога под разбором */
+  total: 'Итого',
+  /** Разбор пуст: у слагаемого нет ни одной строки */
+  noParts: 'Слагаемых нет',
+  attackBonusesTitle: 'Свои бонусы к атаке',
+  damageBonusesTitle: 'Свои бонусы к урону',
+  bonusesHint:
+    'Свой бонус берётся от характеристики, бонуса мастерства, навыка, хитов, '
+    + 'уровня, задаётся числом или формулой. Каждый бонус виден своей строкой '
+    + 'с пометкой в разборе атаки и урона в этом окне.',
+} as const;
+
+/** Подписи окна захвата и толчка безоружным ударом */
+export const UNARMED_MANEUVER_WINDOW_LABELS = {
+  /** Заголовок: «Безоружный удар: захват · Сл 13» */
+  title: (strikeName: string, maneuver: string, dc: number): string =>
+    `${strikeName}: ${maneuver.toLowerCase()} · Сл ${dc}`,
+  /** Подпись броска в чате: «Безоружный удар: Захват» */
+  rollLabel: (strikeName: string, maneuver: string): string =>
+    `${strikeName}: ${maneuver}`,
+  /** Кнопка приёма: броска нет, кнопка подтверждает приём */
+  button: {
+    grapple: 'Схватить',
+    shove: 'Толкнуть',
+  },
+} as const;
+
+/** Нижние границы размера окна настройки безоружного удара */
+export const UNARMED_STRIKE_MODAL_SIZE = {
+  minWidth: 520,
+  minHeight: 480,
 } as const;
 
 /**
@@ -4851,6 +5519,13 @@ export const CLASS_FEATURE_CHOICE_CONFIG_LABELS = {
     + 'второго — значит, на втором он выбирает два новых.',
   scalingEmpty:
     'Количество не растёт — выбирают столько же, сколько на уровне умения.',
+  replacement: 'Замена при повышении уровня',
+  replacementHint:
+    'Можно ли, получая уровень класса, заменить ОДИН ранее выбранный вариант '
+    + 'на другой доступный (воззвание колдуна, манёвр, метамагию). «На каждом '
+    + 'уровне» — при любом уровне класса; «только на уровнях новой ступени» — '
+    + 'на уровне умения и на уровнях ступеней роста ниже. Замена всегда '
+    + 'необязательна.',
 } as const;
 
 /**
@@ -5070,12 +5745,23 @@ export const CLASS_DETAIL_LABELS = {
   /** Между названием подкласса и его книгой в списке выбора: «Чемпион · PHB» */
   subclassSourceSeparator: ' · ',
   featuresTitle: 'Умения класса',
+  /** Вкладка с таблицей уровней и умениями класса */
+  tabProgression: 'Таблица и умения',
+  tabSubclasses: 'Подклассы',
+  levelTableTitle: 'Таблица уровней',
   /** Заголовок списка вариантов умения, когда своей подписи у выбора нет */
   choicesTitle: 'Варианты',
   /** Сколько вариантов берут из списка — дальше идёт число или диапазон */
   choiceCountPrefix: 'Выбирают: ',
   /** Требования варианта — дальше идёт их текст из записи класса */
   choicePrerequisitePrefix: 'Требования: ',
+  /** Можно ли менять взятый вариант при повышении уровня — по режиму замены */
+  choiceReplacement: {
+    'every-level':
+      'При получении уровня класса один выбранный вариант можно заменить.',
+    'choice-levels':
+      'На уровнях, где число вариантов растёт, один выбранный можно заменить.',
+  } satisfies Record<ClassFeatureChoiceReplacement, string>,
   /** Шапка плитки магии — дальше через точку идёт тип заклинателя */
   spellcastingPrefix: 'Магия ·',
   /** Заголовок списка навыков на выбор: между частями идёт их число */
@@ -5262,6 +5948,13 @@ export const CHOICE_SCALING_LABELS = {
  */
 export const CHOICE_CONFIG_DEFAULT_COUNT = 1;
 
+/**
+ * Режим замены «замены нет» в форме умения. В записи класса его нет — поле
+ * просто не пишется; здесь он нужен выпадающему списку, который не выбирает
+ * пустое значение.
+ */
+export const CHOICE_REPLACEMENT_NONE = 'none';
+
 /** Подписи карточки заклинания — окна просмотра записи */
 export const SPELL_DETAIL_LABELS = {
   /** Заголовок окна, когда заклинания в окне ещё нет */
@@ -5291,7 +5984,9 @@ export const SPELL_DETAIL_LABELS = {
   scalingDamagePrefix: 'Урон:',
   scalingTargetsPrefix: 'Цели:',
   scalingAreaSizePrefix: 'Область за круг:',
-  classesPrefix: 'Классы:',
+  classesTitle: 'Классы',
+  /** Между английским названием и кругом в строке под названием */
+  subtitleSeparator: ' · ',
   /** Приставка добавки снарядов за круг ячейки */
   projectilesPerSlotPrefix: ' (+',
   projectilesPerSlotSuffix: ' за круг)',
@@ -5309,13 +6004,102 @@ export const SPELL_DETAIL_LABELS = {
 /** Значок того, кто бросает, — над формулой окна броска */
 export const DICE_ROLL_ACTOR_ICON = 'tabler:user';
 
+/** Значок отказа броска в самом окне: ход занят, заряд ушёл */
+export const DICE_ROLL_REFUSAL_ICON = 'tabler:alert-triangle';
+
+/** Значки плашки Скрытой атаки в окне атаки */
+export const SNEAK_ATTACK_PANEL_ICONS = {
+  doubleSave: 'tabler:alert-triangle',
+  selected: 'tabler:check',
+  hint: 'tabler:info-circle-filled',
+} as const;
+
+/** Вид чипа приёма Хитрого удара: выбранный — залитый, с галочкой */
+export const SNEAK_ATTACK_OPTION_CHIP_STYLES = {
+  selected: {
+    icon: SNEAK_ATTACK_PANEL_ICONS.selected,
+    color: 'primary',
+    variant: 'solid',
+  },
+  idle: { icon: undefined, color: 'neutral', variant: 'soft' },
+  blocked: { icon: undefined, color: 'neutral', variant: 'ghost' },
+} as const;
+
 /**
  * Подписи окна броска кубиков. Окно одно у листов персонажа и существа, и
  * подписи в нём общие.
  */
 export const DICE_ROLL_LABELS = {
+  /**
+   * Отказ от броска по чужому запросу — иконка рядом с кнопкой броска.
+   * Крестик окна от запроса не отказывается: он только прячет окно, а вернуть
+   * его можно щелчком по карточке в центре запросов
+   */
+  declineRequest: 'Отказаться от броска',
+  /** Короткая подпись кнопки отказа рядом с броском */
+  declineShort: 'Отказаться',
+  /** Заголовок подтверждения отказа при закрытии своего окна спасброска */
+  confirmDeclineTitle: 'Отказаться от спасброска?',
+  /** Кнопка подтверждения отказа */
+  confirmDeclineAccept: 'Отказаться',
+  /** Кнопка возврата к броску */
+  confirmDeclineBack: 'Вернуться к броску',
+  /** Иконка подтверждения отказа */
+  confirmDeclineIcon: 'tabler:alert-triangle',
+  /** Иконка кнопки отказа от броска по запросу */
+  declineRequestIcon: 'tabler:hand-off',
   /** Подпись цели, когда цель броска не выбрана */
   targetFallback: 'Цель',
+  /** Заголовок плашки Скрытой атаки в окне атаки; с ним сравнивается источник */
+  sneakAttack: SNEAK_ATTACK_LABEL,
+  /** Отметка плашки: кости идут к урону */
+  sneakAttackActive: 'активна',
+  /** Отметка плашки: в этом броске костей не будет */
+  sneakAttackInactive: 'не активна',
+  /** Отметка плашки: игрок отказался добавлять */
+  sneakAttackDeclinedBadge: 'не добавлена',
+  /** Перед костями: «+3к6 к урону при попадании» */
+  sneakAttackDamagePrefix: '+',
+  /** После костей: «+3к6 к урону при попадании» */
+  sneakAttackDamageSuffix: ' к урону при попадании',
+  /** Пояснение плашки, когда игрок отказался */
+  sneakAttackDeclinedText:
+    'Вы отказались: кости не пойдут к урону и не потратятся в этом ходу',
+  /** Пояснение плашки, когда лимит хода уже потрачен */
+  sneakAttackSpent: 'Уже нанесена в этом ходу',
+  /** Пояснение плашки, когда условие не выполнено */
+  sneakAttackUnavailableText:
+    'Условия не выполнены: нужно фехтовальное или дальнобойное оружие, '
+    + 'а ещё преимущество или союзник рядом с целью',
+  /** Подсказка к невыполненным условиям — оговорки правила */
+  sneakAttackUnavailableHint:
+    'Союзник рядом засчитывается, только если у атаки нет помехи. У существа '
+    + 'условия про оружие нет. Если преимущество у вас есть, нажмите «Преим.».',
+  /** Между названием приёма и его ценой: «Отравить −1к6» */
+  sneakAttackOptionCostPrefix: ' −',
+  /** Начало названия приёма, которое в плашке под заголовком лишнее */
+  cunningStrikeNamePrefix: 'Хитрый удар: ',
+  /** Причина под чипом: на приём нет использований */
+  sneakAttackOptionNoResource: 'нет использований',
+  /** Причина под чипом: эффект приёма на эту цель не ляжет («Повалить» Огромную) */
+  sneakAttackOptionTargetUnfit: 'не действует на эту цель',
+  /** Причина под чипом: костей Скрытой атаки не хватает на цену */
+  sneakAttackOptionNoDice: 'не хватает костей Скрытой атаки',
+  /** Причина в подсказке чипа: приёмов за удар уже выбрано сколько можно */
+  sneakAttackOptionLimit: 'приёмов за удар больше не взять',
+  /** Между причинами и описанием приёма в подсказке */
+  sneakAttackOptionReasonSeparator: ' — ',
+  /** «Смертельный удар»: «Спасбросок цели: Телосложение, Сл 17 — провал удвоит урон атаки» */
+  sneakAttackDoubleSavePrefix: 'Спасбросок цели: ',
+  sneakAttackDoubleSaveDc: ', Сл ',
+  sneakAttackDoubleSaveSuffix: ' — провал удвоит урон атаки',
+  /** Заголовок приёмов в плашке */
+  cunningStrikeTitle: 'Хитрый удар',
+  /** Заголовок, когда в списке только эффекты по выбору, без Хитрого удара */
+  sneakAttackOptionsTitle: 'Приёмы',
+  /** Счётчик приёмов: «выбрано 1 из 2» */
+  cunningStrikePickedPrefix: 'выбрано ',
+  cunningStrikePickedSeparator: ' из ',
   autoFail: 'Автоматический провал',
   autoFailHint:
     'Из-за наложенных состояний (например, Парализованный) этот спасбросок '
@@ -5352,12 +6136,33 @@ export const DICE_ROLL_LABELS = {
   tempAbsorbedSuffix: ')',
   outcomeAutoFail: ' ✗ Провал (Автоматический)',
   outcomeWilling: ' — согласная цель, спасбросок не бросается',
+  /** Засчитать успех спасброска без броска */
+  forceSuccess: 'Засчитать успех',
+  /** Засчитать провал спасброска без броска */
+  forceFailure: 'Засчитать провал',
+  /** Пояснение к кнопкам «засчитать» */
+  forceHint:
+    'Исход без броска: дальше всё идёт так, будто спасбросок так и выпал',
+  /** Иконка «засчитать успех» */
+  forceSuccessIcon: 'tabler:circle-check',
+  /** Иконка «засчитать провал» */
+  forceFailureIcon: 'tabler:circle-x',
   willing: 'Не сопротивляюсь',
   willingHint:
     'Согласная цель не совершает спасбросок: он считается проваленным',
   outcomeSuccess: ' ✓ Успех',
   outcomeFail: ' ✗ Провал',
 } as const;
+
+/**
+ * Плашки исхода проверки и спасброска со Сл в карточке чата — как «Попадание»
+ * и «Промах» у атаки: ядро ставит плашку в строку итога броска
+ */
+export const CHECK_OUTCOME_BADGES = {
+  success: { label: 'Успех', accent: 'success' },
+  fail: { label: 'Провал', accent: 'error' },
+  autoFail: { label: 'Автопровал', accent: 'error' },
+} as const satisfies Record<string, ChatBadge>;
 
 /**
  * Значок и цвет строки «откуда режим броска»: преимущество — как кнопка
@@ -5852,6 +6657,9 @@ export const CLASS_DEFAULT_SUBCLASS_LABEL = 'Подкласс';
  * ценность и вес, дальность, спасбросок) берутся из `FORM_FIELD_LABELS`,
  * `FORM_TAB_LABELS`, `ITEM_FORM_LABELS` и `RANGE_FIELD_LABELS`.
  */
+/** Досягаемость оружия со свойством «Досягаемость», футы правил */
+export const WEAPON_REACH_PROPERTY_FEET = 10;
+
 export const WEAPON_FORM_LABELS = {
   editTitle: 'Редактировать оружие',
   createTitle: 'Создать оружие',
@@ -5881,10 +6689,16 @@ export const WEAPON_FORM_LABELS = {
     + '«Боеприпасы» — тип боеприпаса, «Универсальное» — урон двумя руками, '
     + '«Метательное» — поля дистанции, «Фехтовальное» — атака от большей из '
     + 'Силы и Ловкости.',
-  /** Тултип секции «Дистанция»: какие поля когда доступны. */
-  rangeHint:
+  /**
+   * Тултип секции «Дистанция»: какие поля когда доступны.
+   *
+   * @param propertyReach - досягаемость со свойством «Досягаемость» подписью
+   *   в единице мира: «10 фт» либо «3 м»
+   * @returns текст подсказки
+   */
+  rangeHint: (propertyReach: string): string =>
     'Досягаемость — для рукопашных атак; свойство «Досягаемость» поднимает её '
-    + 'до 10 фт. Поля дистанции доступны только дальнобойному или '
+    + `до ${propertyReach}. Поля дистанции доступны только дальнобойному или `
     + 'метательному оружию.',
   /** Пояснение под дальностями рукопашного метательного оружия */
   thrownRangeHint:
@@ -5981,9 +6795,16 @@ export const WEAPON_FORM_LABELS = {
  * не хватало только потолка высоты.
  */
 export const SCROLLABLE_DROPDOWN_UI = {
-  content: 'max-h-[70vh]',
+  // Потолок — меньшее из 70% экрана и места, которое осталось до края экрана
+  // с той стороны, куда меню открылось: длинное меню у кнопки внизу окна
+  // иначе уезжало верхом за экран, и первые пункты было не достать
+  content:
+    'max-h-[min(70vh,var(--reka-dropdown-menu-content-available-height))]',
   viewport: 'overflow-y-auto',
 } as const;
+
+/** Значок остатка срока по игровым часам в строке списка эффектов */
+export const ACTIVE_EFFECT_TIME_LEFT_ICON = 'tabler:hourglass';
 
 /**
  * Значения нового активного эффекта. Это данные записи, а не подписи: они
@@ -6043,19 +6864,36 @@ export const DEATH_SAVE_STATUS_CLASS = {
   alive: 'text-muted',
 } as const;
 
-/** Слой плашек запросов хоста: сюда телепортируются плашки системы */
-export const HUD_PROMPTS_TELEPORT_TARGET = '#hud-prompts-container';
-
-/**
- * Оформление плашки запроса над сценой — одно на все плашки системы (вопрос,
- * выбор варианта, цели, оплата, круг, снаряды): вид у них общий, и расходиться
- * он не должен. Появление — общая анимация `hudPromptTransition.css`.
- */
-export const HUD_PROMPT_PANEL_CLASS =
-  'pointer-events-auto flex w-95 max-w-full flex-col gap-3 rounded-xl border border-default/50 bg-default/90 px-4 py-3 text-highlighted shadow-xl ring-accented backdrop-blur-sm';
-
 /** Итог спасброска согласной цели: провал с натуральной единицей */
 export const WILLING_SAVE_TOTAL = 1;
+
+/**
+ * Рамка блока в окнах правки. Плотнее рамки групп в окнах настроек
+ * (`SETTINGS_FRAME_CLASS`): там блок держат разделители строк, а здесь внутри
+ * свободная сетка полей, и бледная рамка её не собирала.
+ */
+export const FORM_SECTION_FRAME_CLASS =
+  'rounded-lg border border-default bg-elevated/40';
+
+/**
+ * Содержимое блока под шапкой: отделено от неё линией и видно, только когда в
+ * нём есть что показать — поле, кнопка, текст или таблица.
+ */
+export const FORM_SECTION_CONTENT_CLASS =
+  'hidden w-full border-t border-default px-4 py-3 has-[:is(button,input,textarea,p,span,table)]:block';
+
+/**
+ * Содержимое во всю площадь блока: редактор текста, поле или таблица занимают
+ * его целиком, без отступов.
+ */
+export const FORM_SECTION_FLUSH_CONTENT_CLASS =
+  'w-full overflow-hidden rounded-b-lg border-t border-default';
+
+/**
+ * Редактор текста во всю площадь блока: своей рамки, скругления и подложки у
+ * него нет — иначе выходила рамка в рамке.
+ */
+export const FORM_SECTION_EDITOR_CLASS = 'rounded-none border-0 bg-transparent';
 
 /**
  * Классы содержимого вкладок в окне: длинное содержимое прокручивается внутри
@@ -6067,3 +6905,44 @@ export const WILLING_SAVE_TOTAL = 1;
  */
 export const WINDOW_TAB_CONTENT_CLASS =
   "overflow-y-auto in-[[role=dialog][style*='height:_auto']]:max-h-150";
+
+/**
+ * Приставка ключа действия окна броска: удары одного броска по всем целям
+ * несут один ключ (`DamageHit.actionId`)
+ */
+export const ROLL_ACTION_ID_PREFIX = 'roll-action';
+
+/**
+ * Мешки в «Снаряжении»: кнопка «Открыть» и плитка заполненности. Сами окна
+ * хранилищ — ядра, здесь только подписи строки листа.
+ */
+export const EQUIPMENT_CONTAINER_LABELS = {
+  open: 'Открыть',
+  openRefusedTitle: 'Мешок не открыт',
+  fill: 'Внутри',
+  fillHint: 'Вес вещей в мешке и его вместимость, фунты',
+} as const;
+
+/**
+ * Оформление пунктов меню строки снаряжения: курсор-рука, как у кнопки, —
+ * тема меню его не ставит. Одно на правую кнопку мыши и на «⋮»
+ */
+export const EQUIPMENT_ROW_MENU_UI = { item: SHEET_BLOCK_CLICKABLE_CLASS };
+
+/** Значок кнопки «Открыть» у мешка */
+export const EQUIPMENT_CONTAINER_OPEN_ICON = 'tabler:backpack';
+
+/**
+ * Кнопка «Открыть» у мешка — плитка того же кроя, что плитки параметров
+ * строки (рамка, подложка, высота), и теплеет под курсором, как нажимаемая
+ * плитка: иначе голый значок терялся между числами и кнопками количества.
+ */
+export const EQUIPMENT_CONTAINER_OPEN_BUTTON_CLASS = `${SHEET_ROW_TILE_HEIGHT_CLASS} min-w-9 justify-center rounded border ${SHEET_ROW_PLAIN_TILE_CLASSES.container} text-highlighted ${SHEET_ROW_ROLL_TILE_CLASS} hover:text-primary`;
+
+/**
+ * Наборы снаряжения в «Снаряжении»: набор открывается как мешок, и при первом
+ * открытии в него ложится его состав. Здесь — сообщение о том, что не легло.
+ */
+export const EQUIPMENT_KIT_LABELS = {
+  fillRefusedTitle: 'Набор не наполнен — вещи остались в инвентаре',
+} as const;

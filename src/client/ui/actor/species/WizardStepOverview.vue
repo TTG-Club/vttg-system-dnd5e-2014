@@ -15,8 +15,10 @@
     formatAbilityScoreIncrease,
     formatSpeciesSizeWithHeight,
     getConditionEntry,
+    getLanguageLabel,
   } from '@vtt/shared/system/dnd.js';
 
+  import { useWorldDistance } from '../../../composables/worldDistance';
   import {
     ABILITY_LABELS,
     CREATURE_SIZE_LABELS,
@@ -26,11 +28,14 @@
     SPECIES_DETAIL_LABELS,
     WIZARD_OVERVIEW_LABELS,
   } from '../constants';
+  import { formatSpeciesSpeeds } from '../utils/formatSpeciesSpeeds';
 
   const props = defineProps<{
     speciesDefinition: SpeciesDefinition;
     state: SpeciesWizardState;
   }>();
+
+  const { measure } = useWorldDistance();
 
   const emit = defineEmits<{
     'update:state': [value: SpeciesWizardState];
@@ -41,39 +46,9 @@
     set: (val) => emit('update:state', val),
   });
 
-  const speedDisplay = computed(() => {
-    const spd = props.speciesDefinition.speed;
-
-    const parts = [
-      `${SPECIES_DETAIL_LABELS.speedWalk} ${spd.walk} ${SPECIES_DETAIL_LABELS.speedUnit}`,
-    ];
-
-    if (spd.fly) {
-      parts.push(
-        `${SPECIES_DETAIL_LABELS.speedFly} ${spd.fly} ${SPECIES_DETAIL_LABELS.speedUnit}`,
-      );
-    }
-
-    if (spd.swim) {
-      parts.push(
-        `${SPECIES_DETAIL_LABELS.speedSwim} ${spd.swim} ${SPECIES_DETAIL_LABELS.speedUnit}`,
-      );
-    }
-
-    if (spd.climb) {
-      parts.push(
-        `${SPECIES_DETAIL_LABELS.speedClimb} ${spd.climb} ${SPECIES_DETAIL_LABELS.speedUnit}`,
-      );
-    }
-
-    if (spd.burrow) {
-      parts.push(
-        `${SPECIES_DETAIL_LABELS.speedBurrow} ${spd.burrow} ${SPECIES_DETAIL_LABELS.speedUnit}`,
-      );
-    }
-
-    return parts.join(', ');
-  });
+  const speedDisplay = computed(() =>
+    formatSpeciesSpeeds(props.speciesDefinition.speed, measure.value),
+  );
 
   const displayType = computed(() => {
     const creatureType = props.speciesDefinition.creatureType;
@@ -91,6 +66,7 @@
       label: formatSpeciesSizeWithHeight(
         CREATURE_SIZE_LABELS[sizeValue] || sizeValue,
         heights?.[sizeValue],
+        measure.value,
       ),
     }));
   });
@@ -162,7 +138,7 @@
         if (group.items.length > 0) {
           grants.push({
             title: GRANT_SECTION_LABELS.languages,
-            desc: group.items.join(', '),
+            desc: group.items.map(getLanguageLabel).join(', '),
           });
         }
       } else if (

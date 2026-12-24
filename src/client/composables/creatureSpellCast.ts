@@ -16,15 +16,25 @@
 import type {
   CreatureSpellPlacement,
   DnDCreature,
+  RollContext,
   Spell,
+  SpellCastPlan,
 } from '@vtt/shared/system/dnd.js';
 
 import type { AttackRollSnapshot } from './attackRollSnapshot';
+import type { RollBonusEvaluator } from './rollBonusEvaluator';
 import type { SpellCasterSource } from './spellCastCompletion';
 import type { SpellCastRefusal } from './spellCastFlow';
-import type { RolledSpellDamagePart } from './useSpellResolution';
+import type { SpellEffectTargets } from './spellEffectTargeting';
+import type { BonusPartsRollContext } from './useBonusDamageParts';
+import type {
+  ProjectileAttackContext,
+  RolledSpellDamagePart,
+  SpellDamagePartInput,
+} from './useSpellResolution';
 
 import { useChatStore } from '@/stores/chatStore';
+import { useProjectileStore } from '@/stores/projectileStore';
 import { useSpellTemplateStore } from '@/stores/spellTemplateStore';
 import { useTargetStore } from '@/stores/targetStore';
 import { useWorldStore } from '@/stores/worldStore';
@@ -35,8 +45,10 @@ import {
   castReachesTargets,
   collectActiveEffects,
   consumeCreatureSpellGroupUse,
+  CREATURE_PROJECTILE_CASTER_LEVEL,
   getCreatureSpellBlockAbility,
   getCreatureSpellMod,
+  getCreatureSpellProjectileCount,
   getCreatureSpellRollButtonText,
   getDamagePartsPrimaryType,
   getDamageTemplateColor,
@@ -47,6 +59,8 @@ import {
   isDndSceneEntity,
   isSpellAreaPlacedAtRange,
   isTargetAtFullHp,
+  isVerbalSpellCast,
+  needsSpellEffectTargets,
   resolveCreatureSpellSaveDC,
   resolveEntityCreatureType,
   resolveSpellAreaAtLevel,
@@ -66,6 +80,11 @@ import { resolveTargetedAttackRoll } from './attackRollMode';
 import { listAttackResolutionEntities } from './attackRollSnapshot';
 import { runWithCastFailure } from './castFailure';
 import {
+  findSpellGroupLimitBlock,
+  resolveSpellGroupLimitTarget,
+  spendLimitedTarget,
+} from './creatureActionLimit';
+import {
   requestDamageTypeChoiceFor,
   runWithDamageTypeChoices,
 } from './damageTypeChoice';
@@ -75,21 +94,33 @@ import {
   openDiceRollWindow,
 } from './diceRollWindow';
 import { runWithEffectVariants } from './effectVariantChoice';
+import { isEntityInCombat } from './encounterTurn';
 import { changeEntitySheet } from './entitySheetWrite';
 import { refuseWhilePaused } from './pauseLock';
-import { buildRollBonusEvaluator } from './rollBonusEvaluator';
+import {
+  buildRollBonusEvaluator,
+  collectProjectileRollBonuses,
+} from './rollBonusEvaluator';
 import { refuseWhileSheetEditing } from './sheetEditLock';
 import {
   afterSpellCast,
   completeSpellCast,
   SPELL_CAST_KEY_PREFIX,
 } from './spellCastCompletion';
+import { buildSpellDamageWindowProps } from './spellCastFlow';
 import { beginSpellCast } from './spellCasts';
+import {
+  createProjectileCastValidator,
+  requestProjectileTargets,
+  requestSpellEffectTargets,
+} from './spellEffectTargeting';
 import { discardSpellTemplate } from './spellResolutionShared';
 import { useBonusDamageParts } from './useBonusDamageParts';
+import { dispatchSpellCastTriggers } from './useEffectTriggerEvents';
 import { listAmbientEffects } from './useResolvedStats';
 import { useSpellResolution } from './useSpellResolution';
 import { useWorldEntities } from './useWorldEntities';
+import { applyWeaponAttackParts } from './weaponAttackRoll';
 
 /**
  * Существо общего разбора каста. Входы (лист существа, горячая панель)
@@ -122,6 +153,15 @@ export function spendCreatureSpellUse(
   spell: Spell,
   placement: CreatureSpellPlacement | undefined,
 ): void {
+  // Перезарядка и «раз в N ходов» группы — журналом боевым каналом, отдельно
+  // от зарядов листа
+  if (placement) {
+    spendLimitedTarget(
+      creatureId,
+      resolveSpellGroupLimitTarget(placement.group),
+    );
+  }
+
   const isPool =
     placement !== undefined && isCreatureSpellPoolMode(placement.group.mode);
 
@@ -224,6 +264,7 @@ export function startCreatureSpellCast(
     creature,
     sourceSpell,
     listAmbientEffects(creature.id),
+    isEntityInCombat(creature.id),
   );
 
   if (blocked) {
@@ -246,6 +287,20 @@ export function startCreatureSpellCast(
         port.refuse(spell, {
           title: ACTOR_SPELLS_TAB_LABELS.noUsesTitle,
           description: ACTOR_SPELLS_TAB_LABELS.noUsesText,
+        });
+
+        return;
+      }
+
+      const groupBlock = findSpellGroupLimitBlock(
+        liveCreature,
+        placement?.group,
+      );
+
+      if (groupBlock) {
+        port.refuse(spell, {
+          title: ACTOR_SPELLS_TAB_LABELS.noUsesTitle,
+          description: groupBlock,
         });
 
         return;
@@ -277,6 +332,7 @@ export function startCreatureSpellCast(
           caster,
           spell,
           listAmbientEffects(caster.id),
+          isEntityInCombat(caster.id),
         );
 
         if (castBlock) {
@@ -297,8 +353,32 @@ export function startCreatureSpellCast(
           return false;
         }
 
+        const liveGroupBlock = findSpellGroupLimitBlock(
+          caster,
+          placement?.group,
+        );
+
+        if (liveGroupBlock) {
+          port.refuse(spell, {
+            title: ACTOR_SPELLS_TAB_LABELS.noUsesTitle,
+            description: liveGroupBlock,
+          });
+
+          return false;
+        }
+
         spendTurn();
         spendUse();
+
+        // Каст состоялся: засада кончается заклинанием с вербальным
+        // компонентом — если группа статблока его не опускает
+        dispatchSpellCastTriggers(
+          caster.id,
+          isVerbalSpellCast(
+            spell,
+            placement?.block.ignoredComponents?.verbal === true,
+          ),
+        );
 
         return true;
       };
@@ -308,8 +388,12 @@ export function startCreatureSpellCast(
        * применение тратит бросок окна, а каст без окна — сразу.
        *
        * @param templateId - размещённый шаблон области
+       * @param effectTargets - цели, выбранные окном до каста
        */
-      const openRoll = (templateId: string | undefined): void => {
+      const openRoll = (
+        templateId: string | undefined,
+        effectTargets?: SpellEffectTargets,
+      ): void => {
         // Повторный каст того же заклинания заменяет своё прежнее окно: то
         // закрывается как отменённое и ничего не потратило
         const sourceKey = buildRollSourceKey(creature.id, 'spell', spell.id);
@@ -324,6 +408,7 @@ export function startCreatureSpellCast(
             placement,
             sourceKey,
             commitCastStart,
+            effectTargets,
           )
           && templateId
         ) {
@@ -333,32 +418,175 @@ export function startCreatureSpellCast(
 
       // Провал каста («Замедление», «Слово силы: Боль»): ход тратится,
       // применение — только если так велит правило
-      runWithCastFailure(
+      const castWithFailureCheck = (effectTargets?: SpellEffectTargets): void =>
+        runWithCastFailure(
+          spell,
+          creature,
+          { loseUse: spendUse, spendTurn },
+          () => {
+            if (!spell.areaOfEffect) {
+              openRoll(undefined, effectTargets);
+
+              return;
+            }
+
+            // Область: шаблон у фишки существа, затем окно. Круг наложения
+            // группы растит область так же, как ячейка персонажа
+            useSpellTemplateStore().requestPlacement(
+              resolveSpellAreaAtLevel(spell, placement?.ref.castLevel)
+                ?? spell.areaOfEffect,
+              getDamageTemplateColor(
+                getDamagePartsPrimaryType(spell.damageParts),
+              ),
+              creature.id,
+              openRoll,
+              null,
+              isSpellAreaPlacedAtRange(spell),
+              areaOriginatesFromCaster(spell),
+            );
+          },
+        );
+
+      // Ячеек у существа нет: круг в окнах выбора закреплён группой статблока
+      const castLevel = placement?.ref.castLevel ?? spell.level;
+
+      // Снаряды («Волшебная стрела», «Палящий луч»): цели выбираются до
+      // каста, как у персонажа, — закрытый выбор ни хода, ни применения не
+      // тратит
+      const projectileCount = getCreatureSpellProjectileCount(
+        spell,
+        placement?.ref.castLevel,
+      );
+
+      if (projectileCount > 0) {
+        requestProjectileTargets(spell, creature.id, projectileCount, {
+          casterLevel: CREATURE_PROJECTILE_CASTER_LEVEL,
+          availableSpellLevels: [castLevel],
+          onConfirm: () => castWithFailureCheck(),
+        });
+
+        return;
+      }
+
+      // Несколько целей («Удержание личности» кругом выше) — окном до каста,
+      // как у персонажа. Ячеек и записи на листе у существа нет —
+      // проверяется только, что оно на месте
+      if (needsSpellEffectTargets(spell, castLevel)) {
+        requestSpellEffectTargets(
+          spell,
+          creature.id,
+          [castLevel],
+          (_level, effectTargets) => castWithFailureCheck(effectTargets),
+          () => (readCreature(creature.id) ? null : 'changed'),
+        );
+
+        return;
+      }
+
+      castWithFailureCheck();
+    },
+  );
+}
+
+/**
+ * Бросает только урон заклинания существа — плитка «Урон» в строке листа:
+ * без броска попадания, шаблона и выбора целей; применение и ход не тратятся
+ * (правила те же, что у персонажа, — `startSpellDamageRoll`). Круг наложения —
+ * из группы статблока, как у каста.
+ *
+ * @param sourceSpell - заклинание существа; замена типа урона не выбрана
+ * @param placement - группа, из которой заклинание: её числа и круг
+ * @param creatureId - существо
+ */
+export function startCreatureSpellDamageRoll(
+  sourceSpell: Spell,
+  placement: CreatureSpellPlacement | undefined,
+  creatureId: string,
+): void {
+  // Лист существа в режиме правки — числа урона ещё не сохранены
+  if (refuseWhileSheetEditing(creatureId)) {
+    return;
+  }
+
+  // Игра на паузе: урон по выбранной цели меняет её хиты
+  if (refuseWhilePaused()) {
+    return;
+  }
+
+  const creature = readCreature(creatureId);
+
+  if (!creature) {
+    return;
+  }
+
+  runWithEffectVariants(
+    retypeCasterSpellDamage(sourceSpell, creature),
+    (spell) => {
+      const { buildCreatureSpellRollSetup, buildTargetTypeContext } =
+        useBonusDamageParts();
+
+      // Выбранная цель — для веток урона по хитам и типу цели
+      const setup = buildCreatureSpellRollSetup({
         spell,
         creature,
-        { loseUse: spendUse, spendTurn },
-        () => {
-          if (!spell.areaOfEffect) {
-            openRoll(undefined);
+        effects: collectActiveEffects(creature),
+        targetIsFull: isTargetAtFullHp(useTargetStore().getTargetActor()),
+        targetType: buildTargetTypeContext(),
+        spellcastingAbility: getCreatureSpellBlockAbility(
+          creature,
+          placement?.block,
+        ),
+      });
 
-            return;
-          }
+      const [firstPart] = setup.baseParts;
 
-          // Область: шаблон у фишки существа, затем окно. Круг наложения
-          // группы растит область так же, как ячейка персонажа
-          useSpellTemplateStore().requestPlacement(
-            resolveSpellAreaAtLevel(spell, placement?.ref.castLevel)
-              ?? spell.areaOfEffect,
-            getDamageTemplateColor(
-              getDamagePartsPrimaryType(spell.damageParts),
+      if (!firstPart) {
+        return;
+      }
+
+      // Тип урона на выбор спрашивает окно; эффекты на цель получают его здесь
+      let rolledSpell = setup.pseudoSpell;
+
+      // Круг наложения из группы фиксирует окно: список из одного круга
+      const castLevel = placement?.ref.castLevel;
+
+      openDiceRollWindow(
+        {
+          ...buildSpellDamageWindowProps(spell, creature.name),
+          formula: firstPart.formula,
+          damageType: getDamagePartsPrimaryType(spell.damageParts),
+          damageParts: setup.baseParts,
+          evaluateBonusDamageParts: setup.evaluateBonusDamageParts,
+          damageTypeChoice: requestDamageTypeChoiceFor(
+            spell,
+            setup.pseudoSpell,
+            (chosen) => {
+              rolledSpell = chosen;
+            },
+          ),
+          ...(castLevel === undefined
+            ? {}
+            : {
+                spellLevel: spell.level,
+                availableSpellLevels: [castLevel],
+                spellScalingDice: spell.scaling?.additionalDice,
+              }),
+          attackerId: creature.id,
+          // Сл — блока статблока; своя Сл заклинания (жезл, свиток) главнее
+          onRollParts: (parts: RolledSpellDamagePart[]) =>
+            applyWeaponAttackParts(
+              creature.id,
+              rolledSpell,
+              parts,
+              resolveCreatureSpellSaveDC(
+                spell,
+                calculateCreatureSpellBlockNumbers(creature, placement?.block)
+                  .saveDC,
+              ),
             ),
-            creature.id,
-            openRoll,
-            null,
-            isSpellAreaPlacedAtRange(spell),
-            areaOriginatesFromCaster(spell),
-          );
         },
+        // Окно урона встаёт на место открытого окна того же заклинания
+        { sourceKey: buildRollSourceKey(creature.id, 'spell', spell.id) },
       );
     },
   );
@@ -381,6 +609,7 @@ export function startCreatureSpellCast(
  *   зовётся броском окна, у каста без окна — сразу и ДО доведения каста:
  *   запись заряда — полная запись сущности, и после доведения она вернула бы
  *   серверу эффекты из стора — прежнюю метку концентрации вместо новой
+ * @param effectTargets - цели, выбранные окном до каста
  * @returns `true` — окно открылось или каст применён сразу
  */
 export function openCreatureSpellRoll(
@@ -390,6 +619,7 @@ export function openCreatureSpellRoll(
   placement: CreatureSpellPlacement | undefined,
   sourceKey?: string,
   commitCastStart?: () => boolean,
+  effectTargets?: SpellEffectTargets,
 ): boolean {
   // Существо не атакует заклинанием со спасброском или областью
   const usesSaveOrArea =
@@ -421,18 +651,23 @@ export function openCreatureSpellRoll(
     spellcastingAbility,
   });
 
+  // Снаряды выбраны до окна; у шаблона их не бывает
+  const hasProjectiles =
+    templateId === undefined
+    && getCreatureSpellProjectileCount(spell, placement?.ref.castLevel) > 0;
+
   const plan = resolveSpellCastPlan({
     spell,
-    // Плану нужны только наличие частей: путь существа всегда многочастный,
-    // а надпись кнопки у него своя
+    // Плану нужны только наличие частей: путь существа многочастный, кроме
+    // снарядов — их формула катится на каждый снаряд; надпись кнопки своя
     damageParts: setup.baseParts.map(({ formula }) => ({ formula })),
-    hasProjectiles: false,
+    hasProjectiles,
     hasBonusDamage: false,
     // Ячеек у существа нет: круг закреплён, как у врождённого
     isInnate: true,
     hasTemplate: templateId !== undefined,
     attackType,
-    forceMultiPart: true,
+    forceMultiPart: !hasProjectiles,
   });
 
   const numbers = calculateCreatureSpellBlockNumbers(
@@ -473,6 +708,8 @@ export function openCreatureSpellRoll(
         templateId,
         casterSource,
         castKey,
+        undefined,
+        effectTargets,
       );
     });
 
@@ -520,34 +757,61 @@ export function openCreatureSpellRoll(
       casterSource,
       castKey,
       attack,
+      effectTargets,
     );
+
+  const evaluateAttackBonusRollFormulas = usesAttack
+    ? buildRollBonusEvaluator(() => readCreature(creature.id), SPELL_ATTACK_KEY)
+    : undefined;
+
+  // Свойства окна, общие для частей урона и снарядов
+  const commonWindowProps = {
+    title: usesAttack
+      ? `${CREATURE_ACTIONS_BLOCK_LABELS.attackRollPrefix}${spell.name}`
+      : spell.name,
+    rollLabel: spell.name,
+    actorName: creature.name,
+    rollButtonText: getCreatureSpellRollButtonText(usesAttack, isHealing),
+    formula: setup.baseParts[0]?.formula ?? '',
+    initialRollMode: spellAttackRoll?.mode ?? 'normal',
+    rollModeReasons: spellAttackRoll?.reasons,
+    incomingAttackType: plan.attackType,
+    damageType: getDamagePartsPrimaryType(spell.damageParts),
+    isHealing,
+    spellLevel: castLevel === undefined ? undefined : spell.level,
+    availableSpellLevels: castLevel === undefined ? undefined : [castLevel],
+    spellScalingDice:
+      castLevel === undefined ? undefined : spell.scaling?.additionalDice,
+    damageTypeChoice,
+  };
+
+  const attackModifier = usesAttack ? numbers.attackBonus : undefined;
+
+  if (hasProjectiles) {
+    return openCreatureProjectileRoll({
+      creatureId: creature.id,
+      plan,
+      windowProps: commonWindowProps,
+      attackModifier,
+      readCastSpell: () => castSpell,
+      projectileFormula: commonWindowProps.formula,
+      evaluateBonusDamageParts: setup.evaluateBonusDamageParts,
+      evaluateAttackBonusRollFormulas,
+      casterSource,
+      castKey,
+      sourceKey,
+      commitCastStart,
+    });
+  }
 
   const opened = openDiceRollWindow(
     {
-      title: usesAttack
-        ? `${CREATURE_ACTIONS_BLOCK_LABELS.attackRollPrefix}${spell.name}`
-        : spell.name,
-      rollLabel: spell.name,
-      actorName: creature.name,
-      rollButtonText: getCreatureSpellRollButtonText(usesAttack, isHealing),
-      formula: setup.baseParts[0]?.formula ?? '',
-      attackModifier: usesAttack ? numbers.attackBonus : undefined,
-      evaluateBonusRollFormulas: usesAttack
-        ? buildRollBonusEvaluator(
-            () => readCreature(creature.id),
-            SPELL_ATTACK_KEY,
-          )
-        : undefined,
-      initialRollMode: spellAttackRoll?.mode ?? 'normal',
-      rollModeReasons: spellAttackRoll?.reasons,
-      incomingAttackType: plan.attackType,
-      damageType: getDamagePartsPrimaryType(spell.damageParts),
-      isHealing,
+      ...commonWindowProps,
+      attackModifier,
+      // Расход одноразовых эффектов «следующей атаки» на броске атаки существа
+      attackerId: creature.id,
+      evaluateBonusRollFormulas: evaluateAttackBonusRollFormulas,
       damageParts: setup.baseParts,
-      spellLevel: castLevel === undefined ? undefined : spell.level,
-      availableSpellLevels: castLevel === undefined ? undefined : [castLevel],
-      spellScalingDice:
-        castLevel === undefined ? undefined : spell.scaling?.additionalDice,
       evaluateBonusDamageParts: setup.evaluateBonusDamageParts,
       onRollParts: applyParts,
       // Атака без частей урона: окно не зовёт `onRollParts`, и эффекты на
@@ -556,11 +820,8 @@ export function openCreatureSpellRoll(
         usesAttack && !plan.hasDamage && setup.pseudoSpell.activeEffects
           ? (attack?: AttackRollSnapshot) => applyParts([], attack)
           : undefined,
-      damageTypeChoice,
       // Отмена окна обязана убрать шаблон: он размещается ДО броска
       onCancel: templateId ? () => discardSpellTemplate(templateId) : undefined,
-      // Расход одноразовых эффектов «следующей атаки» на броске атаки существа
-      attackerId: creature.id,
     },
     {
       ...(sourceKey === undefined ? {} : { sourceKey }),
@@ -569,6 +830,178 @@ export function openCreatureSpellRoll(
   );
 
   return opened !== null;
+}
+
+/** Вход окна снарядов существа */
+interface CreatureProjectileRollInput {
+  /** Существо-заклинатель */
+  creatureId: string;
+  /** Решение о касте */
+  plan: SpellCastPlan;
+  /** Свойства окна, общие с многочастным путём */
+  windowProps: Record<string, unknown>;
+  /** Модификатор атаки заклинанием; нет — снаряды без броска попадания */
+  attackModifier: number | undefined;
+  /** Заклинание каста: тип урона на выбор окно может заменить в броске */
+  readCastSpell: () => Spell;
+  /** Формула одного снаряда с числами существа */
+  projectileFormula: string;
+  /** Кость-бонусы урона заклинаний с эффектов существа */
+  evaluateBonusDamageParts: (
+    context: BonusPartsRollContext,
+  ) => SpellDamagePartInput[];
+  /** Бонусы к броску атаки с эффектов существа; нет — снаряды без атаки */
+  evaluateAttackBonusRollFormulas: RollBonusEvaluator | undefined;
+  /** Сл и модификатор существа как заклинателя */
+  casterSource: SpellCasterSource;
+  /** Ключ каста */
+  castKey: string;
+  /** Источник действия: окно встаёт на место прежнего окна */
+  sourceKey: string | undefined;
+  /** Каст состоялся: ход и применение */
+  commitCastStart: (() => boolean) | undefined;
+}
+
+/**
+ * Окно снарядов существа — путь персонажа: формула катится на каждый снаряд.
+ * Атакующие снаряды («Палящий луч») — серия бросков попадания, по одному на
+ * снаряд; без атаки («Волшебная стрела») — урон каждого снаряда без броска
+ * попадания. Закрытое без броска окно отпускает выбор снарядов.
+ *
+ * @param input - каст и окно
+ * @returns `true` — окно открылось
+ */
+function openCreatureProjectileRoll(
+  input: CreatureProjectileRollInput,
+): boolean {
+  const { evaluateAttackBonusRollFormulas } = input;
+  const { attackType } = input.plan;
+  const isCurrentProjectileCast = createProjectileCastValidator(true);
+
+  let applied = false;
+
+  /**
+   * Окно закрылось без броска: выбор снарядов этого каста отпускается.
+   *
+   * @param isOpen - окно открыто
+   */
+  const handleClose = (isOpen: boolean): void => {
+    if (!isOpen && !applied && isCurrentProjectileCast()) {
+      useProjectileStore().stopTargeting();
+    }
+  };
+
+  /**
+   * Применяет снаряды: доводит каст и разбирает цели.
+   *
+   * @param projectileAttack - контекст серии атак; нет — автопопадание
+   */
+  const applyProjectiles = (
+    projectileAttack?: ProjectileAttackContext,
+  ): void => {
+    applied = true;
+
+    applyCreatureSpellProjectiles(input, projectileAttack);
+  };
+
+  const opened = openDiceRollWindow(
+    {
+      ...input.windowProps,
+      attackModifier: input.attackModifier,
+      // Расход одноразовых эффектов «следующей атаки» на броске атаки существа
+      attackerId: input.creatureId,
+      skipDamageApplication: true,
+      skipChatMessage: true,
+      evaluateProjectileBonusRollFormulas: evaluateAttackBonusRollFormulas
+        ? (context: RollContext) =>
+            collectProjectileRollBonuses(
+              context,
+              evaluateAttackBonusRollFormulas,
+            )
+        : undefined,
+      // Атакующие снаряды: окно отдаёт контекст, серию бросков катит разбор
+      onProjectileAttack: attackType
+        ? (rollContext: Omit<ProjectileAttackContext, 'attackType'>) =>
+            applyProjectiles({ ...rollContext, attackType })
+        : undefined,
+      onRoll: () => applyProjectiles(),
+    },
+    {
+      ...(input.sourceKey === undefined ? {} : { sourceKey: input.sourceKey }),
+      onClose: handleClose,
+      validateRoll: isCurrentProjectileCast,
+      ...(input.commitCastStart ? { commit: input.commitCastStart } : {}),
+    },
+  );
+
+  if (opened === null) {
+    handleClose(false);
+  }
+
+  return opened !== null;
+}
+
+/**
+ * Применяет снаряды заклинания существа: доводит каст и катит формулу на
+ * каждый снаряд по выбранным целям. Бонус-части эффектов катаются на каждый
+ * снаряд с режимом броска серии.
+ *
+ * @param input - каст
+ * @param projectileAttack - контекст серии атак; нет — автопопадание
+ */
+function applyCreatureSpellProjectiles(
+  input: CreatureProjectileRollInput,
+  projectileAttack: ProjectileAttackContext | undefined,
+): void {
+  const creature = readCreature(input.creatureId);
+
+  if (!creature) {
+    return;
+  }
+
+  const spell = input.readCastSpell();
+
+  const bonusDamageParts = input.evaluateBonusDamageParts({
+    hasAdvantage: projectileAttack?.rollMode === 'advantage',
+    hasDisadvantage: projectileAttack?.rollMode === 'disadvantage',
+  });
+
+  afterSpellCast(
+    completeSpellCast({
+      spell,
+      caster: creature,
+      source: input.casterSource,
+      template: null,
+      castKey: input.castKey,
+    }),
+    () => {
+      const socket = useChatStore().getSocket();
+      const actors = listAttackResolutionEntities(projectileAttack?.attack);
+
+      if (!socket || actors.length === 0) {
+        return;
+      }
+
+      useSpellResolution().resolveSpellDamage(
+        {
+          spell,
+          damageTotal: 0,
+          spellSaveDC: input.casterSource.saveDc,
+          actors,
+          socket,
+          casterId: input.creatureId,
+          attack: projectileAttack?.attack,
+        },
+        {
+          hasProjectiles: true,
+          resolvedDamageFormula: input.projectileFormula,
+          scene: useWorldStore().currentScene,
+          bonusDamageParts,
+          ...(projectileAttack ? { projectileAttack } : {}),
+        },
+      );
+    },
+  );
 }
 
 /**
@@ -585,6 +1018,8 @@ export function openCreatureSpellRoll(
  * @param castKey - ключ каста: окно зовёт применение и по попаданию, и по частям
  * @param attack - снимок броска атаки: стороны удара считаются с эффектами,
  *   которые бросок израсходовал
+ * @param effectTargets - цели, выбранные окном до каста; без них — выбранная
+ *   цель или шаблон
  */
 export function applyCreatureSpellParts(
   creatureId: string,
@@ -594,6 +1029,7 @@ export function applyCreatureSpellParts(
   casterSource: SpellCasterSource,
   castKey: string,
   attack?: AttackRollSnapshot,
+  effectTargets?: SpellEffectTargets,
 ): void {
   const templateStore = useSpellTemplateStore();
 
@@ -639,6 +1075,14 @@ export function applyCreatureSpellParts(
         return;
       }
 
+      // Цели, выбранные окном, забираются один раз; выбор устарел — каст
+      // ни на кого не ложится
+      const targetEntities = effectTargets?.claimEntities();
+
+      if (targetEntities === null) {
+        return;
+      }
+
       void useSpellResolution().resolveSpellDamageWithParts(
         {
           spell: pseudoSpell,
@@ -650,7 +1094,7 @@ export function applyCreatureSpellParts(
           attack,
         },
         parts,
-        { scene: useWorldStore().currentScene, cachedTemplate },
+        { scene: useWorldStore().currentScene, cachedTemplate, targetEntities },
       );
     },
   );

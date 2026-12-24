@@ -14,10 +14,9 @@
  * @module system/dnd/spellcastingSettings
  */
 
-import type { AbilityType } from '@vtt/shared';
-
 import type { DnDCustomBonusContext } from './customBonuses.js';
 import type {
+  AbilityType,
   DnDSpellcastingSettings,
   DnDSpellcastingValueSettings,
 } from './types.js';
@@ -29,6 +28,7 @@ import {
   getCustomBonusesValue,
   parseCustomBonuses,
   toStoredCustomBonus,
+  withCustomBonusScope,
 } from './customBonuses.js';
 
 /**
@@ -101,7 +101,7 @@ export function getSpellcastingValueBreakdown(
   const base = isCustomBase ? customBase : params.ruleValue;
 
   const bonus = getCustomBonusesValue(
-    params.context,
+    withCustomBonusScope(params.context, 'spellcasting'),
     params.settings?.bonuses ?? [],
   );
 

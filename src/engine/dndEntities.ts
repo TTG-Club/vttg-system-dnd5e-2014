@@ -11,31 +11,13 @@
  */
 
 import type {
-  AbilityType,
-  AmmunitionType,
   BaseActor,
   BaseCreature,
   BaseGameItem,
   CompendiumSeparator,
-  DamagePart,
   DistanceUnit,
-  Feature,
+  EquipmentCategory,
   SourceDefinition,
-  SpellAreaOfEffect,
-  SpellCastingTimeUnit,
-  SpellComponents,
-  SpellDeliveryType,
-  SpellDurationUnit,
-  SpellSaveType,
-  SpellScaling,
-  SpellSchool,
-  SpellTargetType,
-  ToolCategory,
-  ToolProficiencyMode,
-  WeaponCategory,
-  WeaponProficiencyMode,
-  WeaponProperty,
-  WeaponRangeType,
 } from '@vtt/shared';
 
 import type { ActiveEffect, EffectUseArea } from './activeEffectTypes.js';
@@ -51,7 +33,236 @@ import type { DND_EQUIPMENT_CATEGORIES } from './consts.js';
 import type { CreatureSystem } from './creatureTypes.js';
 import type { FeatData } from './featTypes.js';
 import type { SpeciesDefinition } from './speciesTypes.js';
-import type { DnDActorSystem, DnDCustomBonus } from './types.js';
+import type {
+  SaveDamageEffect,
+  SpellAreaOfEffect,
+  SpellCastingTimeUnit,
+  SpellComponents,
+  SpellDeliveryType,
+  SpellDurationUnit,
+  SpellSaveType,
+  SpellScaling,
+  SpellSchool,
+  SpellTargetType,
+} from './spellTypes.js';
+import type { StartingEquipmentItem } from './startingEquipment.js';
+import type {
+  AbilityType,
+  DamagePart,
+  DamageType,
+  DnDActorSystem,
+  DnDCustomBonus,
+} from './types.js';
+
+// ── Понятия предметов D&D: оружие, доспехи, инструменты, особенности ──────
+// Свои объявления системы. Справочники из `data/` ядро присылает как есть
+// (`system:reference`), их форму проверяет `systemReferenceData` по этим типам.
+
+/** Категория инструмента D&D 5e */
+export type ToolCategory = 'artisan' | 'gaming' | 'musical' | 'other';
+
+/** Режим учёта владения инструментом */
+export type ToolProficiencyMode =
+  'auto' | 'none' | 'half' | 'proficient' | 'expertise';
+
+/** Определение свойства инструмента */
+export interface ToolPropertyDefinition {
+  key: string;
+  name: string;
+  nameEn: string;
+  source: string;
+  description: string;
+}
+
+export type { ArmorCategory } from './rulesConcepts.js';
+
+/** Категории оружия D&D 5e — ключи справочника `weapon-categories` */
+export const WEAPON_CATEGORIES = ['simple', 'martial'] as const;
+
+/** Категория оружия D&D 5e */
+export type WeaponCategory = (typeof WEAPON_CATEGORIES)[number];
+
+/** Типы дальности оружия */
+export const WEAPON_RANGE_TYPES = ['melee', 'ranged'] as const;
+
+/** Тип дальности оружия */
+export type WeaponRangeType = (typeof WEAPON_RANGE_TYPES)[number];
+
+/** Свойства оружия D&D 5e — ключи справочника `weapon-properties` */
+export const WEAPON_PROPERTIES = [
+  'ammunition',
+  'finesse',
+  'heavy',
+  'light',
+  'loading',
+  'reach',
+  'special',
+  'thrown',
+  'two-handed',
+  'versatile',
+  'range',
+  'reload',
+  'burst-fire',
+  'adamantine',
+  'magical',
+] as const;
+
+/** Свойство оружия D&D 5e */
+export type WeaponProperty = (typeof WEAPON_PROPERTIES)[number];
+
+/** Тип боеприпаса D&D 5e */
+export type AmmunitionType =
+  'arrows' | 'bolts' | 'bullets' | 'blowgun-needles' | 'sling-bullets';
+
+/**
+ * Режим учёта бонуса мастерства для оружия.
+ *
+ * - `auto` — автоматически: проверяет владение актёра по baseType
+ * - `always` — всегда учитывать бонус мастерства
+ * - `never` — никогда не учитывать бонус мастерства
+ */
+export type WeaponProficiencyMode = 'auto' | 'always' | 'never';
+
+/** Определение свойства оружия (SRD / модуль) */
+export interface WeaponPropertyDefinition {
+  /** Уникальный ключ (совпадает с WeaponProperty) */
+  key: WeaponProperty;
+  /** Русское название */
+  name: string;
+  /** Английское название */
+  nameEn: string;
+  /** Источник (PHB, DMG, модуль) */
+  source: string;
+  /** Полное описание правила */
+  description: string;
+}
+
+/** Определение свойства снаряжения (SRD / модуль) */
+export interface EquipmentPropertyDefinition {
+  /** Уникальный ключ (напр. 'adamantine', 'magical') */
+  key: string;
+  /** Русское название */
+  name: string;
+  /** Английское название */
+  nameEn: string;
+  /** Источник (PHB, DMG, модуль) */
+  source: string;
+  /** Полное описание правила */
+  description: string;
+}
+
+/** Определение базового типа оружия (SRD / модуль) */
+export interface WeaponBaseTypeDefinition {
+  /** Уникальный ключ (напр. 'longsword', 'dagger') */
+  key: string;
+  /** Русское название */
+  name: string;
+  /** Английское название */
+  nameEn: string;
+  /** Категория: простое или воинское */
+  category: WeaponCategory;
+  /** Тип боя: ближний или дальний */
+  rangeType: WeaponRangeType;
+  /**
+   * Свойства вида так, как их записала книга вида на сайте (ключи
+   * `weapon-properties`). По ним разворачивается владение «по свойству»
+   * (`martial:finesse` у плута).
+   * Необязательно: вид из модуля без свойств такому владению просто не
+   * подходит.
+   */
+  properties?: string[];
+}
+
+/** Определение типа урона (SRD / модуль) */
+export interface DamageTypeDefinition {
+  /** Уникальный ключ (совпадает с DamageType) */
+  key: DamageType;
+  /** Русское название */
+  name: string;
+  /** Английское название */
+  nameEn: string;
+}
+
+/** Определение категории оружия (SRD / модуль) */
+export interface WeaponCategoryDefinition {
+  /** Уникальный ключ (совпадает с WeaponCategory) */
+  key: string;
+  /** Русское название */
+  name: string;
+  /** Английское название */
+  nameEn: string;
+}
+
+/** Определение категории снаряжения (SRD / модуль) */
+export interface EquipmentCategoryDefinition {
+  /** Уникальный ключ категории снаряжения */
+  key: string;
+  /** Русское название */
+  name: string;
+  /** Английское название */
+  nameEn: string;
+  /** Является ли бронёй (у брони есть КД, профициентность и т.д.) */
+  isArmor: boolean;
+}
+
+/** Определение базового типа доспеха (SRD / модуль) */
+export interface ArmorBaseTypeDefinition {
+  /** Уникальный ключ (напр. 'leather', 'chain-mail') */
+  key: string;
+  /** Русское название */
+  name: string;
+  /** Английское название */
+  nameEn: string;
+  /** Категория снаряжения */
+  category: EquipmentCategory;
+  /** Иконка Tabler */
+  icon: string;
+}
+
+/** Определение типа боеприпаса (SRD / модуль) */
+export interface AmmunitionTypeDefinition {
+  /** Уникальный ключ (совпадает с AmmunitionType) */
+  key: string;
+  /** Русское название */
+  name: string;
+  /** Английское название */
+  nameEn: string;
+}
+
+/** Особенность персонажа (от вида, класса, черты, предыстории и т. п.) с описанием и уровнем получения */
+export interface Feature {
+  id: string;
+  name: string;
+  /** Английское название */
+  nameEn?: string;
+  description: string;
+  /** Уровень, на котором получена особенность */
+  level?: number;
+  /** Тип особенности для вывода в UI (напр. 'Вид', 'Класс', 'Черта') */
+  featureType?:
+    'species' | 'class' | 'subclass' | 'feat' | 'background' | 'custom';
+  /** Ключ источника из справочника sources.json (напр. 'phb', 'dmg') */
+  sourceKey?: string;
+  /** Принадлежит ли к System Reference Document (SRD) */
+  isSRD?: boolean;
+  /**
+   * Происхождение выданной актёру особенности — имя класса/вида, который её
+   * предоставил (напр. «Волшебник» или «Волшебник — Школа воплощения»). По нему
+   * удаление класса/вида находит и снимает свои особенности. Не путать с
+   * источником-книгой (его несёт `sourceKey`).
+   */
+  grantedBy?: string;
+  /** Можно ли выбрать черту повторно */
+  repeatable?: boolean;
+  /** Текст с пояснением условий повторного выбора */
+  repeatableText?: string;
+  /**
+   * ID заклинаний компендиума, которые особенность/черта предоставляет
+   * автоматически. Такие заклинания всегда подготовлены и не тратят
+   * лимит ручного выбора.
+   */
+  grantedSpells?: string[];
+}
 
 /**
  * Существо (NPC) D&D 5e — наследует нейтральную базу `BaseCreature` и добавляет
@@ -80,13 +291,6 @@ export interface DnDCreature extends BaseCreature {
   activeEffects?: ActiveEffect[];
 }
 /**
- * Alias для обратной совместимости (симметрично `Actor = DnDActor`).
- *
- * @deprecated Используй `DnDCreature` для D&D-специфичного кода,
- *             `BaseCreature` для generic/core кода.
- */
-export type Creature = DnDCreature;
-/**
  * Категория снаряжения D&D 2024 — список системы, единственный его источник.
  *
  * Ядро категорию не проверяет и хранит строкой: его тип `EquipmentCategory`
@@ -111,8 +315,7 @@ export interface ItemGrantSource {
  * Предмет D&D 5e — наследует нейтральную базу `BaseGameItem` и добавляет
  * D&D-специфичную форму (оружие, снаряжение, черты, инструменты, предыстории,
  * заклинания, виды, классы). Зеркало `DnDActor`/`DnDCreature`. Ядро с этим
- * типом не работает — только код системы dnd5e (и серверная персистентность
- * встроенной системы через колонки).
+ * типом не работает — только код системы.
  */
 export interface DnDGameItem extends BaseGameItem {
   /**
@@ -130,6 +333,11 @@ export interface DnDGameItem extends BaseGameItem {
   /** Универсальное оружие держится двумя руками (только для versatile) */
   twoHandedGrip?: boolean;
   /**
+   * Оружие держат во второй руке: им наносят дополнительную атаку свойства
+   * «Лёгкое», и положительный модификатор характеристики в её урон не идёт
+   */
+  offHand?: boolean;
+  /**
    * Кем предмет выдан стартовым снаряжением. По этой пометке окно удаления
    * класса или предыстории предлагает забрать выданное. Поля нет у предметов,
    * добытых иначе, и у выданных до его появления.
@@ -142,6 +350,13 @@ export interface DnDGameItem extends BaseGameItem {
   weaponCategory?: WeaponCategory;
   /** Тип дальности */
   rangeType?: WeaponRangeType;
+  /**
+   * Дальность самого оружия, когда копия атакует другим видом
+   * (`withWeaponAttackKind`: брошенный кинжал — атака дальнобойная, оружие
+   * рукопашное). Есть только у копии броска, в инвентарь не пишется: по ней
+   * работает условие «дальнобойное оружие» Скрытой атаки
+   */
+  sourceRangeType?: WeaponRangeType;
   /**
    * Части урона/лечения оружия — единый со заклинаниями движок урона.
    * Источник истины для боевой механики оружия (формулы, типы, условия,
@@ -204,8 +419,8 @@ export interface DnDGameItem extends BaseGameItem {
    * `none`/undefined — обычная атака с броском попадания.
    */
   saveType?: SpellSaveType;
-  /** Что происходит с уроном оружия при успешном спасброске */
-  saveEffect?: 'half' | 'none' | 'special';
+  /** Что происходит с уроном оружия при спасброске */
+  saveEffect?: SaveDamageEffect;
   /** Единица измерения расстояния для оружия (по умолчанию ft) */
   distanceUnit?: DistanceUnit;
   // --- Equipment-specific (только для type === 'equipment') ---
@@ -247,6 +462,17 @@ export interface DnDGameItem extends BaseGameItem {
    * Камень удачи, Клинок удачи. Нет — эффекты включает отметка «надет».
    */
   activeWhenCarried?: boolean;
+  /**
+   * Предмет — контейнер (рюкзак, мешок, сундук, Сумка хранения): в него можно
+   * складывать другие предметы. Нет поля — обычный предмет. См. {@link ItemContainer}.
+   */
+  container?: ItemContainer;
+  /**
+   * Состав набора («Набор путешественника»): что в нём лежит. Есть поле —
+   * предмет открывается как мешок, и при первом открытии состав ложится
+   * внутрь, а поле снимается. Читать через `readKitContents`.
+   */
+  contents?: StartingEquipmentItem[];
   // --- Feature-specific (только для type === 'feat') ---
   /** Можно ли выбрать черту повторно */
   repeatable?: boolean;
@@ -305,21 +531,10 @@ export interface DnDGameItem extends BaseGameItem {
    * ClassDefinition компендиума — этот же объект перетаскивается на лист
    * актёра и кормит мастер настройки класса (ClassSetupWizard). Хранится в
    * блобе по аналогии со `speciesData`. Идентичность класса живёт в
-   * `classData.key`, поле верхнего уровня `GameItem.key` для класса не нужно.
+   * `classData.key`, поле верхнего уровня `DnDGameItem.key` для класса не нужно.
    */
   classData?: ClassDefinition;
 }
-/**
- * Единый тип предмета — компедиум, предметы GM, инвентарь актёра.
- *
- * Alias для обратной совместимости (симметрично `Actor = DnDActor`). Весь
- * существующий D&D-код и серверная персистентность встроенной системы
- * продолжают работать без изменений.
- *
- * @deprecated Используй `DnDGameItem` для D&D-специфичного кода,
- *             `BaseGameItem` для generic/core кода.
- */
-export type GameItem = DnDGameItem;
 /**
  * Элемент данных компедиума — предмет или разделитель секции.
  * Дискриминируется по полю `type`: 'separator' vs 'weapon' и т.д.
@@ -414,6 +629,24 @@ export interface SpellUses {
  */
 export type ItemUsesRecovery = 'dawn' | 'shortRest' | 'longRest' | 'manual';
 /**
+ * Контейнер: что предмет вмещает. Само содержимое лежит не в предмете, а в
+ * хранилище ядра (`storageId`), поэтому здесь только правила D&D — вместимость
+ * и «содержимое не весит».
+ */
+export interface ItemContainer {
+  /**
+   * Сколько фунтов влезает внутрь (рюкзак — 30, Сумка хранения — 500). Нет —
+   * вместимость не ограничена.
+   */
+  capacityWeight?: number;
+  /**
+   * Содержимое не добавляет веса носителю (Сумка хранения, Удобный рюкзак
+   * Хеварда): в нагрузку идёт только вес самого контейнера.
+   */
+  weightless?: boolean;
+}
+
+/**
  * Заряды магического предмета (жезл на 7 зарядов, амулет на 3 применения).
  *
  * Отдельный тип от {@link SpellUses}: у предмета нет режима «по желанию», зато
@@ -454,11 +687,26 @@ export interface SpellBorrowedPreparation {
   wasPrepared: boolean;
 }
 
+/**
+ * Связь «без ячейки за счёт ресурса», которую записи листа дала чужая выдача:
+ * «Удар паладина» выдал «Божественную кару», уже лежащую на листе из списка
+ * класса. Запись остаётся за прежним источником, а связь помнит, кто её дал, —
+ * с этим умением она и снимается.
+ */
+export interface SpellBorrowedFreeCast {
+  /** Название умения, давшего связь: тем же ключом выдача и снимается */
+  featureName: string;
+  /** Ключ счётчика листа (`system.classCounters[].counterKey`) */
+  counterKey: string;
+}
+
 export interface Spell {
   id: string;
   name: string;
   /** Английское название */
   nameEn?: string;
+  /** Своя картинка: путь файла мира или адрес в интернете; нет — значок */
+  image?: string;
   /** Круг заклинания (0 = заговор, 1-9 = круги) */
   level: number;
   /** Школа магии */
@@ -526,8 +774,8 @@ export interface Spell {
   projectiles?: SpellProjectiles;
   /** Тип спасброска (какой спасбросок должна совершить цель) */
   saveType: SpellSaveType;
-  /** Что происходит при успешном спасброске */
-  saveEffect?: 'half' | 'none' | 'special';
+  /** Что происходит с уроном при спасброске */
+  saveEffect?: SaveDamageEffect;
   /** Характеристика для броска атаки заклинанием */
   attackAbility?: AbilityType;
   /**
@@ -580,6 +828,12 @@ export interface Spell {
   /** Всегда подготовлено (например, сигнатурные от подкласса) */
   alwaysPrepared?: boolean;
   /**
+   * Ключ счётчика листа (`system.classCounters[].counterKey`), за счёт
+   * которого заклинание можно наложить без ячейки базовым кругом. Ставит выдача
+   * записи (`GrantedSpellRef.freeCastCounter`); нет — только ячейками.
+   */
+  freeCastCounter?: string;
+  /**
    * Название умения, которое автоматически предоставило заклинание
    * (напр. «Избранный враг»). Заполняется при выдаче через `grantedSpells`
    * и используется для отображения источника и отката при замене источника.
@@ -597,6 +851,12 @@ export interface Spell {
    * записи. Поля нет — отметка своя: от источника записи или поставлена руками.
    */
   borrowedPreparation?: SpellBorrowedPreparation;
+  /**
+   * Связи «без ячейки», данные чужими выдачами, в порядке выдачи. Своя связь
+   * записи — {@link freeCastCounter}; наложение без ячейки берёт первую
+   * непустую: сперва свою, затем эти по порядку.
+   */
+  borrowedFreeCast?: SpellBorrowedFreeCast[];
   // --- Метаданные ---
   /** Ключ источника-книги — аббревиатура в нижнем регистре (напр. 'phb', 'dmg') */
   sourceKey?: string;
@@ -630,14 +890,6 @@ export interface DnDActor extends BaseActor {
   /** Заметки */
   notes: string;
 }
-/**
- * Alias для обратной совместимости.
- * Весь существующий код продолжает работать без изменений.
- *
- * @deprecated Используй DnDActor для D&D-специфичного кода,
- *             BaseActor для generic/core кода.
- */
-export type Actor = DnDActor;
 /**
  * Сущность сцены в D&D-форме — используется ВНУТРИ системы D&D (system/dnd/**),
  * где нужен доступ к D&D-полям (`system.hitPoints`, `activeEffects`, `spells`).

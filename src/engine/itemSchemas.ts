@@ -1,5 +1,5 @@
 /**
- * Zod-схемы структурной валидации предметов D&D 5e (`GameItem`).
+ * Zod-схемы структурной валидации предметов D&D 5e (`DnDGameItem`).
  *
  * Валидация ДЕКЛАРАТИВНА и НАМЕРЕННО ЛЕНИВА: проверяется только обобщённый
  * «конверт» предмета (обязательные поля любой системы — id/name/type/quantity/
@@ -21,6 +21,8 @@ import type { DnDGameItem } from './dndEntities.js';
 import { z } from 'zod';
 
 import { isRecord } from '@vtt/shared';
+
+import { ItemContainerSchema } from './itemContainer.js';
 
 /** Известные типы предметов D&D 5e (дискриминатор объединения). */
 const ITEM_TYPES = [
@@ -69,6 +71,10 @@ const GameItemEnvelopeSchema = z.object({
   rarity: z.string(),
   equipped: z.boolean(),
   isReadOnly: z.boolean(),
+  // Контейнер проверяется у любого типа: мешком бывает и снаряжение, и
+  // инструмент (набор в футляре). Поле необязательное — старые записи без него
+  container: ItemContainerSchema.optional(),
+  storageId: z.string().optional(),
 });
 
 /**

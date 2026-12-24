@@ -47,7 +47,7 @@ const bundle = await build({
   stdin: {
     contents: `
       export * from './src/client/composables/spellEffectTargeting.ts';
-      export { castNeedsMultiPart, castReachesTargets, targetEffectsNeedResolution } from './src/engine/spellCastPlan.ts';
+      export { castNeedsMultiPart, castReachesTargets, needsSpellEffectTargets, targetEffectsNeedResolution } from './src/engine/spellCastPlan.ts';
       export { getSpellEffectTargetCount } from './src/engine/spellUtils.ts';
       export { resolveSpellCastPlan } from './src/engine/spellCastPlan.ts';
       export * from 'test:host';
@@ -123,15 +123,19 @@ const bundle = await build({
               'export const getSightBetween = () => null;',
             '@/stores/initiativeStore':
               'export const useInitiativeStore = () => ({ encounter: null });',
+            // Мир «футы — мили»: подписи расстояний на сцене — встроенные
+            '@/stores/worldMeasureStore':
+              'export const useWorldMeasureStore = () => ({ measure: { key: "imperial", small: "ft", large: "mi", cell: 5, largeSize: 5000 } });',
             '@/stores/worldStore':
               'export { worldStore as unused } from "test:host"; import { worldStore } from "test:host"; export const useWorldStore = () => worldStore;',
             '@/stores/chatStore':
               'import { chatStore } from "test:host"; export const useChatStore = () => chatStore;',
             '@/shared_ui/composables/useModalManager':
               'import { modalManager } from "test:host"; export const useModalManager = () => modalManager;',
-            // Плашки целей ставят заголовок для напоминания хоста о закрытой плашке
-            '@/shared_ui/consts':
-              'export const HUD_PROMPT_TITLE_ATTR = "data-hud-prompt-title";',
+            // Плашки целей рисуются общей рамкой хоста; в тесте важна логика,
+            // а не разметка, поэтому хватает пустых компонентов
+            '@/shared_ui/components':
+              'export const HudPromptPanel = {}; export const HudPromptChoices = {};',
             '@/core/entityUtils':
               'export { emitEntityCombatState } from "test:host"; export const emitEntityUpdate = () => {}; export const emitEntityPatch = () => Promise.resolve({ ok: true, changed: true }); export const emitEntityChange = () => Promise.resolve({ ok: true, changed: true }); export const buildEntityPatchFailureToast = () => null; export const resolveTokenScale = (_world, token) => token.scale; export const collectWorldEntities = (world) => [...(world?.actors ?? []), ...(world?.creatures ?? [])]; export const findEntityInWorld = (world, entityId) => collectWorldEntities(world).find((entity) => entity.id === entityId);',
           };
@@ -592,7 +596,7 @@ it('effects with their own damage go through the orchestrator: one write with da
   assert.equal(runtime.updates.length, 1);
 });
 
-it('single effects use one target, while self, damage, save, area and projectile spells retain existing paths', () => {
+it('single effects use one target, while self, single-target save or damage, area and projectile spells retain existing paths', () => {
   assert.equal(
     runtime.getSpellEffectTargetCount(
       { ...bless, targetCount: undefined, scaling: undefined },
@@ -601,10 +605,12 @@ it('single effects use one target, while self, damage, save, area and projectile
     1,
   );
 
+  const singleTarget = { targetCount: undefined, scaling: undefined };
+
   for (const variation of [
     { activeEffects: [{ ...bless.activeEffects[0], effectTarget: 'self' }] },
-    { saveType: 'wisdom' },
-    { damageParts: [{ formula: '1d4', type: 'force' }] },
+    { ...singleTarget, saveType: 'wisdom' },
+    { ...singleTarget, damageParts: [{ formula: '1d4', type: 'force' }] },
     { areaOfEffect: { shape: 'sphere' } },
     { projectiles: { count: 3 } },
   ]) {
@@ -613,6 +619,42 @@ it('single effects use one target, while self, damage, save, area and projectile
       false,
     );
   }
+});
+
+it('save and damage spells pick several targets when the data grants more than one at the cast level', () => {
+  // «Удержание личности»: одна цель, +1 за каждый круг выше второго
+  const holdPerson = {
+    ...bless,
+    level: 2,
+    targetCount: undefined,
+    saveType: 'wisdom',
+    scaling: { additionalTargets: 1 },
+  };
+
+  assert.equal(runtime.needsSpellEffectTargets(holdPerson, 2), false);
+  assert.equal(runtime.needsSpellEffectTargets(holdPerson), false);
+  assert.equal(runtime.needsSpellEffectTargets(holdPerson, 3), true);
+
+  // Урон по нескольким целям со спасброском, без эффектов на цель
+  assert.equal(
+    runtime.needsSpellEffectTargets({
+      ...bless,
+      saveType: 'dexterity',
+      activeEffects: [],
+      damageParts: [{ formula: '2d6', type: 'fire' }],
+    }),
+    true,
+  );
+
+  // Целям нечего получить — окно не нужно
+  assert.equal(
+    runtime.needsSpellEffectTargets({
+      ...bless,
+      saveType: 'wisdom',
+      activeEffects: [],
+    }),
+    false,
+  );
 });
 
 it('final cast checks fresh regular or pact resources and respects disabled slot consumption', () => {
@@ -660,7 +702,9 @@ it('the shared cast entry opens Bless targets before ordinary confirmation and c
     // Запретов трат хода у заклинателя нет
     resolveEntityActionBlocks: () => ({ byCost: {} }),
     listAmbientEffects: () => [],
+    isEntityInCombat: () => true,
     findSpellCastBlock: () => null,
+    findSpellTurnRefusal: () => null,
     retypeCasterSpellDamage: (spell) => spell,
     withLiveSpellUses: (_spells, spell) => spell,
     resolveCastableSpellLevels: () => [1, 2],
@@ -873,9 +917,8 @@ async function loadCastWindow(overrides) {
     PAGE_UNLOAD_EVENT: 'beforeunload',
     beginSpellCast: () => {},
     getTotalLevel: () => 1,
-    getSpellProjectileCount: () => 0,
-    pickCantripTierParts: () => undefined,
-    getSpellDamageParts: (spell) => spell.damageParts ?? [],
+    getCastProjectileCount: () => 0,
+    getEffectiveSpellDamageParts: (spell) => spell.damageParts ?? [],
     useBonusDamageParts: () => ({
       hasSpellBonusDamage: () => false,
       buildSpellBonusEvaluator: () => undefined,
@@ -1056,6 +1099,42 @@ it('a spell narrowed to a chosen variant still matches its full record on the sh
   );
 });
 
+it('a record without active effects matches itself: Prayer of Healing heals the chosen targets', () => {
+  // Выгрузка компендиума не пишет пустой список эффектов — ключа нет вовсе.
+  // Свежая запись сверялась суженной с `?? []`, и снимок каста с ней не
+  // совпадал никогда: «Молебен лечения» отказывал «заклинание изменилось»
+  const caster = runtime.fixture.world.actors[0];
+
+  const { activeEffects: _omitted, ...prayerOfHealing } = {
+    ...bless,
+    id: 'prayer-of-healing',
+    name: 'Молебен лечения',
+    level: 2,
+    targetCount: 5,
+    scaling: undefined,
+    damageParts: [{ formula: '2d8@heal', target: 'selected' }],
+  };
+
+  // Ячейки 2 круга — у жреца с 3 уровня
+  caster.system.classes = [{ ...caster.system.classes[0], level: 3 }];
+  caster.spells = [{ ...prayerOfHealing, prepared: true }];
+
+  const selection = startSelection(prayerOfHealing);
+
+  selection.store.toggleTarget('ally');
+  assert.equal(selection.prompt.props.onConfirm(2), true);
+  assert.equal(selection.selected.targets.validate(2, true, false), true);
+
+  assert.equal(
+    runtime.refusals.some(
+      ({ description }) =>
+        description === runtime.SPELL_EFFECT_TARGET_LABELS.spellChanged,
+    ),
+    false,
+    'каст не отклонён',
+  );
+});
+
 it('a chosen variant removed from the record invalidates captured targets', () => {
   const caster = runtime.fixture.world.actors[0];
   const fullSpell = guidanceSpell(['acrobatics', 'arcana']);
@@ -1168,3 +1247,50 @@ for (const [kind, instantSpell] of [
     assert.equal(appliedTargets, 2);
   });
 }
+
+it('a save spell sends the targets chosen before the cast to the saving-throw resolution', async () => {
+  const resolved = [];
+
+  const holdPerson = {
+    ...bless,
+    level: 2,
+    targetCount: undefined,
+    saveType: 'wisdom',
+    scaling: { additionalTargets: 1 },
+  };
+
+  const chosen = [{ id: 'enemy-1' }, { id: 'enemy-2' }];
+
+  const settle = await loadHandler(
+    'src/client/composables/spellEffectTargeting.ts',
+    'settleNoRollSpellTargets',
+    {
+      applySpellTargetEffects: () => resolved.push('direct'),
+      useChatStore: () => ({ getSocket: () => ({}) }),
+      useWorldEntities: () => ({ getCurrentWorldEntities: () => chosen }),
+      getTargetSpellEffects: (spell) => spell.activeEffects,
+      useWorldStore: () => ({ currentScene: null }),
+      useSpellResolution: () => ({
+        resolveSpellDamage: (_context, options) =>
+          resolved.push(options.targetEntities),
+      }),
+    },
+  );
+
+  settle(
+    holdPerson,
+    { casterId: 'caster', spellSaveDC: 13 },
+    { effectTargets: { claimEntities: () => chosen } },
+  );
+
+  assert.deepEqual(resolved, [chosen]);
+
+  // Выбор устарел — разбора нет вовсе
+  settle(
+    holdPerson,
+    { casterId: 'caster', spellSaveDC: 13 },
+    { effectTargets: { claimEntities: () => null } },
+  );
+
+  assert.equal(resolved.length, 1);
+});

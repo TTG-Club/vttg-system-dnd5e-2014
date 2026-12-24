@@ -4,9 +4,10 @@
   заменяется целиком при каждой правке.
 -->
 <script setup lang="ts">
-  import type { AbilityType, DamagePart } from '@vtt/shared';
   import type {
+    AbilityType,
     ConditionRef,
+    DamagePart,
     EffectCastOwner,
     EffectEscape,
     EffectFlagKey,
@@ -56,8 +57,10 @@
     PATH_AREA_SHIFT_KINDS,
   } from '@vtt/shared/system/dnd.js';
 
+  import { useWorldDistance } from '../../../composables/worldDistance';
   import { useSystemDataStore } from '../../../stores/systemDataStore';
   import DamagePartsEditor from '../../actor/DamagePartsEditor.vue';
+  import WorldDistanceInput from '../../actor/WorldDistanceInput.vue';
   import { EFFECT_SOURCE_DC_LABELS } from '../constants';
   import {
     ANY_CONDITION_KEY,
@@ -103,6 +106,26 @@
   const action = defineModel<EffectTriggerAction>('action', {
     required: true,
   });
+
+  const { unitCountLabel, formatRulesFeet, isFeetWorld } = useWorldDistance();
+
+  /** Подсказка «Не дальше этого»: пример предела в единице мира */
+  const moveUpToHint = computed(() =>
+    EFFECT_TRIGGER_ROW_LABELS.moveUpToHint(
+      formatRulesFeet(
+        DEFAULT_TRIGGER_MOVE_DISTANCE,
+        EFFECT_TRIGGER_ROW_LABELS.moveUpToHintFeetWord,
+      ),
+      isFeetWorld.value
+        ? EFFECT_TRIGGER_ROW_LABELS.moveUpToHintWholeFeet
+        : EFFECT_TRIGGER_ROW_LABELS.moveUpToHintWholeWorld,
+    ),
+  );
+
+  /** Подпись расстояния перемещения — в единице мира: «Футов» либо «Метров» */
+  const moveDistanceLabel = computed(() =>
+    unitCountLabel(EFFECT_TRIGGER_ROW_LABELS.moveDistance),
+  );
 
   const systemDataStore = useSystemDataStore();
 
@@ -766,16 +789,23 @@
     }
   }
 
-  /** Флаги сверх самого состояния: действуют, пока оно лежит */
-  const conditionFlags = computed({
+  /**
+   * Флаги сверх самого наложения: действуют, пока лежит состояние или
+   * отметка («без провоцированных атак до начала своего хода»)
+   */
+  const statusFlags = computed({
     get: () =>
-      action.value.type === 'applyCondition' ? (action.value.flags ?? []) : [],
+      action.value.type === 'applyCondition' || action.value.type === 'applyTag'
+        ? (action.value.flags ?? [])
+        : [],
     set: (flags: EffectFlagKey[]) => {
-      if (action.value.type !== 'applyCondition') {
+      const current = action.value;
+
+      if (current.type !== 'applyCondition' && current.type !== 'applyTag') {
         return;
       }
 
-      const { flags: _flags, ...rest } = action.value;
+      const { flags: _flags, ...rest } = current;
 
       action.value = flags.length > 0 ? { ...rest, flags } : rest;
     },
@@ -981,7 +1011,7 @@
         <FieldHint :text="EFFECT_TRIGGER_ROW_LABELS.conditionFlagsHint" />
       </div>
 
-      <EffectFlagRows v-model:flags="conditionFlags" />
+      <EffectFlagRows v-model:flags="statusFlags" />
     </div>
 
     <USwitch
@@ -1207,6 +1237,16 @@
       :label="EFFECT_TRIGGER_ROW_LABELS.tagStack"
       :description="EFFECT_TRIGGER_ROW_LABELS.tagStackHint"
     />
+
+    <div class="flex w-full flex-col gap-1">
+      <div class="flex items-center gap-1 text-xs font-medium text-toned">
+        {{ EFFECT_TRIGGER_ROW_LABELS.tagFlags }}
+
+        <FieldHint :text="EFFECT_TRIGGER_ROW_LABELS.tagFlagsHint" />
+      </div>
+
+      <EffectFlagRows v-model:flags="statusFlags" />
+    </div>
   </div>
 
   <div
@@ -1262,10 +1302,10 @@
 
     <UFormField
       v-if="areaShiftNeedsDistance"
-      :label="EFFECT_TRIGGER_ROW_LABELS.moveDistance"
+      :label="moveDistanceLabel"
       class="w-28"
     >
-      <UInputNumber
+      <WorldDistanceInput
         :model-value="action.distance ?? DEFAULT_TRIGGER_MOVE_DISTANCE"
         :min="0"
         size="sm"
@@ -1295,10 +1335,10 @@
 
     <UFormField
       v-if="action.kind !== 'bring'"
-      :label="EFFECT_TRIGGER_ROW_LABELS.moveDistance"
+      :label="moveDistanceLabel"
       class="w-28"
     >
-      <UInputNumber
+      <WorldDistanceInput
         :model-value="action.distance"
         :min="0"
         size="sm"
@@ -1309,7 +1349,7 @@
 
     <UTooltip
       v-if="action.kind !== 'bring'"
-      :text="EFFECT_TRIGGER_ROW_LABELS.moveUpToHint"
+      :text="moveUpToHint"
     >
       <USwitch
         v-model="moveUpTo"

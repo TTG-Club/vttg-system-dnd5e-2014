@@ -13,17 +13,21 @@
    * сразу или выбрать самому. Таблица класса числами не спрашивает, а
    * показывает норму на листе.
    */
-  import type { SkillType, TypedWebSocketClient } from '@vtt/shared';
+  import type { TypedWebSocketClient } from '@vtt/shared';
   import type {
     ClassDefinition,
     DnDAbilityScores,
     DnDActor,
     GrantedSpellSource,
     HitPointMethod,
+    SkillType,
   } from '@vtt/shared/system/dnd.js';
 
   import type { WizardAsiState } from './wizard';
-  import type { ClassSpellListMode } from './wizard/useClassWizard';
+  import type {
+    ClassSpellListMode,
+    WizardFeatureReplacement,
+  } from './wizard/useClassWizard';
 
   import { computed, ref, toRef, watch } from 'vue';
 
@@ -37,7 +41,6 @@
   import { useClassCatalog } from '../../../composables/useClassCatalog';
   import { useEntityDetailModals } from '../../../composables/useEntityDetailModals';
   import { useFeatChoiceFeats } from '../../../composables/useFeatChoiceFeats';
-  import { useFeatChoiceSpells } from '../../../composables/useFeatChoiceSpells';
   import { useGrantedSpellsResolver } from '../../../composables/useGrantedSpellsResolver';
   import { resolveStartingEquipment } from '../../../composables/useStartingEquipment';
   import {
@@ -55,6 +58,7 @@
   import WizardStepProficiencies from './wizard/WizardStepProficiencies.vue';
   import WizardStepSavingThrows from './wizard/WizardStepSavingThrows.vue';
   import WizardStepSkills from './wizard/WizardStepSkills.vue';
+  import WizardStepSpellSwap from './wizard/WizardStepSpellSwap.vue';
 
   const props = defineProps<{
     open: boolean;
@@ -140,6 +144,7 @@
     skillChoicesCount,
     availableSkills,
     alreadyProficientSkills,
+    choiceActor,
     selectedEquipmentItems,
     selectedEquipmentCoins,
     levelRows,
@@ -152,7 +157,6 @@
 
     wizardState,
     canProceed,
-    preparedFeatChoices,
     asiFeatChoice,
     asiTakenFeat,
     featChoiceProficiencyBonus,
@@ -161,6 +165,11 @@
     classSpellListOffers,
     preparedSpellsAtLevel,
     preparedSpellsRoom,
+    featChoiceMaxSpellSlotLevel,
+    spellSwapOffers,
+    // Каталог заклинаний грузит мастер: замена сверяет по нему, что снимать с
+    // листа, ещё до записи
+    featChoiceSpells,
     grantedFeatsByRow,
 
     nextStep,
@@ -174,6 +183,7 @@
     compendiumFeats,
     toRef(props, 'packId'),
     classDefinitionOf,
+    toRef(props, 'socket'),
   );
 
   watch(
@@ -289,18 +299,15 @@
   }
 
   /**
-   * Каталог заклинаний для выборов уровня: «Договор Гримуара» даёт выбрать три
-   * заговора, и без каталога такой вопрос остался бы без вариантов вовсе.
+   * Записывает ответы замены заклинаний.
    *
-   * От всех выборов уровня, а не только от показанных сейчас: выбор заклинания
-   * ждёт ответа про класс, и грузить каталог после ответа значило бы показать
-   * игроку пустой список.
+   * @param selections - ответы замен: ключи «какое» и «на какое» → id
    */
-  const { spells: featChoiceSpells } = useFeatChoiceSpells(
-    toRef(props, 'socket'),
-    preparedFeatChoices,
-    toRef(props, 'packId'),
-  );
+  function handleSpellSwapSelectionsUpdate(
+    selections: Record<string, string[]>,
+  ): void {
+    wizardState.spellSwapSelections = selections;
+  }
 
   /** Ответы черты, взятой вместо повышения характеристик, на её вопросы */
   const asiFeatOwnAnswers = computed(() =>
@@ -388,6 +395,17 @@
    */
   function handleFeatureChoicesUpdate(choices: Record<string, string[]>) {
     wizardState.featureChoices = choices;
+  }
+
+  /**
+   * Сохраняет замены взятых раньше вариантов в состоянии мастера.
+   *
+   * @param replacements - карта «ключ умения → что убрать и на что заменить»
+   */
+  function handleFeatureReplacementsUpdate(
+    replacements: Record<string, WizardFeatureReplacement>,
+  ) {
+    wizardState.featureReplacements = replacements;
   }
 
   /**
@@ -634,6 +652,7 @@
             v-if="activeStepKey === 'features'"
             :rows="levelRows"
             :feature-choices="wizardState.featureChoices"
+            :feature-replacements="wizardState.featureReplacements"
             :feat-selections="wizardState.featDataChoices"
             :feat-own-answers="wizardState.featOwnChoices"
             :feature-skills="wizardState.selectedFeatureSkills"
@@ -642,11 +661,13 @@
             :subclass-key="wizardState.subclassKey"
             :subclass-label="classDefinition.subclassLabel"
             :feats="compendiumFeats"
-            :actor="actor"
+            :actor="choiceActor"
             :proficiency-bonus="featChoiceProficiencyBonus"
             :spells="featChoiceSpells"
             :granted-spells="resolvedGrantedSpells"
+            :max-spell-slot-level="featChoiceMaxSpellSlotLevel"
             @update:feature-choices="handleFeatureChoicesUpdate"
+            @update:feature-replacements="handleFeatureReplacementsUpdate"
             @update:subclass-key="wizardState.subclassKey = $event"
             @update:feat-selection="handleFeatSelection"
             @update:feat-selections="handleFeatSelectionsUpdate"
@@ -669,18 +690,31 @@
             @update:picks="handleClassSpellListPicksUpdate"
           />
 
+          <!-- Замена одного выбранного раньше заклинания -->
+          <WizardStepSpellSwap
+            v-if="activeStepKey === 'spellSwap'"
+            :offers="spellSwapOffers"
+            :selections="wizardState.spellSwapSelections"
+            :actor="choiceActor"
+            :proficiency-bonus="featChoiceProficiencyBonus"
+            :spells="featChoiceSpells"
+            :max-spell-slot-level="featChoiceMaxSpellSlotLevel"
+            @update:selections="handleSpellSwapSelectionsUpdate"
+          />
+
           <!-- ASI -->
           <WizardStepAsi
             v-if="activeStepKey === 'asi'"
             :current-abilities="resolvedAbilities"
             :asi-state="wizardState.asi"
             :feats="compendiumFeats"
-            :actor="actor"
+            :actor="choiceActor"
             :feat-choice="asiFeatChoice"
             :taken-feat="asiTakenFeat"
             :feat-own-answers="asiFeatOwnAnswers"
             :proficiency-bonus="featChoiceProficiencyBonus"
             :spells="featChoiceSpells"
+            :max-spell-slot-level="featChoiceMaxSpellSlotLevel"
             @update:asi-state="handleAsiUpdate"
             @update:feat-own-answers="handleFeatOwnAnswersUpdate"
           />

@@ -261,6 +261,7 @@ function createPorts(applied) {
     getSpellAttackType: (spell) => spell.deliveryType,
     // Общий разбор заклинания существа: вид каста — план движка
     resolveSpellCastPlan: engine.resolveSpellCastPlan,
+    getCreatureSpellProjectileCount: engine.getCreatureSpellProjectileCount,
     useTargetStore: () => ({ getTargetActor: () => null }),
     isTargetAtFullHp: () => undefined,
     isDndSceneEntity: () => false,
@@ -319,7 +320,7 @@ describe('выбор из окна доходит до эффектов исто
       handler(
         ...(creatureFirst
           ? [creature, action, false, undefined]
-          : [action, creature, false, undefined]),
+          : [action, creature]),
       );
 
       const request = ports.rollConfig.value.damageTypeChoice;
@@ -423,7 +424,7 @@ describe('урон «или» выбирают в окне броска', () => 
       handler(
         ...(creatureFirst
           ? [creature, acid, false, undefined, variants]
-          : [acid, creature, false, undefined, variants]),
+          : [acid, creature, { variants }]),
       );
 
       const windowVariants = ports.rollConfig.value.damageVariants;
@@ -457,12 +458,7 @@ describe('урон «или» выбирают в окне броска', () => 
       ports,
     );
 
-    handler(
-      createVariantAction([{ formula: '1к6+3@dmg.acid' }]),
-      creature,
-      false,
-      undefined,
-    );
+    handler(createVariantAction([{ formula: '1к6+3@dmg.acid' }]), creature);
 
     assert.equal(ports.rollConfig.value.damageVariants, undefined);
 

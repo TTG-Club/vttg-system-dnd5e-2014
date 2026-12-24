@@ -3,6 +3,7 @@
   import type { DropdownMenuItem } from '@nuxt/ui/components/DropdownMenu.vue';
 
   import type {
+    ActionLimitState,
     CreatureAction,
     CreatureActionSectionKey,
     DnDCreature,
@@ -16,11 +17,10 @@
   import ItemDescriptionRenderer from '@/shared_ui/components/ItemDescriptionRenderer.vue';
   import { useChatStore } from '@/stores/chatStore';
   import { useWorldStore } from '@/stores/worldStore';
-  import { DISTANCE_UNIT_SHORT } from '@vtt/shared';
   import {
+    ACTION_LIMIT_READY_STATE,
     AREA_SHAPE_LABELS,
     creatureActionHasSave,
-    DEFAULT_REACH_FEET,
     describeCreatureDamageCondition,
     findCreatureActionBlock,
     getActionDescriptionMarkdown,
@@ -35,7 +35,16 @@
   } from '@vtt/shared/system/dnd.js';
 
   import { refuseAction } from '../../composables/actionRefusal';
-  import { startCreatureAction } from '../../composables/creatureActionRoll';
+  import {
+    formatActionLimitBlock,
+    readLimitedTargetState,
+    resolveActionLimitTarget,
+    restoreLimitedTarget,
+  } from '../../composables/creatureActionLimit';
+  import {
+    startCreatureAction,
+    startCreatureActionDamageRoll,
+  } from '../../composables/creatureActionRoll';
   import {
     formatDamagePartsText,
     summarizeDamageParts,
@@ -46,22 +55,29 @@
     resolveDamageStatIcon,
   } from '../../composables/damageTypeChoice';
   import { hasActionSelfEffects } from '../../composables/effectActivationUse';
-  import { isEntityOwnTurn } from '../../composables/encounterTurn';
+  import {
+    isEntityInCombat,
+    isEntityOwnTurn,
+  } from '../../composables/encounterTurn';
   import { listAmbientEffects } from '../../composables/useResolvedStats';
+  import { useWorldDistance } from '../../composables/worldDistance';
   import { useSystemDataStore } from '../../stores/systemDataStore';
   import {
     ABILITY_SHORT_LABELS,
     DAMAGE_VARIANTS_STAT_ICON,
     FILTER_ROW_CONTROL_SIZE,
     MODAL_BUTTON_LABELS,
+    SHEET_ROW_DAMAGE_STAT_KEY,
     SHEET_ROW_MENU_LABELS,
   } from '../actor/constants';
   import {
     formatAttackRange,
     formatMeleeOrRangedDistances,
+    resolveRecordAttackDistances,
   } from '../actor/utils/formatAttackDistances';
   import { formatSignedNumber } from '../actor/utils/formatSignedNumber';
   import {
+    CREATURE_ACTION_LIMIT_LABELS,
     CREATURE_ACTION_MENU_LABELS,
     CREATURE_ACTIONS_BLOCK_LABELS,
     CREATURE_DAMAGE_CHOICE_LABELS,
@@ -138,7 +154,11 @@
     const creature = props.section ? getCreatureEntity() : null;
 
     return creature
-      ? resolveEntityActionBlocks(creature, listAmbientEffects(creature.id))
+      ? resolveEntityActionBlocks(
+          creature,
+          listAmbientEffects(creature.id),
+          isEntityInCombat(creature.id),
+        )
       : null;
   });
 
@@ -147,9 +167,37 @@
     () => props.creatureId === undefined || isEntityOwnTurn(props.creatureId),
   );
 
+  /** Существо листа — одним чтением на весь раздел, для отметок траты */
+  const creatureEntity = computed(() => getCreatureEntity());
+
   /**
-   * Почему запись раздела сейчас не совершить: запрет траты либо вторая
-   * атака действием под «одной атакой за ход».
+   * Состояние записи по своему ограничению (перезарядка, «раз в N ходов»).
+   *
+   * @param action - запись статблока
+   * @returns состояние ограничения
+   */
+  function limitStateOf(action: CreatureAction): ActionLimitState {
+    return creatureEntity.value
+      ? readLimitedTargetState(
+          creatureEntity.value,
+          resolveActionLimitTarget(action),
+        )
+      : ACTION_LIMIT_READY_STATE;
+  }
+
+  /**
+   * Потрачена ли запись: значок горит предупреждением, в меню — «Восстановить».
+   *
+   * @param action - запись статблока
+   * @returns `true`, если запись ждёт перезарядки или ходов
+   */
+  function isActionSpent(action: CreatureAction): boolean {
+    return limitStateOf(action).status !== 'ready';
+  }
+
+  /**
+   * Почему запись раздела сейчас не совершить: запрет траты, вторая атака
+   * действием под «одной атакой за ход» либо потраченная перезарядка.
    *
    * @param action - запись статблока
    * @returns причина словами либо `null`, если действие доступно
@@ -157,19 +205,35 @@
   function blockOf(action: CreatureAction): string | null {
     const { section } = props;
 
-    return section && actionBlocks.value
-      ? findCreatureActionBlock(
-          actionBlocks.value,
-          section,
-          action,
-          isOwnTurn.value,
-        )
-      : null;
+    const turnBlock =
+      section && actionBlocks.value
+        ? findCreatureActionBlock(
+            actionBlocks.value,
+            section,
+            action,
+            isOwnTurn.value,
+          )
+        : null;
+
+    return turnBlock ?? formatActionLimitBlock(limitStateOf(action));
+  }
+
+  /**
+   * Снимает отметку траты записи — мастер или хозяин решил, что действие
+   * снова готово.
+   *
+   * @param action - запись статблока
+   */
+  function restoreAction(action: CreatureAction): void {
+    if (props.creatureId) {
+      restoreLimitedTarget(props.creatureId, resolveActionLimitTarget(action));
+    }
   }
 
   const systemDataStore = useSystemDataStore();
   const chatStore = useChatStore();
   const worldStore = useWorldStore();
+  const { measure, formatRecord } = useWorldDistance();
 
   /**
    * Счётчик легендарных действий за раунд: «3/раунд». Хвост встаёт сразу за
@@ -373,6 +437,25 @@
   }
 
   /**
+   * Бросает только урон действия — плитка «Урон»: без броска попадания, ход
+   * и перезарядка не тратятся.
+   *
+   * @param sourceAction - действие существа
+   */
+  function rollActionDamage(sourceAction: CreatureAction): void {
+    if (!props.creatureId) {
+      return;
+    }
+
+    startCreatureActionDamageRoll(sourceAction, {
+      creatureId: props.creatureId,
+      section: props.section,
+      refuse: refuseAction,
+      announce: shareActionToChat,
+    });
+  }
+
+  /**
    * Обрабатывает нажатие по строке действия:
    * - в режиме редактирования — открывает форму;
    * - в остальных случаях — открывает карточку просмотра (бросок запускается
@@ -521,14 +604,13 @@
    *   «Рукопашная или дальнобойная, 5 фт. / 30/120 фт.»
    */
   function getActionSubtitle(action: CreatureAction): string {
-    const unit = DISTANCE_UNIT_SHORT[action.distanceUnit ?? 'ft'];
-
     if (action.areaOfEffect) {
       const shape =
         AREA_SHAPE_LABELS[action.areaOfEffect.shape]
         ?? action.areaOfEffect.shape;
 
-      return `${shape} ${action.areaOfEffect.size} ${unit}`;
+      // Область — в своей единице: она бывает крупной при мелкой дальности
+      return `${shape} ${formatRecord(action.areaOfEffect.size, action.areaOfEffect.unit)}`;
     }
 
     if (!action.rangeType) {
@@ -536,24 +618,19 @@
     }
 
     const kind = CREATURE_RANGE_TYPE_LABELS[action.rangeType];
+    const distances = resolveRecordAttackDistances(action, measure.value);
 
     if (action.rangeType === 'meleeOrRanged') {
-      return `${kind}, ${formatMeleeOrRangedDistances({
-        reach: action.reach ?? DEFAULT_REACH_FEET,
-        range: action.range,
-        unitLabel: unit,
-      })}`;
+      return `${kind}, ${formatMeleeOrRangedDistances(distances)}`;
     }
 
     if (action.rangeType === 'ranged') {
-      if (!action.range) {
-        return kind;
-      }
-
-      return `${kind}, ${formatAttackRange(action.range, unit)}`;
+      return distances.range
+        ? `${kind}, ${formatAttackRange(distances.range, distances.unitLabel)}`
+        : kind;
     }
 
-    return `${kind}${CREATURE_ACTIONS_BLOCK_LABELS.reachPrefix}${action.reach ?? DEFAULT_REACH_FEET} ${unit}`;
+    return `${kind}${CREATURE_ACTIONS_BLOCK_LABELS.reachPrefix}${distances.reach} ${distances.unitLabel}`;
   }
 
   /**
@@ -594,7 +671,7 @@
 
     if (damage) {
       stats.push({
-        key: 'damage',
+        key: SHEET_ROW_DAMAGE_STAT_KEY,
         label: CREATURE_ROW_STAT_LABELS.damage,
         value: damage.formula,
         tooltip: damage.tooltip,
@@ -625,13 +702,23 @@
     const groups: DropdownMenuItem[][] = [];
 
     if (canUseAction(action)) {
-      groups.push([
+      const playActions: DropdownMenuItem[] = [
         {
           label: getUseLabel(action),
           icon: 'tabler:swords',
           onSelect: () => openRollModal(action),
         },
-      ]);
+      ];
+
+      if (isActionSpent(action)) {
+        playActions.push({
+          label: CREATURE_ACTION_LIMIT_LABELS.restore,
+          icon: 'tabler:refresh',
+          onSelect: () => restoreAction(action),
+        });
+      }
+
+      groups.push(playActions);
     }
 
     const sheetActions: DropdownMenuItem[] = [];
@@ -698,6 +785,7 @@
         canUse: canUseAction(action),
         canDrag: !props.isEditMode && !!props.creatureId,
         blockedReason: blockOf(action),
+        isSpent: isActionSpent(action),
       }));
   });
 
@@ -794,6 +882,7 @@
           :menu-items="row.menuItems"
           :is-edit-mode="isEditMode"
           :is-read-only="isReadOnly"
+          :is-spent="row.isSpent"
           @open="openDetailModal(row.action)"
           @edit="openEditForm(row.index)"
           @delete="removeAction(row.index)"
@@ -809,8 +898,10 @@
           :can-use="row.canUse"
           :can-drag="row.canDrag"
           :blocked-reason="row.blockedReason"
+          :is-spent="row.isSpent"
           @open="handleActionClick(row.action, row.index)"
           @use="openRollModal(row.action)"
+          @roll-damage="rollActionDamage(row.action)"
           @dragstart="handleDragStart($event, row.action)"
         />
       </template>

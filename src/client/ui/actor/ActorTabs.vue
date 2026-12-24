@@ -6,6 +6,7 @@
     DnDCarryingCapacity,
     DnDCurrency,
     DnDGameItem,
+    DnDUnarmedStrikeSettings,
   } from '@vtt/shared/system/dnd.js';
 
   import type { SheetTabEntry, SheetTabTone } from './sheetTabsModel';
@@ -31,6 +32,7 @@
   import ActorEquipmentTab from './tabs/ActorEquipmentTab.vue';
   import ActorFeaturesTab from './tabs/ActorFeaturesTab.vue';
   import ActorNotesTab from './tabs/ActorNotesTab.vue';
+  import ActorPersonalityTab from './tabs/ActorPersonalityTab.vue';
   import ActorSpellsTab from './tabs/ActorSpellsTab.vue';
 
   interface Props {
@@ -49,6 +51,8 @@
      * колонками слева, а приходит слотом `main` и встаёт первой вкладкой.
      */
     hasMainTab?: boolean;
+    /** Может ли пользователь править лист — вкладке «Личность» для её окон */
+    canEdit: boolean;
   }
 
   const props = withDefaults(defineProps<Props>(), {
@@ -136,6 +140,7 @@
       { id: 'spells', label: GRANT_SECTION_LABELS.spells },
       { id: 'features', label: GRANT_SECTION_LABELS.features },
       { id: 'effects', label: FORM_TAB_LABELS.effects },
+      { id: 'personality', label: ACTOR_TAB_LABELS.personality },
       { id: 'notes', label: ACTOR_TAB_LABELS.notes },
     ].map((tab) => ({ ...tab, tone: tabTones.value[tab.id] }));
 
@@ -193,6 +198,18 @@
     handleUpdate({ system: { ...props.actor.system, carryingCapacity } });
   }
 
+  /**
+   * Кладёт настройку безоружного удара в блок `system` актора; без настройки
+   * поле убирается — удар считается по правилам.
+   *
+   * @param unarmedStrikeSettings - новая настройка удара
+   */
+  function handleUnarmedStrikeSettingsUpdate(
+    unarmedStrikeSettings: DnDUnarmedStrikeSettings | undefined,
+  ): void {
+    handleUpdate({ system: { ...props.actor.system, unarmedStrikeSettings } });
+  }
+
   function getExtensionProps(
     ext: ExtensionRegistration,
   ): Record<string, unknown> {
@@ -231,10 +248,12 @@
       show-currency
       show-carrying-capacity
       show-add-button
+      show-unarmed-strike
       allow-hotbar-drag
       @update:equipment="handleEquipmentUpdate"
       @update:currency="handleCurrencyUpdate"
       @update:carrying-capacity="handleCarryingCapacityUpdate"
+      @update:unarmed-strike-settings="handleUnarmedStrikeSettingsUpdate"
       @immediate-save="emit('immediate-save')"
     />
 
@@ -264,6 +283,13 @@
       :is-edit-mode="isEditMode"
       @update:actor="handleUpdate"
       @immediate-save="emit('immediate-save')"
+    />
+
+    <ActorPersonalityTab
+      v-if="activeTab === 'personality'"
+      :actor="actor"
+      :can-edit="canEdit"
+      @update:actor="handleUpdate"
     />
 
     <ActorNotesTab

@@ -1,8 +1,13 @@
+import type { DistanceUnit, SourceDefinition } from '@vtt/shared';
 import type {
   AbilityType,
+  ActiveEffect,
+  CantripScalingTier,
+  ClassKey,
   DamagePart,
-  DistanceUnit,
-  SourceDefinition,
+  ProjectileCountTier,
+  SaveDamageEffect,
+  Spell,
   SpellAreaShape,
   SpellCastingTimeUnit,
   SpellDeliveryType,
@@ -10,13 +15,6 @@ import type {
   SpellSaveType,
   SpellSchool,
   SpellTargetType,
-} from '@vtt/shared';
-import type {
-  ActiveEffect,
-  CantripScalingTier,
-  ClassKey,
-  ProjectileCountTier,
-  Spell,
   SpellUsesRecovery,
 } from '@vtt/shared/system/dnd.js';
 
@@ -34,6 +32,8 @@ import {
   getSpellDamageParts,
   PROJECTILE_DISTRIBUTION_OPTIONS,
   readSpellOwnSaveDC,
+  recordDistanceToRules,
+  RULES_DISTANCE_UNIT,
   SAVE_EFFECT_OPTIONS,
   SAVE_TYPE_OPTIONS,
   SPELL_LEVEL_OPTIONS,
@@ -42,6 +42,7 @@ import {
 } from '@vtt/shared/system/dnd.js';
 
 import { useSystemDataStore } from '../stores/systemDataStore';
+import { useRecordDistanceGroup } from './worldDistance';
 
 /**
  * Composable для логики формы заклинания.
@@ -58,6 +59,8 @@ export function useSpellForm(
   // --- Reactive-поля формы ---
   const name = ref('');
   const nameEn = ref('');
+  /** Своя картинка записи; пусто — рисуется значок */
+  const image = ref('');
   const level = ref(0);
   const school = ref<SpellSchool>('evocation');
 
@@ -76,7 +79,7 @@ export function useSpellForm(
 
   // Дистанция
   const range = ref(0);
-  const rangeUnit = ref<DistanceUnit>('ft');
+  const rangeUnit = ref<DistanceUnit>(RULES_DISTANCE_UNIT);
   const rangeSpecial = ref('');
 
   // Длительность
@@ -91,7 +94,7 @@ export function useSpellForm(
   const areaSize = ref(20);
   const areaWidth = ref(5);
   const areaHeight = ref(10);
-  const areaUnit = ref<DistanceUnit>('ft');
+  const areaUnit = ref<DistanceUnit>(RULES_DISTANCE_UNIT);
   const areaResizable = ref(false);
 
   // Цели
@@ -115,7 +118,7 @@ export function useSpellForm(
   }
 
   const saveType = ref<SpellSaveType>('none');
-  const saveEffect = ref<'half' | 'none' | 'special'>('none');
+  const saveEffect = ref<SaveDamageEffect>('none');
   const attackAbility = ref<AbilityType | ''>('');
   const attackBonus = ref(0);
   /** Своя Сл заклинания; 0 — от заклинателя */
@@ -157,6 +160,41 @@ export function useSpellForm(
   /** Рост области за круг ячейки — живёт в секции области, как цели в своей */
   const scalingAdditionalAreaSize = ref(0);
   const scalingDescription = ref('');
+
+  /** Дистанция заклинания: своя единица записи */
+  const rangeDistances = useRecordDistanceGroup(rangeUnit, [range]);
+
+  /** Размеры области и их рост за круг: одна единица области */
+  const areaDistances = useRecordDistanceGroup(areaUnit, [
+    areaSize,
+    areaWidth,
+    areaHeight,
+    scalingAdditionalAreaSize,
+  ]);
+
+  /** Дистанция в единице мира */
+  const rangeInWorld = rangeDistances.field(range);
+
+  /** Единица дистанции из пары мира: смена не меняет показанное число */
+  const rangeUnitInWorld = rangeDistances.unitField;
+
+  /** Размер области в единице мира */
+  const areaSizeInWorld = areaDistances.field(areaSize);
+
+  /** Ширина области в единице мира */
+  const areaWidthInWorld = areaDistances.field(areaWidth);
+
+  /** Высота области в единице мира */
+  const areaHeightInWorld = areaDistances.field(areaHeight);
+
+  /** Рост области за круг в единице мира */
+  const scalingAdditionalAreaSizeInWorld = areaDistances.field(
+    scalingAdditionalAreaSize,
+  );
+
+  /** Единица области из пары мира: смена не меняет показанные числа */
+  const areaUnitInWorld = areaDistances.unitField;
+
   /** Поуровневые тиры масштабирования заговора (полный набор частей на уровень) */
   const cantripScalingTiers = ref<CantripScalingTier[]>([]);
 
@@ -230,6 +268,7 @@ export function useSpellForm(
       if (spell) {
         name.value = spell.name;
         nameEn.value = spell.nameEn ?? '';
+        image.value = spell.image ?? '';
         level.value = spell.level;
         school.value = spell.school;
 
@@ -244,8 +283,9 @@ export function useSpellForm(
         materialCost.value = spell.components.materialCost ?? 0;
         materialConsumed.value = spell.components.materialConsumed ?? false;
 
-        range.value = spell.range;
-        rangeUnit.value = spell.rangeUnit;
+        // Форма держит расстояния в единице правил (футы, крупные — мили):
+        // старая запись в метрах приводится к футам и сохранится в футах
+        rangeDistances.load(spell.rangeUnit, [[range, spell.range]]);
         rangeSpecial.value = spell.rangeSpecial ?? '';
 
         durationValue.value = spell.durationValue;
@@ -256,10 +296,13 @@ export function useSpellForm(
         if (spell.areaOfEffect) {
           hasArea.value = true;
           areaShape.value = spell.areaOfEffect.shape;
-          areaSize.value = spell.areaOfEffect.size;
-          areaWidth.value = spell.areaOfEffect.width ?? 0;
-          areaHeight.value = spell.areaOfEffect.height ?? 0;
-          areaUnit.value = spell.areaOfEffect.unit;
+
+          areaDistances.load(spell.areaOfEffect.unit, [
+            [areaSize, spell.areaOfEffect.size],
+            [areaWidth, spell.areaOfEffect.width ?? 0],
+            [areaHeight, spell.areaOfEffect.height ?? 0],
+          ]);
+
           areaResizable.value = spell.areaOfEffect.resizable ?? false;
         } else {
           hasArea.value = false;
@@ -314,8 +357,10 @@ export function useSpellForm(
           scalingAdditionalDice.value = spell.scaling.additionalDice ?? '';
           scalingAdditionalTargets.value = spell.scaling.additionalTargets ?? 0;
 
-          scalingAdditionalAreaSize.value =
-            spell.scaling.additionalAreaSize ?? 0;
+          scalingAdditionalAreaSize.value = recordDistanceToRules(
+            spell.scaling.additionalAreaSize ?? 0,
+            spell.areaOfEffect?.unit,
+          ).value;
 
           scalingDescription.value = spell.scaling.description ?? '';
         } else {
@@ -350,6 +395,7 @@ export function useSpellForm(
         // Дефолты для создания
         name.value = '';
         nameEn.value = '';
+        image.value = '';
         level.value = 0;
         school.value = 'evocation';
 
@@ -365,7 +411,7 @@ export function useSpellForm(
         materialConsumed.value = false;
 
         range.value = 0;
-        rangeUnit.value = 'ft';
+        rangeUnit.value = RULES_DISTANCE_UNIT;
         rangeSpecial.value = '';
 
         durationValue.value = 0;
@@ -377,7 +423,7 @@ export function useSpellForm(
         areaShape.value = 'circle';
         areaSize.value = 20;
         areaWidth.value = 5;
-        areaUnit.value = 'ft';
+        areaUnit.value = RULES_DISTANCE_UNIT;
 
         targetType.value = 'creature';
         targetCount.value = 1;
@@ -567,6 +613,7 @@ export function useSpellForm(
       type: 'spell',
       name: name.value,
       nameEn: nameEn.value || undefined,
+      image: image.value.trim() || undefined,
       level: level.value,
       school: school.value,
 
@@ -665,6 +712,7 @@ export function useSpellForm(
   return {
     name,
     nameEn,
+    image,
     level,
     school,
     castingTimeValue,
@@ -678,6 +726,8 @@ export function useSpellForm(
     materialConsumed,
     range,
     rangeUnit,
+    rangeInWorld,
+    rangeUnitInWorld,
     rangeSpecial,
     durationValue,
     durationUnit,
@@ -689,6 +739,10 @@ export function useSpellForm(
     areaWidth,
     areaHeight,
     areaUnit,
+    areaUnitInWorld,
+    areaSizeInWorld,
+    areaWidthInWorld,
+    areaHeightInWorld,
     areaResizable,
     targetType,
     targetCount,
@@ -713,6 +767,7 @@ export function useSpellForm(
     scalingAdditionalDice,
     scalingAdditionalTargets,
     scalingAdditionalAreaSize,
+    scalingAdditionalAreaSizeInWorld,
     scalingDescription,
     cantripScalingTiers,
     addCantripTier,

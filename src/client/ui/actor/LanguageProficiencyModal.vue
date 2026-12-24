@@ -4,6 +4,8 @@
   import UDraggableModal from '@/shared_ui/components/UDraggableModal.vue';
   import { Z_INDEX } from '@/shared_ui/consts';
   import {
+    findReferenceLanguage,
+    getLanguageLabel,
     LANGUAGE_TYPES,
     RARE_LANGUAGES,
     STANDARD_LANGUAGES,
@@ -18,14 +20,25 @@
     open: boolean;
     /** Текущие владения языками */
     selected: string[];
+    /**
+     * Примечание к языкам — только у существа: статблок пишет часть языков
+     * текстом («плюс пять других языков», телепатия). Не передано — поля нет
+     */
+    note?: string;
   }
 
   const props = defineProps<Props>();
 
   const emit = defineEmits<{
     'update:open': [value: boolean];
-    'apply': [selected: string[]];
+    'apply': [selected: string[], note: string];
   }>();
+
+  /** Показывать ли поле примечания — его передаёт только лист существа */
+  const hasNote = computed(() => props.note !== undefined);
+
+  /** Локальная копия примечания */
+  const localNote = ref('');
 
   const isOpen = computed({
     get: () => props.open,
@@ -44,6 +57,7 @@
       if (opened) {
         localSelected.value = new Set(props.selected);
         customLanguage.value = '';
+        localNote.value = props.note ?? '';
       }
     },
   );
@@ -134,7 +148,7 @@
 
   /**
    * Заводит язык из поля ввода. Название, совпавшее со списочным языком (с
-   * точностью до регистра), не удваивает запись — вместо своего языка встаёт
+   * точностью до регистра; подходит и прежнее название), не удваивает запись — вместо своего языка встаёт
    * галочка в списке.
    */
   function addCustomLanguage(): void {
@@ -144,9 +158,11 @@
       return;
     }
 
-    const sameName = [...LANGUAGE_TYPES, ...localSelected.value].find(
-      (language) => language.toLowerCase() === name.toLowerCase(),
-    );
+    const sameName =
+      findReferenceLanguage(name)
+      ?? [...localSelected.value].find(
+        (language) => language.toLowerCase() === name.toLowerCase(),
+      );
 
     const set = new Set(localSelected.value);
 
@@ -172,7 +188,7 @@
    * Применяет выбранные владения
    */
   function applySelection(): void {
-    emit('apply', [...localSelected.value]);
+    emit('apply', [...localSelected.value], localNote.value.trim());
     isOpen.value = false;
   }
 </script>
@@ -240,7 +256,7 @@
               class="flex items-center gap-2 rounded px-1 py-0.5 transition-colors hover:bg-accented/30"
             >
               <span class="flex-1 truncate text-sm text-toned">
-                {{ item }}
+                {{ getLanguageLabel(item) }}
               </span>
 
               <UCheckbox
@@ -312,6 +328,24 @@
           >
             {{ PROFICIENCY_MODAL_LABELS.languagesCustomEmpty }}
           </div>
+        </div>
+
+        <div
+          v-if="hasNote"
+          class="rounded-lg border border-default/50 bg-elevated/30 p-2"
+        >
+          <div
+            class="mb-2 border-b border-default/50 pb-2 text-center text-xs font-bold tracking-wider text-primary uppercase"
+          >
+            {{ PROFICIENCY_MODAL_LABELS.languagesNoteTitle }}
+          </div>
+
+          <UInput
+            v-model="localNote"
+            :placeholder="PROFICIENCY_MODAL_LABELS.languagesNotePlaceholder"
+            size="sm"
+            class="w-full"
+          />
         </div>
 
         <!-- Кнопки -->

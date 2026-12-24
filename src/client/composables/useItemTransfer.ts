@@ -14,17 +14,36 @@
  * данных и пишет обе стороны, либо обе, либо ни одной; листы узнают итог из
  * обычной рассылки сущностей. Поэтому отдать предмет можно и сущности, которой
  * игрок не управляет, а потерять или размножить его нельзя.
+ *
+ * Предмет из окна хранилища (мешок, сундук, куча) лист тоже принимает: тогда
+ * перенос просится у ядра запросом хранилищ (`storage:move-item`), а правила
+ * взятия и выдачи — те же методы движка (`takeItemFromEntity` /
+ * `giveItemToEntity`).
+ *
+ * Так же лист принимает предмет из компендиума: сервер кладёт в инвентарь его
+ * копию (`storage:move-item` из каталога `compendium`, VTTG 0.9.857). Запись
+ * «Мастерской» лист принимает по-прежнему своим форматом (`GAME_ITEM_MIME`).
  */
 
 import type { ItemTransferOutcome } from '@/core/entityUtils';
-import type { SceneEntity, TypedWebSocketClient } from '@vtt/shared';
+import type { DraggedGameItem } from '@/core/itemStorageDrag';
+import type { ItemStorageOutcome } from '@/core/itemStorageRequest';
+import type {
+  CatalogItemSource,
+  SceneEntity,
+  StorageItemEndpoint,
+  TypedWebSocketClient,
+} from '@vtt/shared';
 import type { DnDGameItem } from '@vtt/shared/system/dnd.js';
 
 import {
   ITEM_TRANSFER_FAILURE_MESSAGES,
   requestItemTransfer,
 } from '@/core/entityUtils';
+import { readDraggedGameItem } from '@/core/itemStorageDrag';
+import { buildItemStorageFailureToast } from '@/core/itemStorageRequest';
 import { useHotbarStore } from '@/stores/hotbarStore';
+import { useItemStorageStore } from '@/stores/itemStorageStore';
 import { useWorldStore } from '@/stores/worldStore';
 import { isEntityOwner, isRecord } from '@vtt/shared';
 
@@ -97,16 +116,63 @@ function readTransferPayload(event: DragEvent): ItemTransferPayload | null {
  * @returns `true`, если нагрузка — передача предмета
  */
 export function isItemTransferDrop(event: DragEvent): boolean {
-  return readTransferPayload(event) !== null;
+  return readTransferPayload(event) !== null || readStorageDrop(event) !== null;
+}
+
+/** Предмет, брошенный на лист из окна хранилища или из компендиума */
+interface StorageItemDrop {
+  /** Откуда предмет берут: хранилище либо компендиум (тогда — копией) */
+  from: StorageItemEndpoint | CatalogItemSource;
+  /** id предмета в хранилище или записи в компендиуме */
+  itemId: string;
+  /** Название предмета для сообщения игроку */
+  itemName: string;
+  /** Брошенное как есть: по нему ядро решает, спрашивать ли количество */
+  dragged: DraggedGameItem;
+}
+
+/**
+ * Разбирает перенос из окна хранилища или из компендиума. Перенос из листа
+ * сюда не попадает — у него свой путь (`entity:transfer-item`); запись
+ * «Мастерской» — тоже: её лист берёт своим форматом.
+ *
+ * @param event - событие drop
+ * @returns предмет хранилища или компендиума либо `null`
+ */
+function readStorageDrop(event: DragEvent): StorageItemDrop | null {
+  const dragged = readDraggedGameItem(event.dataTransfer);
+  const from = dragged?.from;
+
+  if (!dragged || (from?.kind !== 'storage' && from?.kind !== 'compendium')) {
+    return null;
+  }
+
+  return {
+    from,
+    itemId: dragged.item.id,
+    itemName: dragged.item.name,
+    dragged,
+  };
 }
 
 /** Чем кончилась передача предмета на лист */
-export interface ItemTransferResult {
-  /** Ответ сервера: передан либо причина, по которой предмет остался на месте */
-  outcome: ItemTransferOutcome;
-  /** Название предмета для сообщения игроку */
-  itemName: string;
-}
+export type ItemTransferResult =
+  | {
+      /** Предмет пришёл с другого листа */
+      kind: 'entity';
+      /** Ответ сервера: передан либо причина отказа */
+      outcome: ItemTransferOutcome;
+      /** Название предмета для сообщения игроку */
+      itemName: string;
+    }
+  | {
+      /** Предмет пришёл из окна хранилища */
+      kind: 'storage';
+      /** Ответ сервера хранилищ */
+      outcome: ItemStorageOutcome;
+      /** Название предмета для сообщения игроку */
+      itemName: string;
+    };
 
 /** Сообщение игроку об итоге передачи */
 export interface ItemTransferNotice {
@@ -135,6 +201,19 @@ export function describeItemTransfer(
     };
   }
 
+  if (result.kind === 'storage') {
+    const toast = buildItemStorageFailureToast(
+      result.outcome,
+      ITEM_TRANSFER_REFUSED_TITLE,
+    );
+
+    return {
+      title: toast.title,
+      description: toast.description,
+      color: 'error',
+    };
+  }
+
   return {
     title: ITEM_TRANSFER_REFUSED_TITLE,
     description: ITEM_TRANSFER_FAILURE_MESSAGES[result.outcome.reason],
@@ -151,6 +230,7 @@ export function useItemTransfer() {
   const { findCurrentWorldEntity } = useWorldEntities();
   const worldStore = useWorldStore();
   const hotbarStore = useHotbarStore();
+  const itemStorageStore = useItemStorageStore();
 
   /**
    * Вправе ли текущий игрок ВЫНУТЬ предмет из этой сущности: ГМ либо владелец.
@@ -190,15 +270,27 @@ export function useItemTransfer() {
     const source = findCurrentWorldEntity(payload.sourceActorId);
 
     if (!socket) {
-      return { outcome: { ok: false, reason: 'noResponse' }, itemName };
+      return {
+        kind: 'entity',
+        outcome: { ok: false, reason: 'noResponse' },
+        itemName,
+      };
     }
 
     if (!source) {
-      return { outcome: { ok: false, reason: 'notFound' }, itemName };
+      return {
+        kind: 'entity',
+        outcome: { ok: false, reason: 'notFound' },
+        itemName,
+      };
     }
 
     if (!canTakeFrom(source)) {
-      return { outcome: { ok: false, reason: 'sourceForbidden' }, itemName };
+      return {
+        kind: 'entity',
+        outcome: { ok: false, reason: 'sourceForbidden' },
+        itemName,
+      };
     }
 
     const outcome = await requestItemTransfer(socket, {
@@ -214,7 +306,32 @@ export function useItemTransfer() {
       hotbarStore.removeByRef(payload.item.id);
     }
 
-    return { outcome, itemName };
+    return { kind: 'entity', outcome, itemName };
+  }
+
+  /**
+   * Просит ядро переложить предмет из хранилища (или копию записи
+   * компендиума) в инвентарь листа. Права и вместимость проверяет сервер;
+   * лист узнаёт итог из обычной рассылки.
+   *
+   * @param drop - предмет хранилища или компендиума
+   * @param target - сущность-получатель
+   * @returns итог переноса; `null` — игрок передумал в окне «сколько
+   *   переложить», и предмет остался на месте
+   */
+  async function requestStorageTake(
+    drop: StorageItemDrop,
+    target: SceneEntity,
+  ): Promise<ItemTransferResult | null> {
+    // Стопку ядро перекладывает с вопросом «сколько штук»
+    const outcome = await itemStorageStore.moveDraggedItem(drop.dragged, {
+      kind: 'entity',
+      entityId: target.id,
+    });
+
+    return outcome
+      ? { kind: 'storage', outcome, itemName: drop.itemName }
+      : null;
   }
 
   /**
@@ -229,7 +346,8 @@ export function useItemTransfer() {
    * @param event - событие drop
    * @param target - сущность-получатель (лист, на который бросили предмет)
    * @param socket - сокет мира
-   * @returns обещание итога передачи; `null` — нагрузка не наша, и лист
+   * @returns обещание итога передачи (итог `null` — игрок передумал, сообщать
+   *   нечего); `null` вместо обещания — нагрузка не наша, и лист
    *   проверяет остальные её виды. Нашу нагрузку событие к этому моменту уже
    *   погасило
    */
@@ -237,7 +355,16 @@ export function useItemTransfer() {
     event: DragEvent,
     target: SceneEntity,
     socket: TypedWebSocketClient | null | undefined,
-  ): Promise<ItemTransferResult> | null {
+  ): Promise<ItemTransferResult | null> | null {
+    const storageDrop = readStorageDrop(event);
+
+    if (storageDrop) {
+      event.preventDefault();
+      event.stopPropagation();
+
+      return requestStorageTake(storageDrop, target);
+    }
+
     const payload = readTransferPayload(event);
 
     if (!payload) {

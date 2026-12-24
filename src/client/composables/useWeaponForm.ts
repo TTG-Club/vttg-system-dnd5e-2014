@@ -1,21 +1,18 @@
+import type { DistanceUnit, ItemRarity, SourceDefinition } from '@vtt/shared';
 import type {
   AbilityType,
+  ActiveEffect,
   AmmunitionType,
+  CurrencyType,
   DamagePart,
-  DistanceUnit,
-  ItemRarity,
-  SourceDefinition,
+  DnDCustomBonus,
+  DnDGameItem,
+  SaveDamageEffect,
   SpellSaveType,
   WeaponCategory,
   WeaponProficiencyMode,
   WeaponProperty,
   WeaponRangeType,
-} from '@vtt/shared';
-import type {
-  ActiveEffect,
-  CurrencyType,
-  DnDCustomBonus,
-  DnDGameItem,
 } from '@vtt/shared/system/dnd.js';
 
 import { computed, ref, watch } from 'vue';
@@ -29,13 +26,17 @@ import {
   isDnDEffect,
   parseCost,
   parseCustomBonuses,
+  resolveRecordReach,
+  RULES_DISTANCE_UNIT,
   SAVE_EFFECT_OPTIONS,
   SAVE_TYPE_OPTIONS,
   toStoredCustomBonus,
+  VERSATILE_WEAPON_PROPERTY,
 } from '@vtt/shared/system/dnd.js';
 
 import { useSystemDataStore } from '../stores/systemDataStore';
 import { useItemUsesForm } from './useItemUsesForm';
+import { useRecordDistanceGroup } from './worldDistance';
 
 /**
  * Значение опции «не выбрано» в селектах базового типа/категории/приёма.
@@ -74,6 +75,8 @@ export function useWeaponForm(
   // --- Reactive-поля формы ---
   const name = ref('');
   const nameEn = ref('');
+  /** Своя картинка записи; пусто — рисуется значок */
+  const image = ref('');
   const description = ref('');
   const baseType = ref<string>(NO_SELECTION);
   const weaponCategory = ref<WeaponCategory | typeof NO_SELECTION>('simple');
@@ -84,7 +87,7 @@ export function useWeaponForm(
   ]);
 
   const saveType = ref<SpellSaveType>('none');
-  const saveEffect = ref<'half' | 'none' | 'special'>('none');
+  const saveEffect = ref<SaveDamageEffect>('none');
   const selectedProperties = ref<WeaponProperty[]>([]);
   const weight = ref(0);
   const costValue = ref(0);
@@ -102,7 +105,27 @@ export function useWeaponForm(
   const special = ref('');
   const ammunitionType = ref<AmmunitionType | ''>('');
   const consumable = ref(false);
-  const distanceUnit = ref<DistanceUnit>('ft');
+  const distanceUnit = ref<DistanceUnit>(RULES_DISTANCE_UNIT);
+
+  /** Досягаемость и дистанции оружия: одна единица записи на всех */
+  const weaponDistances = useRecordDistanceGroup(distanceUnit, [
+    reach,
+    rangeNormal,
+    rangeLong,
+  ]);
+
+  /** Досягаемость в единице мира */
+  const reachInWorld = weaponDistances.field(reach);
+
+  /** Нормальная дистанция в единице мира */
+  const rangeNormalInWorld = weaponDistances.field(rangeNormal);
+
+  /** Максимальная дистанция в единице мира */
+  const rangeLongInWorld = weaponDistances.field(rangeLong);
+
+  /** Единица расстояний оружия из пары мира: смена не меняет показанные числа */
+  const distanceUnitInWorld = weaponDistances.unitField;
+
   const sourceKey = ref<string | undefined>(FALLBACK_SOURCE_KEY);
   const source = ref<SourceDefinition | undefined>(undefined);
   const isSRD = ref(false);
@@ -113,6 +136,11 @@ export function useWeaponForm(
   const rarity = ref<ItemRarity>('none');
   const activeEffects = ref<ActiveEffect[]>([]);
   const itemUses = useItemUsesForm();
+
+  /** Универсальное: у первой части урона есть формула двуручного хвата */
+  const hasVersatile = computed(() =>
+    selectedProperties.value.includes(VERSATILE_WEAPON_PROPERTY),
+  );
 
   /**
    * Адамантиновое — вычисляемое на основе selectedProperties
@@ -207,6 +235,7 @@ export function useWeaponForm(
       if (weapon) {
         name.value = weapon.name;
         nameEn.value = weapon.nameEn ?? '';
+        image.value = weapon.image ?? '';
         description.value = weapon.description;
         baseType.value = weapon.baseType ?? NO_SELECTION;
         weaponCategory.value = weapon.weaponCategory ?? NO_SELECTION;
@@ -226,9 +255,12 @@ export function useWeaponForm(
 
         costValue.value = parsed.value;
         costCurrency.value = parsed.currency;
-        reach.value = weapon.reach ?? 5;
-        rangeNormal.value = weapon.range?.normal ?? 0;
-        rangeLong.value = weapon.range?.long ?? 0;
+
+        weaponDistances.load(weapon.distanceUnit, [
+          [reach, resolveRecordReach(weapon)],
+          [rangeNormal, weapon.range?.normal ?? 0],
+          [rangeLong, weapon.range?.long ?? 0],
+        ]);
 
         attackAbility.value =
           weapon.attackAbility ?? getDefaultWeaponAbility(weapon.rangeType);
@@ -251,7 +283,6 @@ export function useWeaponForm(
         special.value = weapon.special ?? '';
         ammunitionType.value = weapon.ammunitionType ?? '';
         consumable.value = weapon.consumable ?? false;
-        distanceUnit.value = weapon.distanceUnit ?? 'ft';
         sourceKey.value = weapon.sourceKey ?? FALLBACK_SOURCE_KEY;
         source.value = weapon.source;
         isSRD.value = weapon.isSRD ?? false;
@@ -284,6 +315,7 @@ export function useWeaponForm(
         // Дефолты для создания
         name.value = '';
         nameEn.value = '';
+        image.value = '';
         description.value = '';
         baseType.value = NO_SELECTION;
         weaponCategory.value = 'simple';
@@ -312,7 +344,7 @@ export function useWeaponForm(
         special.value = '';
         ammunitionType.value = '';
         consumable.value = false;
-        distanceUnit.value = 'ft';
+        distanceUnit.value = RULES_DISTANCE_UNIT;
         sourceKey.value = FALLBACK_SOURCE_KEY;
         source.value = undefined;
         isSRD.value = false;
@@ -378,7 +410,7 @@ export function useWeaponForm(
       // При включении versatile → подставляем альтернативную формулу первой
       // части урона по умолчанию (двуручный хват), если ещё не задана
       if (
-        prop === 'versatile'
+        prop === VERSATILE_WEAPON_PROPERTY
         && damageParts.value[0]
         && !damageParts.value[0].versatileFormula
       ) {
@@ -410,8 +442,6 @@ export function useWeaponForm(
    * @returns очищенные части урона (или `undefined`, если урон не задан)
    */
   function buildDamageParts(): DamagePart[] | undefined {
-    const hasVersatile = selectedProperties.value.includes('versatile');
-
     const parts = damageParts.value
       .filter((part) => part.formula.trim().length > 0)
       .map((part, index) => {
@@ -424,7 +454,7 @@ export function useWeaponForm(
 
         const versatile = part.versatileFormula?.trim();
 
-        if (hasVersatile && index === 0 && versatile) {
+        if (hasVersatile.value && index === 0 && versatile) {
           cleaned.versatileFormula = versatile;
         }
 
@@ -445,6 +475,7 @@ export function useWeaponForm(
       id: weapon?.id ?? '',
       name: name.value,
       nameEn: nameEn.value.trim() || undefined,
+      image: image.value.trim() || undefined,
       description: description.value,
       type: 'weapon',
       // Стопка стрел и метательного оружия не сбрасывается правкой записи
@@ -498,7 +529,9 @@ export function useWeaponForm(
       isSRD: isSRD.value || undefined,
       isReadOnly: false,
       distanceUnit:
-        distanceUnit.value !== 'ft' ? distanceUnit.value : undefined,
+        distanceUnit.value !== RULES_DISTANCE_UNIT
+          ? distanceUnit.value
+          : undefined,
       isAdamantine: isAdamantine.value || undefined,
       isMagical: isMagical.value || undefined,
       isFocus: isFocus.value || undefined,
@@ -520,6 +553,7 @@ export function useWeaponForm(
     // Поля формы
     name,
     nameEn,
+    image,
     description,
     baseType,
     weaponCategory,
@@ -528,12 +562,16 @@ export function useWeaponForm(
     saveType,
     saveEffect,
     selectedProperties,
+    hasVersatile,
     weight,
     costValue,
     costCurrency,
     reach,
     rangeNormal,
     rangeLong,
+    reachInWorld,
+    rangeNormalInWorld,
+    rangeLongInWorld,
     attackAbility,
     proficiencyMode,
     attackBonus,
@@ -546,6 +584,7 @@ export function useWeaponForm(
     consumable,
     firesAmmunition,
     distanceUnit,
+    distanceUnitInWorld,
     sourceKey,
     source,
     isSRD,

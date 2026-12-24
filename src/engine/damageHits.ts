@@ -24,6 +24,12 @@ export interface DamageHit extends TriggerDamageData {
    * равен `amount`
    */
   dealt?: number;
+  /**
+   * Действие, которым нанесён удар: один бросок атаки, один каст. По нему
+   * событие «носитель нанёс урон» срабатывает у нанёсшего один раз на
+   * действие, сколько бы целей оно ни задело. Нет поля — действие неизвестно
+   */
+  actionId?: string;
 }
 
 /** Сколько ударов принимает один боевой снимок */
@@ -32,6 +38,17 @@ const MAX_DAMAGE_HITS = 16;
 /** Сколько типов урона у одного удара */
 const MAX_DAMAGE_HIT_TYPES = 8;
 
+/** Самый длинный ключ действия удара */
+const MAX_ACTION_ID_LENGTH = 200;
+
+/** Действие удара: пустое или слишком длинное значение отбрасывается */
+const ActionIdSchema = z
+  .string()
+  .min(1)
+  .max(MAX_ACTION_ID_LENGTH)
+  .optional()
+  .catch(undefined);
+
 /** Zod-схема удара из боевого снимка клиента */
 const DamageHitSchema = z.object({
   amount: z.number().finite().nonnegative(),
@@ -39,6 +56,8 @@ const DamageHitSchema = z.object({
   critical: z.boolean().catch(false),
   sourceId: z.string().min(1).optional().catch(undefined),
   dealt: z.number().finite().nonnegative().optional().catch(undefined),
+  taken: z.number().finite().nonnegative().optional().catch(undefined),
+  actionId: ActionIdSchema,
 });
 
 /**
@@ -87,22 +106,39 @@ export function readDamageHits(entity: DnDSceneEntity): readonly DamageHit[] {
  * Снимок пришёл от клиента: удар больше потери поднял бы Сл концентрации, а
  * удар без потери — вызвал бы спасбросок без урона.
  *
+ *
+ * Весь урон удара (`taken`) больше потери бывает только у удара, опустившего
+ * хиты до нуля: лишнее гасится нулём. Там он и остаётся — Сл «5 + урон»
+ * («Стойкость нежити») считают от удара целиком. Пока хиты выше нуля, потеря
+ * и есть весь урон, и `taken` из снимка отбрасывается.
+ *
  * @param hits - удары снимка
  * @param loss - сколько хитов с временными ушло
+ * @param droppedToZero - остались ли у сущности ноль хитов
  * @returns удары, чья сумма не больше потери
  */
 export function clampDamageHits(
   hits: readonly DamageHit[],
   loss: number,
+  droppedToZero: boolean,
 ): DamageHit[] {
   let remaining = Math.max(0, loss);
 
   return hits.flatMap((hit) => {
+    const { taken, ...clamped } = hit;
     const amount = Math.min(hit.amount, remaining);
 
     remaining -= amount;
 
-    return amount > 0 ? [{ ...hit, amount }] : [];
+    if (amount <= 0) {
+      return [];
+    }
+
+    return [
+      droppedToZero
+        ? { ...clamped, amount, taken: Math.max(taken ?? amount, amount) }
+        : { ...clamped, amount },
+    ];
   });
 }
 
@@ -126,6 +162,8 @@ export function toDamageHits(
 const DamageHitDetailsSchema = z.object({
   critical: z.boolean().catch(false),
   sourceId: z.string().min(1).optional().catch(undefined),
+  /** Действие, которым нанесён удар (`DamageHit.actionId`) */
+  actionId: ActionIdSchema,
   /** Типы урона, чьё сопротивление цели удар игнорирует */
   ignoredResistances: z
     .array(z.string().min(1))

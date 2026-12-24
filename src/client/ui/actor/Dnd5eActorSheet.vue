@@ -1,17 +1,14 @@
 <script setup lang="ts">
+  import type { BaseActor, TypedWebSocketClient } from '@vtt/shared';
   import type {
     AbilityType,
-    BaseActor,
-    Feature,
-    TypedWebSocketClient,
-  } from '@vtt/shared';
-  import type {
     BackgroundDefinition,
     ClassCounterDefinition,
     ClassDefinition,
     DnDActor,
     DnDGameItem,
     FeatAwaitingChoices,
+    Feature,
     LongRestOptions,
     ResolvedGrantedSpell,
     RestTriggerOptions,
@@ -24,6 +21,7 @@
   import type { ItemTransferResult } from '../../composables/useItemTransfer';
   import type { ActorSubclassBadgeEntry } from './ActorHeader.vue';
   import type { ProficiencyHoldings } from './class/classRollback';
+  import type { ClassResolver } from './class/sneakAttackMigration';
   import type { PickedDefinition } from './CompendiumPickerModal.vue';
   import type { MissingSheetSectionKey } from './constants';
   import type { AppliedFeatFeature } from './feat/featApply';
@@ -39,10 +37,15 @@
 
   import { ClientHooks } from '@/core/clientHooks';
   import { generateEntityId, requireSocket } from '@/core/entityUtils';
+  import {
+    buildItemDropAttributes,
+    ITEM_DROP_ENTITY_ATTRIBUTE,
+  } from '@/core/itemStorageDrag';
   import UDraggableModal from '@/shared_ui/components/UDraggableModal.vue';
   import { useActiveTab } from '@/shared_ui/composables/useActiveTab';
   import { useModalManager } from '@/shared_ui/composables/useModalManager';
   import { Z_INDEX } from '@/shared_ui/consts';
+  import { useItemStorageStore } from '@/stores/itemStorageStore';
   import { useWorldStore } from '@/stores/worldStore';
   import { generateId, isEntityOwner, isRecord } from '@vtt/shared';
   import {
@@ -61,6 +64,7 @@
     computeSpeciesMovement,
     createInventoryItem,
     DEFAULT_ACTOR,
+    findSubclassDefinition,
     getMulticlassProficiencies,
     getTotalLevel,
     isClassDefinition,
@@ -81,9 +85,12 @@
     resolveHitDiceSpendRules,
     spendShortRestHitDice,
     subspeciesFitsPack,
+    withdrawLockedFeatSpells,
   } from '@vtt/shared/system/dnd.js';
 
+  import { changeEntityCombatState } from '../../composables/entityCombatWrite';
   import { runRestWithTriggers } from '../../composables/restTriggerPrompt';
+  import { confirmRestWithGm } from '../../composables/restWorldTime';
   import {
     refuseWhileSheetEditing,
     useSheetEditLock,
@@ -96,6 +103,7 @@
     useItemTransfer,
   } from '../../composables/useItemTransfer';
   import { usePackChoiceQueue } from '../../composables/usePackChoicePrompt';
+  import { useSheetColumnWidths } from '../../composables/useSheetColumnWidths';
   import { useSheetLayout } from '../../composables/useSheetLayout';
   import { useSheetMinimize } from '../../composables/useSheetMinimize';
   import {
@@ -121,8 +129,11 @@
     rollbackClassProficiencies,
   } from './class/classRollback';
   import ClassSetupWizard from './class/ClassSetupWizard.vue';
+  import { buildSneakAttackMigration } from './class/sneakAttackMigration';
   import CompendiumPickerModal from './CompendiumPickerModal.vue';
   import {
+    ACTOR_SHEET_BACKGROUND_URL,
+    ACTOR_SHEET_COLUMNS,
     ACTOR_SHEET_LABELS,
     ACTOR_SHEET_LAYOUT_CLASSES,
     ACTOR_SHEET_LOG_PREFIX,
@@ -142,6 +153,7 @@
     PACK_CHOICE_INITIAL_SELECTION,
     PACK_CHOICE_PICK_COUNT,
     REST_LABELS,
+    SHEET_BACKGROUND_IMAGE_CLASS,
     SHEET_FRAME_CLASSES,
     SHEET_SUMMARY_COMPACT_CLASSES,
     SHEET_SUMMARY_WIDE_CLASSES,
@@ -166,6 +178,7 @@
     applyGrantRemovalSelection,
     collectGrantRemovalOptions,
   } from './removal/grantRemovalPlan';
+  import SheetColumnResizeHandles from './SheetColumnResizeHandles.vue';
   import ShortRestModal from './ShortRestModal.vue';
   import {
     buildSpeciesRemovalUpdates,
@@ -203,6 +216,16 @@
   interface Props {
     open: boolean;
     actorId?: string;
+    /*
+     * `actorType` и `defaultActor` ядро передаёт листу любого актёра, а лист
+     * их не читает. Объявлены всё равно: необъявленное свойство Vue кладёт
+     * атрибутом на корневой элемент листа и предупреждает в консоли
+     * (`Extraneous non-props attributes`).
+     */
+    /** Тип актёра от ядра: у системы он один, лист его не читает */
+    actorType?: string;
+    /** Заготовка нового актёра от ядра: нового персонажа лист собирает сам */
+    defaultActor?: unknown;
     worldId: string;
     actors: DnDActor[];
     socket: TypedWebSocketClient | null;
@@ -225,6 +248,7 @@
   }>();
 
   const worldStore = useWorldStore();
+  const itemStorageStore = useItemStorageStore();
   const systemDataStore = useSystemDataStore();
   const toast = useToast();
   const { openModal, updateModalProps } = useModalManager();
@@ -347,6 +371,31 @@
   const summaryLayoutClasses = computed(() =>
     isWide.value ? SHEET_SUMMARY_WIDE_CLASSES : SHEET_SUMMARY_COMPACT_CLASSES,
   );
+
+  // Ширины колонок широкого листа: растут вместе с окном, а ручками между
+  // колонками игрок выставляет свои — лист их запоминает
+  const sheetColumnsRef = useTemplateRef<HTMLElement>('sheetColumns');
+
+  const {
+    widths: columnWidths,
+    handleOffsets: columnHandleOffsets,
+    activeHandle: activeColumnHandle,
+    startResize: startColumnResize,
+    resetWidths: resetColumnWidths,
+  } = useSheetColumnWidths(sheetColumnsRef, ACTOR_SHEET_COLUMNS);
+
+  /** Колонки сетки широкого листа; узкий лист идёт столбцом и их не задаёт */
+  const sheetColumnsStyle = computed(() => {
+    if (!isWide.value) {
+      return {};
+    }
+
+    const fixedColumns = columnWidths.value
+      .map((width) => `${width}px`)
+      .join(' ');
+
+    return { gridTemplateColumns: `${fixedColumns} minmax(0, 1fr)` };
+  });
 
   // Drag and Drop refs
   const isSpellDragOver = ref(false);
@@ -619,6 +668,53 @@
   });
 
   /**
+   * Определение класса записи актора из каталога: ключ и пак записи.
+   *
+   * @param entry - запись класса актора
+   * @param entry.classKey - ключ класса
+   * @param entry.packId - пак, из которого класс взят
+   * @returns определение класса либо `undefined`
+   */
+  const resolveClassEntry: ClassResolver = (entry) =>
+    classCatalog.resolve({ key: entry.classKey, packId: entry.packId });
+
+  /**
+   * Старая кнопка Скрытой атаки на листе заменяется новой строкой из
+   * определения класса — при открытии листа, тем, кто вправе его менять.
+   * Эффекты пишет боевой канал: запись листа их не трогает. Повтор безвреден:
+   * после замены менять уже нечего.
+   */
+  const pendingSneakAttackMigration = computed(() => {
+    const actor = storeActor.value;
+
+    if (!actor || !canEdit.value) {
+      return undefined;
+    }
+
+    return buildSneakAttackMigration(actor, resolveClassEntry);
+  });
+
+  watch(
+    pendingSneakAttackMigration,
+    (migrated) => {
+      if (!migrated) {
+        return;
+      }
+
+      changeEntityCombatState(props.actorId, (current) => {
+        if (!isDndActor(current)) {
+          return null;
+        }
+
+        const effects = buildSneakAttackMigration(current, resolveClassEntry);
+
+        return effects ? { ...current, activeEffects: effects } : null;
+      });
+    },
+    { immediate: true },
+  );
+
+  /**
    * Выбранные подклассы для значка в шапке. На записи актора лежит только
    * ключ подкласса, название берётся из определения класса. Подкласс, которого
    * в каталоге нет (каталог ещё грузится или запись удалили), не показывается:
@@ -637,9 +733,9 @@
         packId: classEntry.packId,
       });
 
-      const subclass = classDef?.subclasses.find(
-        (entry) => entry.key === classEntry.subclassKey,
-      );
+      const subclass = classDef
+        ? findSubclassDefinition(classDef, classEntry.subclassKey)
+        : undefined;
 
       if (!subclass) {
         return [];
@@ -777,12 +873,48 @@
 
   function handleActorUpdate(updates: Partial<DnDActor>) {
     if (localActor.value) {
+      const previousClasses = localActor.value.system.classes;
+
       Object.assign(localActor.value, updates);
       isDirty.value = true;
+
+      // Уровень сменили не мастером класса (окно уровня «принудительно» или
+      // понижение): заклинания черт, привязанные к уровню и ячейкам, иначе
+      // не открылись бы и не снялись до следующего повышения мастером
+      const hasClassesChanged =
+        updates.system !== undefined
+        && JSON.stringify(previousClasses)
+          !== JSON.stringify(localActor.value.system.classes);
+
+      if (hasClassesChanged) {
+        withdrawLockedFeatSpellsFromSheet();
+      }
 
       if (!isEditMode.value) {
         handleImmediateSave();
       }
+
+      if (hasClassesChanged) {
+        void unlockFeatSpellsForLevel();
+      }
+    }
+  }
+
+  /**
+   * Снимает с листа заклинания черт, которые на текущих классах уже закрыты:
+   * не хватает уровня персонажа или ячейки нужного круга
+   * ({@link withdrawLockedFeatSpells}). Сохранение — за вызывающим.
+   */
+  function withdrawLockedFeatSpellsFromSheet(): void {
+    if (!localActor.value?.spells) {
+      return;
+    }
+
+    const spells = withdrawLockedFeatSpells(localActor.value);
+
+    if (spells !== localActor.value.spells) {
+      localActor.value.spells = spells;
+      isDirty.value = true;
     }
   }
 
@@ -849,11 +981,27 @@
   /**
    * Применяет отдых к актёру. Оба типа отдыха открывают модалку: короткий —
    * для траты костей хитов, долгий — для предпросмотра восстановления.
+   * Игрок сперва просит разрешения у ведущего (`confirmRestWithGm`).
    * @param restType - тип отдыха
    */
-  function handleRest(restType: RestType): void {
+  async function handleRest(restType: RestType): Promise<void> {
     // Отдых в режиме правки ждёт «Сохранить» или отмены, как и действия
     if (refuseWhileSheetEditing(localActor.value?.id)) {
+      return;
+    }
+
+    const actorId = localActor.value?.id;
+
+    if (
+      !localActor.value
+      || !(await confirmRestWithGm(localActor.value, restType))
+    ) {
+      return;
+    }
+
+    // Пока ведущий думал, лист могли сменить на другого персонажа или
+    // перевести в режим правки — тогда разрешённый отдых не начинается
+    if (localActor.value.id !== actorId || refuseWhileSheetEditing(actorId)) {
       return;
     }
 
@@ -1623,14 +1771,50 @@
   }
 
   /**
+   * Метка листа для значка предмета, который тащат с карты: по ней ядро
+   * кладёт предмет в инвентарь этого персонажа. В режиме правки метки нет —
+   * открыт черновик, и его «Сохранить» затёрло бы пришедший предмет.
+   */
+  const itemDropAttributes = computed(() =>
+    buildItemDropAttributes(
+      ITEM_DROP_ENTITY_ATTRIBUTE,
+      isEditMode.value ? undefined : localActor.value?.id,
+    ),
+  );
+
+  /**
+   * Над листом держат значок предмета, который тащат с карты. У такого
+   * перетаскивания нет событий `dragover` — цель под курсором сообщает ядро.
+   */
+  const isMapItemDropTarget = computed(() => {
+    const target = itemStorageStore.pointerDropTarget;
+
+    return (
+      target?.kind === 'entity'
+      && target.entityId === localActor.value?.id
+      && !isEditMode.value
+    );
+  });
+
+  /** Подсветка снаряжения: предмет тащат из окна, листа или с карты */
+  const isEquipmentDropActive = computed(
+    () => isEquipmentDragOver.value || isMapItemDropTarget.value,
+  );
+
+  /**
    * Дожидается ответа сервера на передачу и говорит игроку итог.
    *
    * @param transfer - обещание итога передачи
    */
   async function reportItemTransfer(
-    transfer: Promise<ItemTransferResult>,
+    transfer: Promise<ItemTransferResult | null>,
   ): Promise<void> {
     const result = await transfer;
+
+    // Игрок передумал в окне «сколько переложить» — сообщать нечего
+    if (!result) {
+      return;
+    }
 
     if (result.outcome.ok) {
       activeTab.value = 'equipment';
@@ -2081,6 +2265,8 @@
         ),
       };
     }
+
+    withdrawLockedFeatSpellsFromSheet();
 
     isDirty.value = true;
     handleImmediateSave();
@@ -2543,6 +2729,10 @@
       );
     }
 
+    // Заклинания черт, открытые уровнем или ячейками снятого класса: «Огненный
+    // шар» Адепта Воплощения уходит вместе с последней ячейкой третьего круга
+    withdrawLockedFeatSpellsFromSheet();
+
     // Удаляем activeEffects, связанные с этим классом. Эффекты, заявленные
     // записью класса, узнаются по провенансу в id; эффекты повышения
     // характеристик его не имеют — они собираются мастером на месте и несут
@@ -2764,6 +2954,10 @@
 
     isDirty.value = true;
     handleImmediateSave();
+
+    // Черты, выбранные или выданные видом, мастер вида кладёт без заклинаний:
+    // их выдача идёт через компендиум, как у черт на повышении уровня
+    void unlockFeatSpellsForLevel();
   }
 
   /**
@@ -3000,16 +3194,17 @@
       <div
         ref="sheetBody"
         class="relative flex h-full flex-col"
+        v-bind="itemDropAttributes"
         @dragenter.prevent
         @dragover.prevent="handleDragOver"
         @dragleave="handleDragLeave"
         @drop.prevent="handleDrop"
       >
-        <!-- Фоновая картинка с затуханием -->
+        <!-- Фоновая картинка с затуханием (раскладка — в константе) -->
         <img
-          src="/assets/modals/actor_bg.webp"
+          :src="ACTOR_SHEET_BACKGROUND_URL"
           alt=""
-          class="pointer-events-none absolute inset-0 h-full w-full object-cover opacity-8"
+          :class="SHEET_BACKGROUND_IMAGE_CLASS"
         />
 
         <div :class="sheetFrameClass">
@@ -3043,10 +3238,20 @@
           <div :class="sheetLayoutClasses.content">
             <div
               v-if="localActor && isMeasured"
+              ref="sheetColumns"
               :class="sheetLayoutClasses.grid"
+              :style="sheetColumnsStyle"
             >
               <!-- Широкий лист: сводка — двумя левыми колонками -->
               <ReuseSummary v-if="isWide" />
+
+              <SheetColumnResizeHandles
+                v-if="isWide"
+                :offsets="columnHandleOffsets"
+                :active-index="activeColumnHandle"
+                @resize-start="startColumnResize"
+                @reset="resetColumnWidths"
+              />
 
               <!-- Правая колонка: характеристики и вкладки -->
               <div class="flex h-full min-w-0 flex-col">
@@ -3063,9 +3268,10 @@
                   :is-edit-mode="isEditMode"
                   :socket="socket"
                   :is-spell-drag-over="isSpellDragOver"
-                  :is-equipment-drag-over="isEquipmentDragOver"
+                  :is-equipment-drag-over="isEquipmentDropActive"
                   :is-feature-drag-over="isFeatureDragOver"
                   :has-main-tab="!isWide"
+                  :can-edit="canEdit"
                   class="flex-1"
                   @update:actor="handleActorUpdate"
                   @immediate-save="handleImmediateSave"

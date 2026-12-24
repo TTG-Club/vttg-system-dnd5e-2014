@@ -21,12 +21,11 @@
  * @module system/dnd/sourceFormulaBinding
  */
 
-import type { DamagePart } from '@vtt/shared';
-
 import type { ActiveEffect, EffectChange } from './activeEffectTypes.js';
 import type { DnDSceneEntity } from './dndEntities.js';
 import type { SaveDcSource } from './effectSaveDc.js';
 import type { FormulaContext } from './formulaParser.js';
+import type { DamagePart } from './types.js';
 
 import { bindOwnerTokens } from './classEffectScope.js';
 import { resolveDiceCountExpressions } from './diceCountExpressions.js';
@@ -49,10 +48,10 @@ import {
 /**
  * Токены, которые принадлежат источнику: модификаторы и значения
  * характеристик, модификатор заклинания, бонус мастерства, уровни, Сл
- * заклинаний.
+ * заклинаний, Сл захвата и толчка безоружного удара.
  */
 const SOURCE_TOKEN_PATTERN =
-  /@(?:mod\.(?:str|dex|con|int|wis|cha|spell)|prof|classLevel|level|spellDc|str|dex|con|int|wis|cha)\b/g;
+  /@(?:mod\.(?:str|dex|con|int|wis|cha|spell)|prof|classLevel|level|spellDc|unarmedDc|str|dex|con|int|wis|cha)\b/g;
 
 /** Токен круга ячейки каста */
 const CAST_LEVEL_TOKEN = `@${CAST_LEVEL_VARIABLE}`;

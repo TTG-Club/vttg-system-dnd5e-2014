@@ -17,12 +17,13 @@ import type { PayOption, PayPlan, TriggerSourcePreparer } from './effectPay.js';
 import type {
   DeferredTurnTrigger,
   EffectTriggerSource,
+  SelfTriggerAnswer,
   SelfTriggerAnswers,
 } from './effectTriggerRunner.js';
 import type {
   EffectTrigger,
-  EffectTriggerAction,
   EffectTriggerChoice,
+  EffectTriggerVariant,
 } from './effectTriggerTypes.js';
 import type { TriggerEventData } from './triggerConditions.js';
 import type {
@@ -36,6 +37,7 @@ import type {
   EntryEffectOptions,
   EntryEffectResult,
   TurnDamageOutcome,
+  TurnEffectsOptions,
   TurnHealingOutcome,
   TurnSaveOutcome,
 } from './turnEffects.js';
@@ -58,26 +60,37 @@ import {
   settleEffectSaveOutcome,
 } from './effectSaveAcquisition.js';
 import { bindTriggerSourceSaveDcs } from './effectSaveDcOwner.js';
-import { describeTriggerActions } from './effectTriggerDescribe.js';
+import {
+  describeTriggerActions,
+  describeTriggerOutcome,
+} from './effectTriggerDescribe.js';
 import {
   admitTrigger,
   applyEntryEffect,
   applyTriggerEffectActions,
   buildTriggerSaveSpec,
+  formatTriggerVariantNote,
+  isTriggerVariantAvailable,
   removeEffectsById,
   rollTriggerDamage,
   rollTriggerSave,
+  runHeldTurnTriggers,
   selfTriggerKey,
   settlePresenceTrigger,
   settleTriggerOutcome,
   takeTriggerAdmission,
   toTriggerSaveOutcome,
+  withTriggerVariant,
 } from './effectTriggerRunner.js';
 import {
   listEffectListTriggers,
   turnTriggerEventOf,
 } from './effectTriggers.js';
-import { triggerAsksPermission } from './effectTriggerTypes.js';
+import {
+  SELF_EFFECT_ACTIONS,
+  triggerAsksPermission,
+  triggerHasVariants,
+} from './effectTriggerTypes.js';
 import { bindOwnEffectFormulas } from './ownEffectFormulas.js';
 import {
   formatTargetChoiceRequestTitle,
@@ -162,6 +175,35 @@ export function unchangedOutcome(notes: string[]): DeferredEffectOutcome {
     healingOutcomes: [],
     saveOutcomes: [],
     notes,
+  };
+}
+
+/** Часть итога, которая уходит в сводку чата: её дописывают к исходу ответа */
+export type OutcomeSummaryPart = Pick<
+  DeferredEffectOutcome,
+  'changed' | 'damageOutcomes' | 'healingOutcomes' | 'saveOutcomes' | 'notes'
+>;
+
+/**
+ * Дописывает к исходу ответа игрока то, что сделал прогон после него
+ * (продолжение событий урона, удержанные пороги хода): сводка в чате одна на
+ * весь ответ, иначе урон порога потерялся бы для неё.
+ *
+ * @param outcome - исход самого ответа
+ * @param extra - итог прогона после ответа
+ * @returns общий исход; остальные поля — из исхода ответа
+ */
+export function appendOutcomeSummary(
+  outcome: DeferredEffectOutcome,
+  extra: OutcomeSummaryPart,
+): DeferredEffectOutcome {
+  return {
+    ...outcome,
+    changed: outcome.changed || extra.changed,
+    damageOutcomes: [...outcome.damageOutcomes, ...extra.damageOutcomes],
+    healingOutcomes: [...outcome.healingOutcomes, ...extra.healingOutcomes],
+    saveOutcomes: [...outcome.saveOutcomes, ...extra.saveOutcomes],
+    notes: [...outcome.notes, ...extra.notes],
   };
 }
 
@@ -329,13 +371,10 @@ export function requestEntryEffect(
   );
 }
 
-/** Что искать на живой сущности, когда пришёл ответ на спасбросок хода */
-interface TurnTriggerAnswerTarget {
+/** Срабатывание, которое ищется на живой сущности заново, когда пришёл ответ */
+interface TurnTriggerRef {
   effectId: string;
   triggerId: string;
-  timing: EffectSaveTiming;
-  stage: DeferredTurnTrigger['stage'];
-  spec: EffectSaveSpec;
   ambient: boolean;
   instance: boolean;
   scope: string;
@@ -343,11 +382,114 @@ interface TurnTriggerAnswerTarget {
    * Снимок эффекта черты или ауры чужого токена: самого эффекта на сущности нет
    */
   snapshot?: ActiveEffect;
+}
+
+/** Что искать на живой сущности, когда пришёл ответ на спасбросок хода */
+interface TurnTriggerAnswerTarget extends TurnTriggerRef {
+  timing: EffectSaveTiming;
+  stage: DeferredTurnTrigger['stage'];
+  spec: EffectSaveSpec;
   /**
    * Опции наложения той же границы хода: ауры, чей ход и конец каста. Без них
    * «Закончить каст» по ответу игрока снимал бы только сам эффект.
    */
   effectOptions: EntryEffectOptions;
+  /** Пороги того же события, ждавшие отметок этого ответа */
+  held: TurnTriggerRef[];
+  /** Опции той же границы хода: по ним прогоняются удержанные пороги */
+  turnOptions: TurnEffectsOptions;
+}
+
+/**
+ * Ссылка на срабатывание для поиска на живой сущности: эффект черты и ауры
+ * на сущности не лежит — берётся его снимок.
+ *
+ * @param source - срабатывание с источником
+ * @returns ссылка
+ */
+function toTurnTriggerRef(source: EffectTriggerSource): TurnTriggerRef {
+  return {
+    effectId: source.effect.id,
+    triggerId: source.trigger.id,
+    ambient: source.ambient,
+    instance: source.instance,
+    scope: source.scope,
+    ...(source.instance ? {} : { snapshot: structuredClone(source.effect) }),
+  };
+}
+
+/**
+ * Находит срабатывание по ссылке на живой сущности. Пока игрок думал, эффект
+ * могли снять, выключить или поменять — тогда срабатывания нет.
+ *
+ * @param entity - живая сущность
+ * @param ref - ссылка на срабатывание
+ * @param timing - граница хода
+ * @returns срабатывание с источником либо `null`
+ */
+function findLiveTurnTrigger(
+  entity: DnDSceneEntity,
+  ref: TurnTriggerRef,
+  timing: EffectSaveTiming,
+): EffectTriggerSource | null {
+  const found = entity.activeEffects?.find(
+    (entry) => entry.id === ref.effectId,
+  );
+
+  // Живой эффект найден заново — числа владельца подставляются заново тоже;
+  // снимок черты и ауры их уже несёт
+  const effect =
+    ref.snapshot ?? (found && bindOwnEffectFormulas([found], entity)[0]);
+
+  const event = turnTriggerEventOf(timing);
+
+  const trigger = effect
+    ? listEffectListTriggers(effect).find(
+        (entry) => entry.id === ref.triggerId && entry.event === event,
+      )
+    : undefined;
+
+  if (!effect || effect.disabled || !trigger) {
+    return null;
+  }
+
+  return {
+    effect,
+    trigger,
+    ambient: ref.ambient,
+    instance: ref.instance,
+    scope: ref.scope,
+  };
+}
+
+/**
+ * Прогоняет пороги, ждавшие отметок ответа, и дописывает их исходы к исходу
+ * самого ответа: «третий провал» бьёт и заканчивает каст в тот же ход.
+ *
+ * @param entity - живая сущность
+ * @param target - что бросали: удержанные пороги и опции границы хода
+ * @param outcome - исход самого ответа
+ * @returns исход вместе с порогами
+ */
+function withHeldTurnTriggers(
+  entity: DnDSceneEntity,
+  target: TurnTriggerAnswerTarget,
+  outcome: DeferredEffectOutcome,
+): DeferredEffectOutcome {
+  const sources = target.held.flatMap((ref) => {
+    const source = findLiveTurnTrigger(entity, ref, target.timing);
+
+    return source ? [source] : [];
+  });
+
+  if (sources.length === 0) {
+    return outcome;
+  }
+
+  return appendOutcomeSummary(
+    outcome,
+    runHeldTurnTriggers(entity, sources, target.turnOptions),
+  );
 }
 
 /**
@@ -367,26 +509,13 @@ function applyTurnTriggerAnswer(
   target: TurnTriggerAnswerTarget,
   outcome: RollRequestOutcome,
 ): DeferredEffectOutcome {
-  const found = entity.activeEffects?.find(
-    (entry) => entry.id === target.effectId,
-  );
+  const source = findLiveTurnTrigger(entity, target, target.timing);
 
-  // Живой эффект найден заново — числа владельца подставляются заново тоже;
-  // снимок черты и ауры их уже несёт
-  const effect =
-    target.snapshot ?? (found && bindOwnEffectFormulas([found], entity)[0]);
-
-  const event = turnTriggerEventOf(target.timing);
-
-  const trigger = effect
-    ? listEffectListTriggers(effect).find(
-        (entry) => entry.id === target.triggerId && entry.event === event,
-      )
-    : undefined;
-
-  if (!effect || effect.disabled || !trigger?.save) {
+  if (!source?.trigger.save) {
     return unchangedOutcome([]);
   }
+
+  const { effect, trigger } = source;
 
   const acquisition = settleEffectSaveOutcome(entity, target.spec, outcome);
 
@@ -395,14 +524,6 @@ function applyTurnTriggerAnswer(
   }
 
   const save = toTriggerSaveOutcome(trigger, acquisition.save);
-
-  const source: EffectTriggerSource = {
-    effect,
-    trigger,
-    ambient: target.ambient,
-    instance: target.instance,
-    scope: target.scope,
-  };
 
   const skippedNotes: string[] = [];
 
@@ -435,7 +556,8 @@ function applyTurnTriggerAnswer(
     removeEffectsById(entity, new Set([target.effectId]));
   }
 
-  return {
+  // Отметки ответа уже лежат — пороги того же события видят новое число
+  return withHeldTurnTriggers(entity, target, {
     changed: damage !== null || removes || applied,
     damageOutcomes: damage ? [damage] : [],
     healingOutcomes: [],
@@ -444,6 +566,23 @@ function applyTurnTriggerAnswer(
       ...formatEffectNotes(target.spec, acquisition.note),
       ...skippedNotes,
     ],
+  });
+}
+
+/**
+ * Опции прогона границы хода из опций наложения: когда ядро не передало
+ * своих, удержанные пороги видят хотя бы ауры, конец каста и сцену.
+ *
+ * @param effectOptions - опции наложения этой границы хода
+ * @returns опции прогона
+ */
+function toTurnOptions(effectOptions: EntryEffectOptions): TurnEffectsOptions {
+  return {
+    ambientEffects: effectOptions.ambientEffects,
+    endCast: effectOptions.endCast,
+    surroundings: effectOptions.surroundings,
+    moveToken: effectOptions.moveToken,
+    moveArea: effectOptions.moveArea,
   };
 }
 
@@ -456,6 +595,9 @@ function applyTurnTriggerAnswer(
  * @param timing - граница хода
  * @param requestRoll - запрос броска от ядра
  * @param effectOptions - опции наложения этой границы хода
+ * @param turnOptions - опции прогона этой границы хода: по ним ответ
+ *   прогоняет удержанные пороги; без них — ауры, конец каста и сцена из
+ *   опций наложения
  * @returns отложенное срабатывание; `null`, если спасброска нет
  */
 export function requestTurnTriggerSave(
@@ -464,9 +606,9 @@ export function requestTurnTriggerSave(
   timing: EffectSaveTiming,
   requestRoll: ServerRollRequester,
   effectOptions: EntryEffectOptions = {},
+  turnOptions: TurnEffectsOptions = toTurnOptions(effectOptions),
 ): EngineDeferredTrigger | null {
-  const { effect, trigger, ambient, instance, scope, stage, eventData } =
-    deferred;
+  const { effect, trigger, stage, eventData } = deferred;
 
   // Режим «если…» и Сл формулой — по тем же данным хода, что у броска сервера
   const spec = buildTriggerSaveSpec(effect, trigger, { entity, eventData });
@@ -476,16 +618,13 @@ export function requestTurnTriggerSave(
   }
 
   const target: TurnTriggerAnswerTarget = {
-    effectId: effect.id,
-    triggerId: trigger.id,
+    ...toTurnTriggerRef(deferred),
     timing,
     stage,
     spec,
-    ambient,
-    instance,
-    scope,
     effectOptions,
-    ...(instance ? {} : { snapshot: structuredClone(effect) }),
+    held: (deferred.heldTriggers ?? []).map(toTurnTriggerRef),
+    turnOptions,
   };
 
   const resolution = requestRoll(
@@ -648,7 +787,12 @@ function buildTriggerAskPayload(
 
 /** Чем кончился вопрос о срабатывании */
 type TriggerAskAnswer =
-  | { status: 'confirmed'; pickIds?: ReadonlySet<string> }
+  | {
+      status: 'confirmed';
+      pickIds?: ReadonlySet<string>;
+      /** Выбранный вариант срабатывания «на выбор» */
+      variantId?: string;
+    }
   | { status: 'declined' | 'timeout' };
 
 /**
@@ -670,48 +814,35 @@ function buildPayPromptOptions(
 }
 
 /**
- * Спрашивает человека о срабатывании: согласие и, у цены с выбором, чем
- * платить — по вопросу на каждый платёж с несколькими вариантами. Первый же
- * вопрос служит и согласием: отдельного «да / нет» перед выбором нет.
+ * Статус несостоявшегося ответа.
  *
- * @param source - снимок срабатывания с источником
- * @param payer - кто платит: по его листу называется цена
+ * @param reply - ответ человека
+ * @returns молчание или отказ
+ */
+function refusalOf(reply: EffectPromptReply): TriggerAskAnswer {
+  return { status: reply.timedOut ? 'timeout' : 'declined' };
+}
+
+/**
+ * Платежи цены с выбором: по вопросу на каждый платёж с несколькими
+ * вариантами; платежи без выбора идут как есть. Цена без выбора — варианты по
+ * умолчанию без вопросов.
+ *
+ * @param base - вопрос срабатывания: подпись и краткое описание
  * @param plan - разбор цены; `null` — цены нет
  * @param ask - отправка одного вопроса
- * @returns чем кончился вопрос
+ * @returns выбранные варианты либо отказ
  */
-async function askAboutTrigger(
-  source: EffectTriggerSource,
-  payer: DnDSceneEntity,
+async function askPayPicks(
+  base: EffectPromptRequestPayload,
   plan: PayPlan | null,
   ask: EffectPromptAsker,
 ): Promise<TriggerAskAnswer> {
-  const base = buildTriggerAskPayload(source, payer, plan);
-
   const choices = (plan?.prices ?? []).filter(
     (entry) => entry.options.length > 1,
   );
 
-  /**
-   * Статус несостоявшегося ответа.
-   *
-   * @param reply - ответ человека
-   * @returns молчание или отказ
-   */
-  const refusalOf = (reply: EffectPromptReply): TriggerAskAnswer => ({
-    status: reply.timedOut ? 'timeout' : 'declined',
-  });
-
   if (choices.length === 0) {
-    const reply = await ask(base);
-
-    if (
-      readPromptReply(reply, EFFECT_PROMPT_CONFIRM_OPTIONS)
-      !== EFFECT_PROMPT_CONFIRM.yes
-    ) {
-      return refusalOf(reply);
-    }
-
     const picks = plan ? defaultPayPicks(plan) : null;
 
     return {
@@ -749,6 +880,216 @@ async function askAboutTrigger(
 }
 
 /**
+ * Спрашивает человека о срабатывании: согласие и, у цены с выбором, чем
+ * платить — по вопросу на каждый платёж с несколькими вариантами. Первый же
+ * вопрос служит и согласием: отдельного «да / нет» перед выбором нет.
+ *
+ * @param source - снимок срабатывания с источником
+ * @param payer - кто платит: по его листу называется цена
+ * @param plan - разбор цены; `null` — цены нет
+ * @param ask - отправка одного вопроса
+ * @returns чем кончился вопрос
+ */
+async function askAboutTrigger(
+  source: EffectTriggerSource,
+  payer: DnDSceneEntity,
+  plan: PayPlan | null,
+  ask: EffectPromptAsker,
+): Promise<TriggerAskAnswer> {
+  const base = buildTriggerAskPayload(source, payer, plan);
+
+  const hasChoice = (plan?.prices ?? []).some(
+    (entry) => entry.options.length > 1,
+  );
+
+  if (!hasChoice) {
+    const reply = await ask(base);
+
+    if (
+      readPromptReply(reply, EFFECT_PROMPT_CONFIRM_OPTIONS)
+      !== EFFECT_PROMPT_CONFIRM.yes
+    ) {
+      return refusalOf(reply);
+    }
+  }
+
+  return askPayPicks(base, plan, ask);
+}
+
+/** Вопрос срабатывания «на выбор» */
+export const TRIGGER_VARIANT_QUESTION = {
+  question: 'Какой вариант применить?',
+  decline: 'Не применять',
+  /**
+   * Приставка ключа варианта в вопросе: отказ (`no`) не спутать с вариантом,
+   * чей id случайно совпал
+   */
+  optionPrefix: 'variant:',
+} as const;
+
+/** Длиннее подсказку варианта вопрос не несёт */
+const MAX_VARIANT_HINT_LENGTH = 300;
+
+/** Вариант, который можно предложить владельцу, и разбор его цены */
+export interface TriggerVariantOffer {
+  variant: EffectTriggerVariant;
+  /** Срабатывание этого варианта */
+  source: EffectTriggerSource;
+  /** Разбор цены варианта; `null` — цены нет */
+  plan: PayPlan | null;
+}
+
+/**
+ * Варианты срабатывания, которые можно предложить владельцу: условие
+ * варианта выполняется, Сл есть из чего посчитать, цена по карману. Пусто —
+ * спрашивать не о чем, срабатывание молчит.
+ *
+ * @param payer - субъект: на нём эффект, он и платит
+ * @param source - срабатывание с вариантами и источником
+ * @param eventData - данные события: по ним условие варианта
+ * @returns варианты в порядке записи
+ */
+export function listTriggerVariantOffers(
+  payer: DnDSceneEntity,
+  source: EffectTriggerSource,
+  eventData: TriggerEventData = {},
+): TriggerVariantOffer[] {
+  return (source.trigger.variants ?? []).flatMap(
+    (variant): TriggerVariantOffer[] => {
+      if (!isTriggerVariantAvailable(payer, source, variant, eventData)) {
+        return [];
+      }
+
+      const resolved = withTriggerVariant(source, variant);
+      const { pay } = resolved.trigger;
+
+      const plan = pay
+        ? planEffectPay(payer, pay, buildTriggerPayContext(resolved))
+        : null;
+
+      return plan && plan.shortfall !== null
+        ? []
+        : [{ variant, source: resolved, plan }];
+    },
+  );
+}
+
+/**
+ * Ключ варианта в вопросе «какой вариант?».
+ *
+ * @param variant - вариант
+ * @returns ключ ответа
+ */
+function toVariantOptionId(variant: EffectTriggerVariant): string {
+  return `${TRIGGER_VARIANT_QUESTION.optionPrefix}${variant.id}`;
+}
+
+/**
+ * Вариант ответа «какой вариант?»: подпись варианта и подсказка — что
+ * случится и чего стоит.
+ *
+ * @param offer - вариант с разбором цены
+ * @param payer - кто платит: цена называется по его листу
+ * @returns вариант ответа
+ */
+function toVariantPromptOption(
+  offer: TriggerVariantOffer,
+  payer: DnDSceneEntity,
+): EffectPromptOption {
+  const hint = [
+    offer.plan
+      ? `${PAY_SUMMARY_PREFIX}${describePayPlan(payer, offer.plan)}`
+      : '',
+    describeTriggerOutcome({ ...offer.source.trigger, pay: undefined }),
+  ]
+    .filter((part) => part.length > 0)
+    .join('. ')
+    .slice(0, MAX_VARIANT_HINT_LENGTH);
+
+  return {
+    id: toVariantOptionId(offer.variant),
+    label: offer.variant.label,
+    ...(hint ? { hint } : {}),
+  };
+}
+
+/**
+ * Спрашивает человека, какой вариант срабатывания выполнить: ОДИН вопрос со
+ * списком вариантов и отказом. Ответ служит и согласием; у цены выбранного
+ * варианта с выбором следом идёт «чем заплатить». Отказ, молчание и закрытое
+ * окно — срабатывание не состоялось.
+ *
+ * @param source - снимок срабатывания с вариантами
+ * @param payer - кто платит
+ * @param offers - варианты, которые можно предложить (не пусто)
+ * @param ask - отправка одного вопроса
+ * @returns чем кончился вопрос
+ */
+async function askTriggerVariant(
+  source: EffectTriggerSource,
+  payer: DnDSceneEntity,
+  offers: readonly TriggerVariantOffer[],
+  ask: EffectPromptAsker,
+): Promise<TriggerAskAnswer> {
+  const options: EffectPromptOption[] = [
+    ...offers
+      .slice(0, MAX_PROMPT_OPTIONS - 1)
+      .map((offer) => toVariantPromptOption(offer, payer)),
+    { id: EFFECT_PROMPT_CONFIRM.no, label: TRIGGER_VARIANT_QUESTION.decline },
+  ];
+
+  const reply = await ask({
+    kind: EFFECT_PROMPT_REQUEST_KIND,
+    question: TRIGGER_VARIANT_QUESTION.question,
+    options,
+    sourceName: source.effect.name,
+  });
+
+  const answer = readPromptReply(reply, options);
+
+  const chosen = offers.find(
+    (offer) => toVariantOptionId(offer.variant) === answer,
+  );
+
+  if (!chosen) {
+    return refusalOf(reply);
+  }
+
+  const paid = await askPayPicks(
+    buildTriggerAskPayload(chosen.source, payer, chosen.plan),
+    chosen.plan,
+    ask,
+  );
+
+  return paid.status === 'confirmed'
+    ? { ...paid, variantId: chosen.variant.id }
+    : paid;
+}
+
+/**
+ * Спрашивает о срабатывании тем вопросом, какой ему положен: «какой
+ * вариант?» у срабатывания с вариантами, иначе согласие и выбор платежа.
+ *
+ * @param source - снимок срабатывания
+ * @param payer - кто платит
+ * @param plan - разбор цены самого срабатывания; `null` — цены нет
+ * @param offers - варианты срабатывания «на выбор»; `null` — вариантов нет
+ * @param ask - отправка одного вопроса
+ * @returns чем кончился вопрос
+ */
+function askTrigger(
+  source: EffectTriggerSource,
+  payer: DnDSceneEntity,
+  plan: PayPlan | null,
+  offers: readonly TriggerVariantOffer[] | null,
+  ask: EffectPromptAsker,
+): Promise<TriggerAskAnswer> {
+  return offers
+    ? askTriggerVariant(source, payer, offers, ask)
+    : askAboutTrigger(source, payer, plan, ask);
+}
+
+/**
  * Спрашивает владельца о срабатываниях, которые выполняются на самой сущности
  * без сервера («после отдыха»): согласие и, у цены с выбором, чем платить.
  * Порядок тот же, что у срабатываний сервера: условие и лимит → разбор цены →
@@ -768,7 +1109,7 @@ export async function askSelfTriggers(
   sources: readonly EffectTriggerSource[],
   ask: EffectPromptAsker,
 ): Promise<SelfTriggerAnswers> {
-  const answers = new Map<string, ReadonlySet<string>>();
+  const answers = new Map<string, SelfTriggerAnswer>();
 
   for (const source of sources) {
     if (
@@ -784,14 +1125,22 @@ export async function askSelfTriggers(
       ? planEffectPay(entity, pay, buildTriggerPayContext(source))
       : null;
 
-    if (plan && plan.shortfall !== null) {
+    const offers = triggerHasVariants(source.trigger)
+      ? listTriggerVariantOffers(entity, source)
+      : null;
+
+    // Платить нечем или предложить нечего — и спрашивать не о чем
+    if ((plan && plan.shortfall !== null) || offers?.length === 0) {
       continue;
     }
 
-    const answer = await askAboutTrigger(source, entity, plan, ask);
+    const answer = await askTrigger(source, entity, plan, offers, ask);
 
     if (answer.status === 'confirmed') {
-      answers.set(selfTriggerKey(source), answer.pickIds ?? new Set());
+      answers.set(selfTriggerKey(source), {
+        pickIds: answer.pickIds ?? new Set(),
+        ...(answer.variantId ? { variantId: answer.variantId } : {}),
+      });
     }
   }
 
@@ -816,6 +1165,11 @@ export interface TriggerAskOptions {
   recipients?: readonly DnDSceneEntity[];
   /** Идёт ли у субъекта бой: лимит хода и раунда считается только в бою */
   inCombat?: boolean;
+  /**
+   * Данные события: по ним условие варианта срабатывания «на выбор». Нет —
+   * данные события из опций наложения
+   */
+  eventData?: TriggerEventData;
   /** Что сделать после ответа, каким бы он ни был («0 хитов» у остальных) */
   finish?: (
     liveSubject: DnDSceneEntity,
@@ -900,8 +1254,18 @@ export function requestTriggerAsk(
     ? planEffectPay(subject, pay, buildTriggerPayContext(snapshot))
     : null;
 
-  // Платить нечем — и спрашивать не о чем
-  if (plan && plan.shortfall !== null) {
+  // Варианты, у которых не выполняется своё условие или не хватает ресурса на
+  // цену, в вопрос не попадают
+  const offers = triggerHasVariants(snapshot.trigger)
+    ? listTriggerVariantOffers(
+        subject,
+        snapshot,
+        options.eventData ?? effectOptions.eventData,
+      )
+    : null;
+
+  // Платить нечем или предложить нечего — и спрашивать не о чем
+  if ((plan && plan.shortfall !== null) || offers?.length === 0) {
     return null;
   }
 
@@ -923,7 +1287,7 @@ export function requestTriggerAsk(
     outcome: DeferredEffectOutcome,
   ): DeferredEffectOutcome => (finish ? finish(liveSubject, outcome) : outcome);
 
-  const resolution = askAboutTrigger(snapshot, subject, plan, (payload) =>
+  const resolution = askTrigger(snapshot, subject, plan, offers, (payload) =>
     requestRoll({
       entityId: askerId,
       requesterLabel,
@@ -942,6 +1306,10 @@ export function requestTriggerAsk(
           );
       }
 
+      const chosen = offers?.find(
+        (offer) => offer.variant.id === answer.variantId,
+      )?.variant;
+
       /**
        * Оплата по выбранным вариантам — на живом субъекте.
        *
@@ -949,12 +1317,32 @@ export function requestTriggerAsk(
        * @param prepared - срабатывание, как его знает путь действий
        * @returns срабатывание с числами либо `null`
        */
-      const prepare: TriggerSourcePreparer = (liveSubject, prepared) =>
+      const prepare: TriggerSourcePreparer = (liveSubject, prepared) => {
         // Лимит и заряд вопрос только проверил — тратит их согласие. Пока
-        // человек отвечал, их могло потратить другое срабатывание
-        takeTriggerAdmission(liveSubject, prepared, inCombat)
-          ? payTriggerPrice(liveSubject, prepared, answer.pickIds)
-          : null;
+        // человек отвечал, их могло потратить другое срабатывание. Лимит у
+        // срабатывания с вариантами один на все варианты
+        if (!takeTriggerAdmission(liveSubject, prepared, inCombat)) {
+          return null;
+        }
+
+        // Выбранный вариант становится обычным срабатыванием: спасбросок,
+        // действия и цена — его
+        const paid = payTriggerPrice(
+          liveSubject,
+          chosen ? withTriggerVariant(prepared, chosen) : prepared,
+          answer.pickIds,
+        );
+
+        return paid && chosen
+          ? {
+              ...paid,
+              notes: [
+                formatTriggerVariantNote(snapshot.effect.name, chosen),
+                ...paid.notes,
+              ],
+            }
+          : paid;
+      };
 
       const choiceRequest = buildChoiceRequest?.(prepare);
 
@@ -1007,12 +1395,6 @@ export const TARGET_CHOICE_CHAT_NOTES = {
   noCandidates: 'выбирать не из кого',
 } as const;
 
-/** Действия, которые всегда остаются эффекту субъекта, а не выбранным */
-const SUBJECT_ONLY_ACTIONS: readonly EffectTriggerAction['type'][] = [
-  'removeSelf',
-  'endCast',
-];
-
 /**
  * Срабатывание только с теми действиями, что достаются выбранным, — или
  * только с теми, что остаются субъекту.
@@ -1030,7 +1412,7 @@ function narrowChoiceSource(
     trigger: {
       ...source.trigger,
       actions: source.trigger.actions.filter(
-        (action) => SUBJECT_ONLY_ACTIONS.includes(action.type) === subjectOnly,
+        (action) => SELF_EFFECT_ACTIONS.has(action.type) === subjectOnly,
       ),
     },
   };

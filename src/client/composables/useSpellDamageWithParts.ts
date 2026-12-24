@@ -30,6 +30,7 @@ import {
   applyMultiTypeDamageDefenses,
   attachHpChangeDetails,
   buildActionChatHeader,
+  buildChatTargetFields,
   buildDamageChatRowLabel,
   buildUnappliedDamageValue,
   captureHitConsequences,
@@ -47,7 +48,8 @@ import {
   joinChatDetail,
   limitEntityHealing,
   mergeAppliedEffects,
-  pickRowTargetName,
+  pickLandedEffects,
+  pickRowTarget,
   recordDamageHit,
   resolveEntityCurrentHp,
   resolveEntityMaxHp,
@@ -65,6 +67,7 @@ import {
 } from '../ui/actor/constants';
 import { chooseAreaTargets } from './areaTargetChoice';
 import { resolveSelectedAttackTarget } from './attackRollSnapshot';
+import { resolvePublicTargetName, toChatTarget } from './chatTargetNames';
 import {
   buildAttackDamageChatOptions,
   buildCombatChatOptions,
@@ -73,12 +76,13 @@ import {
 import { changeEntityCombatState } from './entityCombatWrite';
 import {
   buildSaveDamageDefense,
-  formatSaveCancelledMessage,
   formatTargetGateSuffix,
   getPartKindLabel,
   isSaveAbility,
   partPassesTargetGate,
   resolveAttackerIgnoredResistances,
+  withPartTargetPayload,
+  withSpellActionId,
 } from './spellResolutionShared';
 import { useSpellSavingThrows } from './useSpellSavingThrows';
 import {
@@ -191,13 +195,14 @@ export function useSpellDamageWithParts() {
       recordDamageHit(updatedEntity, {
         ...hit,
         amount: hpBefore + tempBefore - hpAfter - tempAfter,
+        taken: Math.max(0, totalDamage),
       });
 
       const appliedEffects: string[] = [];
 
       if (effectsToApply && effectsToApply.length > 0) {
-        // Один и тот же статус не стакается: повтор ЗАМЕНЯЕТ прежний (5e 2024,
-        // «самый недавний/сильный»); разные эффекты складываются.
+        // Один и тот же статус не стакается (5e 2024): действует самый сильный
+        // по кругу каста, при равной силе — самый недавний; разные складываются.
         const instantiated = effectsToApply.map((effect): ActiveEffect =>
           withInitializedDuration({
             ...effect,
@@ -211,7 +216,11 @@ export function useSpellDamageWithParts() {
           instantiated,
         );
 
-        for (const effect of instantiated) {
+        // Отброшенный более сильным одноимённым в карточку не попадает
+        for (const effect of pickLandedEffects(
+          updatedEntity.activeEffects,
+          instantiated,
+        )) {
           appliedEffects.push(effect.name);
         }
       }
@@ -325,7 +334,8 @@ export function useSpellDamageWithParts() {
    *
    * Ограничения (отложено): снаряды — для них используется одночастный путь.
    *
-   * @param context - контекст (заклинание, DC, сущности, сокет, casterId)
+   * @param rawContext - контекст (заклинание, DC, сущности, сокет, casterId);
+   *   без ключа применения разбор заводит свой
    * @param parts - брошенные части
    * @param options - сцена и кэш шаблона AoE
    * @param options.scene - текущая сцена
@@ -334,7 +344,7 @@ export function useSpellDamageWithParts() {
    *   (выбор целей заклинания-эффекта); важнее шаблона и текущей цели
    */
   async function resolveSpellDamageWithParts(
-    context: SpellResolutionContext,
+    rawContext: SpellResolutionContext,
     parts: RolledSpellDamagePart[],
     options: {
       scene: Scene | null;
@@ -342,17 +352,12 @@ export function useSpellDamageWithParts() {
       targetEntities?: readonly SceneEntity[];
     },
   ): Promise<void> {
+    // Один ключ на все цели этого каста: «нанёс урон» срабатывает один раз.
+    // Приёмы Хитрого удара едут в части Скрытой атаки — к цели они идут с
+    // эффектами источника
+    const context = withSpellActionId(withPartTargetPayload(rawContext, parts));
     const { spell, spellSaveDC, actors } = context;
     const { scene, cachedTemplate } = options;
-
-    /**
-     * Сворачивает действие: спасбросок цели закрыли, не бросив. Ничего не
-     * применяется (все спасброски берутся ДО первой записи HP), но в чат уходит
-     * явная строка — молчаливое исчезновение действия и было тем багом.
-     */
-    function sendCancelledMessage(): void {
-      chatStore.sendMessage(formatSaveCancelledMessage(spell.name), 'text');
-    }
 
     // 1. Целевые сущности: заранее выбранные цели, AoE-шаблон или одиночная
     // цель (`resolveSelectedAttackTarget`)
@@ -372,6 +377,7 @@ export function useSpellDamageWithParts() {
           template: cachedTemplate,
           tokens: scene.tokens ?? [],
           gridSize: resolveGridCellSize(scene.gridSettings),
+          scene,
           entities: actors,
         })),
       );
@@ -481,6 +487,12 @@ export function useSpellDamageWithParts() {
     // пока ничего ещё не применено.
     const landingSaves = new Map<string, SavingThrowResult>();
 
+    /**
+     * Цели без результата спасброска (отказ, срок, незнакомый ответ, некому
+     * ответить) — исход на цель, не на всех
+     */
+    const declinedIds = new Set<string>();
+
     if (isSaveAbility(spell.saveType)) {
       const saveAbility = spell.saveType;
       const againstCondition = getSpellSaveCondition(spell);
@@ -499,14 +511,29 @@ export function useSpellDamageWithParts() {
       );
 
       for (const [entityId, save] of resolved) {
+        // Результата по этой цели нет: цепочка по ней прерывается, строку о
+        // причине в чат уже написал разбор спасброска; остальные — своим
+        // чередом
         if (save === null) {
-          sendCancelledMessage();
+          declinedIds.add(entityId);
 
-          return;
+          continue;
         }
 
         landingSaves.set(entityId, save);
       }
+    }
+
+    // Отказавшиеся цели выбывают из разбора целиком: ни частей урона, ни
+    // эффектов, ни выбора «choose»
+    for (let index = targetEntities.length - 1; index >= 0; index--) {
+      if (declinedIds.has(targetEntities[index].id)) {
+        targetEntities.splice(index, 1);
+      }
+    }
+
+    if (chooseEntity && declinedIds.has(chooseEntity.id)) {
+      chooseEntity = null;
     }
 
     interface EntityAccumulator {
@@ -835,10 +862,11 @@ export function useSpellDamageWithParts() {
         accumulator.save,
       );
 
+      // Отказ от спасброска эффекта этой цели — цель выбывает целиком
       if (targetResult === null) {
-        sendCancelledMessage();
+        accumulators.delete(accumulator.entity.id);
 
-        return;
+        continue;
       }
 
       targetEffectResults.set(accumulator.entity.id, targetResult);
@@ -908,6 +936,7 @@ export function useSpellDamageWithParts() {
           types: listEntityDamageTypes(accumulator.entity.id),
           critical: parts.some((part) => part.critical === true),
           sourceId: context.casterId,
+          ...(context.actionId ? { actionId: context.actionId } : {}),
         },
       );
 
@@ -991,16 +1020,21 @@ export function useSpellDamageWithParts() {
     }
 
     /**
-     * Имя цели для строки сводки: строки называют цель, только когда целей
-     * несколько, — единственную называет шапка карточки.
+     * Цель для строки сводки: строки называют цель, только когда целей
+     * несколько, — единственную называет шапка карточки. Имя уходит вместе с
+     * id цели: скрытое от игроков имя существа прячет ядро.
      *
+     * @param entityId - id цели строки
      * @param targetName - имя цели строки
-     * @returns поле `target` строки или пусто
+     * @returns поля цели строки или пусто
      */
-    function rowTarget(targetName: string): Pick<ChatBlockRow, 'target'> {
-      const target = pickRowTargetName(targetName, results.length);
-
-      return target ? { target } : {};
+    function rowTarget(
+      entityId: string,
+      targetName: string,
+    ): Pick<ChatBlockRow, 'target' | 'targetEntityId'> {
+      return buildChatTargetFields(
+        pickRowTarget(toChatTarget(entityId, targetName), results.length),
+      );
     }
 
     /**
@@ -1034,10 +1068,20 @@ export function useSpellDamageWithParts() {
         label: spell.name,
         critical: parts.some((part) => part.critical === true),
         ...(context.casterId ? { sourceId: context.casterId } : {}),
+        ...(context.actionId ? { actionId: context.actionId } : {}),
         ...(ignoredResistances.length > 0
           ? { ignoredResistances: [...ignoredResistances] }
           : {}),
+        ...(context.attack?.sneakAttackTurn && context.casterId
+          ? { sneakAttackTurn: context.attack.sneakAttackTurn }
+          : {}),
+        ...(context.attack?.sneakAttackOptionIds && context.casterId
+          ? { sneakAttackOptionIds: context.attack.sneakAttackOptionIds }
+          : {}),
         parts: damageParts.map((part) => ({
+          ...(part.label ? { label: part.label } : {}),
+          ...(part.sneakAttack ? { sneakAttack: true as const } : {}),
+          ...(part.minDie ? { minDie: part.minDie } : {}),
           formula: part.formula,
           types: part.types ?? (part.type ? [part.type] : []),
           roll: describeDamagePartRoll({
@@ -1078,7 +1122,7 @@ export function useSpellDamageWithParts() {
 
           for (const contribution of contributions) {
             messageLines.push(
-              `→ ${contribution.entityName}: ${formatDiceFormula(part.formula)} ${rolledValues}${contribution.applied}`,
+              `→ ${resolvePublicTargetName(contribution.entityId, contribution.entityName)}: ${formatDiceFormula(part.formula)} ${rolledValues}${contribution.applied}`,
             );
           }
 
@@ -1090,7 +1134,7 @@ export function useSpellDamageWithParts() {
             rows: contributions.map((contribution) => ({
               icon: DAMAGE_DEDUCTION_LABELS.icon,
               name: DAMAGE_DEDUCTION_LABELS.header,
-              ...rowTarget(contribution.entityName),
+              ...rowTarget(contribution.entityId, contribution.entityName),
               value: `${contribution.applied}`,
               detail: `${formatDiceFormula(part.formula)} ${rolledValues}${part.amount}`,
             })),
@@ -1113,7 +1157,7 @@ export function useSpellDamageWithParts() {
       };
 
       /** Бросок части для подробностей строки: «1к8 + 3 [3] = 6» */
-      const rollDetail = `${formatDiceFormula(part.formula)} ${diceBreakdown}${part.amount}`;
+      const rollDetail = `${formatDiceFormula(part.formula)} ${diceBreakdown}${part.amount}${part.diceNote ?? ''}`;
 
       // Целей нет — но кубики брошены: показываем часть «в пустоту»
       if (!contributions || contributions.length === 0) {
@@ -1121,7 +1165,7 @@ export function useSpellDamageWithParts() {
           messageLines.push(header);
 
           messageLines.push(
-            `→ ${formatDiceFormula(part.formula)} ${diceBreakdown}${part.amount}`,
+            `→ ${formatDiceFormula(part.formula)} ${diceBreakdown}${part.amount}${part.diceNote ?? ''}`,
           );
 
           summaryBlocks.push({
@@ -1165,7 +1209,7 @@ export function useSpellDamageWithParts() {
       for (const contribution of visibleContributions) {
         const defenseSuffix = formatDamageDefenseSuffix(contribution.outcome);
 
-        let line = `→ ${contribution.entityName}: ${formatDiceFormula(part.formula)} ${diceBreakdown}${sign}${contribution.applied}${hpSuffix}${defenseSuffix}`;
+        let line = `→ ${resolvePublicTargetName(contribution.entityId, contribution.entityName)}: ${formatDiceFormula(part.formula)} ${diceBreakdown}${sign}${contribution.applied}${hpSuffix}${defenseSuffix}${part.diceNote ?? ''}`;
 
         const effects = effectsByEntity.get(contribution.entityId);
 
@@ -1184,7 +1228,7 @@ export function useSpellDamageWithParts() {
         blockRows.push({
           ...buildDamageChatRowLabel(rowKind),
           name: header,
-          ...rowTarget(contribution.entityName),
+          ...rowTarget(contribution.entityId, contribution.entityName),
           ...formatHpChangeValue(contribution.applied, part),
           // Наложенное ударом — тоже итог: видно сразу, а не в подробностях
           ...(effects && showsEffects && effects.length > 0
@@ -1209,12 +1253,15 @@ export function useSpellDamageWithParts() {
 
       if (effects && !usedEffectEntities.has(result.actorId)) {
         usedEffectEntities.add(result.actorId);
-        messageLines.push(`→ ${result.actorName}: [${effects.join(', ')}]`);
+
+        messageLines.push(
+          `→ ${resolvePublicTargetName(result.actorId, result.actorName)}: [${effects.join(', ')}]`,
+        );
 
         effectRows.push({
           icon: SPELL_SUMMARY_LABELS.effectsIcon,
           name: SPELL_SUMMARY_LABELS.effects,
-          ...rowTarget(result.actorName),
+          ...rowTarget(result.actorId, result.actorName),
           ...(effects.length > 0 ? { note: effects.join(', ') } : {}),
         });
       }
@@ -1245,7 +1292,7 @@ export function useSpellDamageWithParts() {
         dealsDamage = true;
 
         messageLines.push(
-          `→ ${result.actorName}: ${formatDiceFormula(damageLine.formula)} ${breakdown}-${damageLine.applied} HP${formatDamageDefenseSuffix(damageLine.outcome)}`,
+          `→ ${resolvePublicTargetName(result.actorId, result.actorName)}: ${formatDiceFormula(damageLine.formula)} ${breakdown}-${damageLine.applied} HP${formatDamageDefenseSuffix(damageLine.outcome)}`,
         );
 
         markHpRow(result.actorId, 0);
@@ -1255,7 +1302,7 @@ export function useSpellDamageWithParts() {
             {
               icon: SPELL_SUMMARY_LABELS.effectsIcon,
               name: `${damageLine.typeLabel}${SPELL_SUMMARY_LABELS.effectDamageSuffix}`,
-              ...rowTarget(result.actorName),
+              ...rowTarget(result.actorId, result.actorName),
               ...formatHpChangeValue(damageLine.applied),
               detail: joinChatDetail([
                 `${formatDiceFormula(damageLine.formula)} ${breakdown}${damageLine.applied}`,
@@ -1304,11 +1351,22 @@ export function useSpellDamageWithParts() {
     // одна); в карточке атаки её роль играет шапка броска. Сами строки урона
     // в обеих одни и те же
     const standaloneBlocks: ChatBlock[] = noTargetsReason
-      ? [{ title: spell.name, note: noTargetsReason }]
+      ? [
+          {
+            ...buildActionChatHeader({
+              name: spell.name,
+              icon: context.chatIcon,
+            }),
+            note: noTargetsReason,
+          },
+        ]
       : headChatBlocks(
           buildActionChatHeader({
             name: spell.name,
-            targetNames: results.map((result) => result.actorName),
+            targets: results.map((result) =>
+              toChatTarget(result.actorId, result.actorName),
+            ),
+            icon: context.chatIcon,
           }),
           detailedBlocks,
         );
@@ -1323,7 +1381,7 @@ export function useSpellDamageWithParts() {
     // Итог атаки дописывается в карточку её броска; без неё — отдельно
     if (
       attackMessageId
-      && chatStore.appendToMessage?.(
+      && chatStore.appendToMessage(
         attackMessageId,
         summary,
         'text',

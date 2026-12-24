@@ -1,6 +1,6 @@
 <script setup lang="ts">
-  import type { AbilityType } from '@vtt/shared';
   import type {
+    AbilityType,
     DnDAbilityScores,
     SpeciesAbilityIncrease,
     SpeciesAbilityIncreaseChoice,

@@ -8,11 +8,11 @@
  * пришлось повторять в каждом пути.
  */
 
-import type { AbilityType } from '@vtt/shared';
-
 import type { Spell } from './dndEntities.js';
+import type { AbilityType } from './types.js';
 
 import { buildSaveEvasionFlag } from './activeEffectTypes.js';
+import { SAVE_EFFECT_DOUBLE } from './spellTypes.js';
 
 /** Доля урона при успешном спасброске «половина урона» */
 export const HALF_DAMAGE_SCALE = 0.5;
@@ -104,6 +104,9 @@ export function resolveSaveEffectScale(
       return resolveHalfDamageScale(passed, defense);
     case 'none':
       return passed ? 0 : 1;
+    // «Смертельный удар»: провал удваивает урон, успех его не меняет
+    case SAVE_EFFECT_DOUBLE:
+      return passed ? 1 : 2;
     default:
       // «Особое» — полный урон: исход разбирает ведущий
       return 1;

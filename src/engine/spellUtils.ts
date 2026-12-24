@@ -5,14 +5,6 @@
  * формул урона с учётом усиления и масштабирования заговоров.
  */
 
-import type {
-  AbilityType,
-  DamagePart,
-  DamagePartTarget,
-  DamageType,
-  SpellSaveType,
-} from '@vtt/shared';
-
 import type { ActiveEffect, ResolvedActorStats } from './activeEffectTypes.js';
 import type { ConditionRef } from './conditionKeys.js';
 import type { CreatureSpellcastingBlock } from './creatureSpellcasting.js';
@@ -31,7 +23,14 @@ import type {
   SpellRollSource,
 } from './dndEntities.js';
 import type { DamageTypeChoice, HealKind } from './formulaTokens.js';
-import type { DnDAbilityScores } from './types.js';
+import type { SpellSaveType } from './spellTypes.js';
+import type {
+  AbilityType,
+  DamagePart,
+  DamagePartTarget,
+  DamageType,
+  DnDAbilityScores,
+} from './types.js';
 
 import { isActorEntity, isRecord } from '@vtt/shared';
 
@@ -43,6 +42,7 @@ import {
   getCreatureProficiencyBonus,
   getWeaponDamageParts,
 } from './calculations.js';
+import { getCustomBonusLevels } from './classTypes.js';
 import { getConditionEntry } from './conditionTemplates.js';
 import {
   CREATURE_TYPE_LABELS,
@@ -468,10 +468,12 @@ export function calculateSpellAttackModifier(
     ? {
         abilityMods: resolvedStats.abilityMods,
         proficiencyBonus: resolvedStats.proficiencyBonus,
+        ...getCustomBonusLevels(actor),
       }
     : {
         abilityMods: getActorAbilityModifiers(actor),
         proficiencyBonus: getActorProficiencyBonus(actor),
+        ...getCustomBonusLevels(actor),
       };
 
   // Характеристика здесь всегда есть (без своей берётся классовая), поэтому
@@ -607,6 +609,52 @@ export function getSpellProjectileCount(
   }
 
   return count;
+}
+
+/**
+ * Уровень заклинателя-существа для числа снарядов заговора: уровня персонажа
+ * у существа нет, и заговор идёт базовым числом снарядов.
+ */
+export const CREATURE_PROJECTILE_CASTER_LEVEL = 1;
+
+/**
+ * Сколько снарядов у каста — одно правило для персонажа и существа: каст идёт
+ * снарядами, только когда их больше одного и у заклинания нет области. Один
+ * снаряд — обычная атака или урон одной цели.
+ *
+ * @param spell - заклинание
+ * @param context - круг ячейки и/или уровень заклинателя
+ * @returns число снарядов; `0` — каст идёт без снарядов
+ */
+export function getCastProjectileCount(
+  spell: Spell,
+  context: ProjectileCountContext,
+): number {
+  if (spell.areaOfEffect) {
+    return 0;
+  }
+
+  const count = getSpellProjectileCount(spell, context);
+
+  return count > 1 ? count : 0;
+}
+
+/**
+ * Число снарядов каста существа. Ячеек у существа нет: круг — из группы
+ * статблока, а без него — круг самого заклинания; уровня персонажа тоже нет.
+ *
+ * @param spell - заклинание существа
+ * @param castLevel - круг наложения из группы статблока
+ * @returns число снарядов; `0` — каст идёт без снарядов
+ */
+export function getCreatureSpellProjectileCount(
+  spell: Spell,
+  castLevel: number | undefined,
+): number {
+  return getCastProjectileCount(spell, {
+    slotLevel: castLevel ?? spell.level,
+    casterLevel: CREATURE_PROJECTILE_CASTER_LEVEL,
+  });
 }
 
 /**
@@ -1477,6 +1525,68 @@ export function describeDamagePart(part: DamagePart): DamagePartInfo {
     types: [...new Set(typeList)],
     typeChoices,
   };
+}
+
+/** Что наносит набор частей: типы урона, типы на выбор и лечение */
+export interface DamagePartKinds {
+  /** Ключи типов урона без повторов, в порядке частей */
+  typeKeys: string[];
+  /** Типы на выбор (`@dmg.choice(…)`) без повторов — один из списка, а не все */
+  typeChoices: DamageTypeChoice[];
+  /** Есть лечащая часть */
+  hasHealing: boolean;
+}
+
+/**
+ * Сводка видов урона набора частей — для подписи строки листа («Огонь +
+ * Холод», «Лечение»). Одна на оружие и заклинания: подписи двух списков не
+ * должны расходиться.
+ *
+ * @param parts - части урона/лечения
+ * @returns типы, типы на выбор и признак лечения
+ */
+export function collectDamagePartKinds(
+  parts: readonly DamagePart[],
+): DamagePartKinds {
+  const infos = parts.map((part) => describeDamagePart(part));
+
+  return {
+    typeKeys: [...new Set(infos.flatMap((info) => info.types))],
+    typeChoices: uniqueDamageTypeChoices(
+      infos.flatMap((info) => info.typeChoices),
+    ),
+    hasHealing: infos.some((info) => info.isHealing),
+  };
+}
+
+/**
+ * Все типы урона, которыми может ударить набор частей: и постоянные, и
+ * варианты типа на выбор. Для отбора списка: «Цветной шарик» с выбором кислоты
+ * или холода находится и по кислоте, и по холоду.
+ *
+ * @param parts - части урона/лечения
+ * @returns ключи типов без повторов, в порядке частей
+ */
+export function listDamagePartTypeKeys(parts: readonly DamagePart[]): string[] {
+  const kinds = collectDamagePartKinds(parts);
+
+  return [
+    ...new Set([
+      ...kinds.typeKeys,
+      ...kinds.typeChoices.flatMap((choice) => choice.options),
+    ]),
+  ];
+}
+
+/**
+ * Все типы урона заклинания, включая варианты типа на выбор, — для отбора
+ * книги по типу урона.
+ *
+ * @param spell - заклинание
+ * @returns ключи типов без повторов
+ */
+export function listSpellDamageTypeKeys(spell: Spell): string[] {
+  return listDamagePartTypeKeys(getSpellDamageParts(spell));
 }
 
 /** Показ набора урона: целиком и разложенный для плитки строки листа */
@@ -2564,6 +2674,29 @@ export function pickCantripTierParts(
     .sort((first, second) => second.level - first.level)[0];
 
   return active ? active.parts : null;
+}
+
+/**
+ * Части урона заклинания, которые реально бросаются у заклинателя данного
+ * уровня: у заговора — части действующей ступени (они целиком заменяют
+ * базовые), иначе — базовые `spell.damageParts`.
+ *
+ * Общая для каста и показа в листе: строка заговора должна показывать те же
+ * кости, что катит бросок («2к8» с 5-го уровня, а не базовые «1к8»).
+ *
+ * @param spell - заклинание
+ * @param casterLevel - суммарный уровень заклинателя
+ * @returns части урона/лечения (может быть пустым)
+ */
+export function getEffectiveSpellDamageParts(
+  spell: Spell,
+  casterLevel: number,
+): DamagePart[] {
+  if (spell.level !== 0) {
+    return getSpellDamageParts(spell);
+  }
+
+  return pickCantripTierParts(spell, casterLevel) ?? getSpellDamageParts(spell);
 }
 
 /**

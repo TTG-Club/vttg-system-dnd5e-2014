@@ -3,8 +3,12 @@
 
   import { computed } from 'vue';
 
-  import { formatItemCost } from '@vtt/shared';
-  import { EQUIPMENT_CATEGORY_ICONS } from '@vtt/shared/system/dnd.js';
+  import { ItemImage } from '@/shared_ui/components';
+  import { useItemImageUrl } from '@/shared_ui/composables';
+  import {
+    EQUIPMENT_CATEGORY_ICONS,
+    formatItemCost,
+  } from '@vtt/shared/system/dnd.js';
 
   import { useContextMenu } from '../../composables/useContextMenu';
   import { useListRowClass } from '../../composables/useListRowClass';
@@ -127,6 +131,16 @@
     event.dataTransfer.effectAllowed = 'copy';
     event.dataTransfer.setData(GAME_ITEM_MIME, JSON.stringify(item));
   }
+
+  const { getItemImageUrl } = useItemImageUrl();
+
+  /** Полный адрес своей картинки; нет её — в строке значок */
+  const imageUrl = computed(() => getItemImageUrl(props.item));
+
+  /** Значок строки списка; список может его выключить */
+  const rowIcon = computed(() =>
+    (props.showIcon ?? true) ? equipmentIcon.value : undefined,
+  );
 </script>
 
 <template>
@@ -140,13 +154,9 @@
   >
     <!-- Строка списка: значок, название с английским и источник справа -->
     <template v-if="flat">
-      <UIcon
-        v-if="showIcon ?? true"
-        :name="equipmentIcon"
-        class="h-4 w-4 shrink-0 text-muted"
-      />
-
       <EntityRowBody
+        :icon="rowIcon"
+        :image-url="imageUrl"
         :name="item.name"
         :name-en="item.nameEn"
         :source-key="item.sourceKey"
@@ -156,10 +166,11 @@
 
     <!-- Строка листа персонажа: показатели важнее книги, из которой запись -->
     <template v-else>
-      <!-- Иконка доспеха -->
-      <UIcon
+      <!-- Своя картинка либо значок доспеха -->
+      <ItemImage
         v-if="showIcon ?? true"
-        :name="equipmentIcon"
+        :image="item.image"
+        :icon="equipmentIcon"
         class="h-4 w-4 shrink-0 text-muted"
       />
 

@@ -9,12 +9,13 @@
  * касания — с разрешения ведущего), тем же разбором, что и у заклинаний.
  */
 
-import type { MeasurementTemplate, SkillType } from '@vtt/shared';
+import type { MeasurementTemplate } from '@vtt/shared';
 import type {
   CreatureAction,
   DnDGameItem,
   DnDSceneEntity,
   EffectActivationCost,
+  SkillType,
   Spell,
 } from '@vtt/shared/system/dnd.js';
 
@@ -49,6 +50,11 @@ import { EFFECT_USE_LABELS } from '../ui/effect/constants';
 import { refuseAction } from './actionRefusal';
 import { recordEntityActionSpend, warnActionCostBlocked } from './actionSpend';
 import { placeAreaTemplate } from './areaTemplateTargets';
+import {
+  buildAmmunitionPool,
+  consumeBagAmmunition,
+  findAmmunitionBag,
+} from './carriedAmmunition';
 import { runWithDamageTypeChoices } from './damageTypeChoice';
 import { runWithSourcePay } from './effectPayChoice';
 import {
@@ -58,7 +64,7 @@ import {
 } from './effectToggle';
 import { chooseUseTarget } from './effectUseTargetChoice';
 import { runWithEffectVariants } from './effectVariantChoice';
-import { changeEntitySheet } from './entitySheetWrite';
+import { changeEntityEquipment, changeEntitySheet } from './entitySheetWrite';
 import { refuseWhilePaused } from './pauseLock';
 import { refuseWhileSheetEditing } from './sheetEditLock';
 import { openSkillCheckModal } from './skillCheckRoll';
@@ -468,7 +474,8 @@ export function prepareAmmunitionShot(
     return null;
   }
 
-  const equipment = entity.equipment ?? [];
+  // Стрелы в колчане — тоже боеприпасы: запас вместе с мешками
+  const equipment = buildAmmunitionPool(entity.id, entity.equipment ?? []);
 
   if (!tracksWeaponAmmunition(equipment, weapon)) {
     return { weapon };
@@ -486,26 +493,9 @@ export function prepareAmmunitionShot(
 }
 
 /**
- * Меняет инвентарь актуальной сущности мира — для путей без листа (панель
- * быстрого доступа).
- *
- * @param entityId - владелец
- * @param change - новый инвентарь по текущему
- */
-function updateEntityEquipment(
-  entityId: string,
-  change: (equipment: readonly DnDGameItem[]) => DnDGameItem[],
-): void {
-  // Новый объект: живую запись стора меняет только ответ сервера
-  changeEntitySheet(entityId, (entity) => ({
-    ...entity,
-    equipment: change(entity.equipment ?? []),
-  }));
-}
-
-/**
  * Тратит боеприпас выстрела у актуальной сущности мира — у вкладки снаряжения
- * и горячей панели одинаково (`createWeaponAttackPort`).
+ * и горячей панели одинаково (`createWeaponAttackPort`). Боеприпас из мешка
+ * (стрела в колчане) списывает ядро: в листе его нет.
  *
  * @param entityId - стрелок
  * @param ammunitionId - боеприпас
@@ -514,7 +504,19 @@ export function spendShotAmmunition(
   entityId: string,
   ammunitionId: string,
 ): void {
-  updateEntityEquipment(entityId, (equipment) =>
+  const shooter = useWorldEntities().findCurrentDndEntity(entityId);
+
+  const bag = shooter
+    ? findAmmunitionBag(shooter.id, shooter.equipment ?? [], ammunitionId)
+    : undefined;
+
+  if (bag) {
+    void consumeBagAmmunition(bag.id, ammunitionId);
+
+    return;
+  }
+
+  changeEntityEquipment(entityId, (equipment) =>
     spendAmmunition(equipment, ammunitionId),
   );
 }
@@ -613,7 +615,7 @@ export function applyEntityItemUse(entityId: string, itemId: string): void {
     entity,
     resolveEntityStats(entity).spellSaveDC,
     () =>
-      updateEntityEquipment(entityId, (equipment) =>
+      changeEntityEquipment(entityId, (equipment) =>
         spendItemUse(equipment, itemId),
       ),
     buildItemUseSpend(itemId, resolveEffectUseCost(item.activeEffects)),

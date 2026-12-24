@@ -15,8 +15,6 @@
  * @module system/dnd/effectEscape
  */
 
-import type { SkillType } from '@vtt/shared';
-
 import type {
   ActiveEffect,
   EffectEscape,
@@ -29,6 +27,8 @@ import type {
 import type { AttackRollMode } from './attackUtils.js';
 import type { DnDSceneEntity } from './dndEntities.js';
 import type { EffectActionCost } from './effectTriggerTypes.js';
+import type { SkillType } from './types.js';
+import type { WorldDistanceMeasure } from './worldDistance.js';
 
 import {
   formatActionCostBlock,
@@ -40,6 +40,7 @@ import {
   SOURCE_SAVE_DC,
 } from './activeEffectTypes.js';
 import { combineRollMode } from './attackUtils.js';
+import { GRAPPLED_CONDITION_KEY } from './conditionKeys.js';
 import { buildConditionActiveEffect } from './conditionTemplates.js';
 import { SKILLS_LABELS } from './consts.js';
 import { resolveSaveDc } from './effectSaveDcOwner.js';
@@ -47,6 +48,7 @@ import {
   actionCostTakesFeet,
   DEFAULT_EFFECT_MOVE_COST_FEET,
 } from './effectTriggerTypes.js';
+import { formatRulesFeetInWorld } from './worldDistance.js';
 
 /** Подпись кнопки «вырваться», пока автор не назвал свою */
 export const DEFAULT_ESCAPE_LABEL = 'Вырваться';
@@ -75,9 +77,6 @@ export const EFFECT_ESCAPE_ROLL_MODE_LABELS: Record<
   advantage: 'С преимуществом',
   disadvantage: 'С помехой',
 };
-
-/** Состояние захвата: к нему относятся флаги «вырваться из захвата» */
-const GRAPPLED_CONDITION_KEY = 'grappled';
 
 /** Флаги вырывающегося: любая проверка «вырваться» и только из захвата */
 const ESCAPER_ROLL_FLAGS: Record<
@@ -378,11 +377,14 @@ export function buildEscapeAftermath(
  *
  * @param effect - эффект
  * @param actor - кто действует, если известен
+ * @param inCombat - участвует ли он в идущем бою: вне боя траты хода не
+ *   считаются
  * @returns причина либо `null`, если кнопка действует
  */
 export function describeEscapeUnavailable(
   effect: ActiveEffect,
   actor?: DnDSceneEntity,
+  inCombat = true,
 ): string | null {
   const { escape } = effect;
 
@@ -396,7 +398,9 @@ export function describeEscapeUnavailable(
       : 'Сл источника неизвестна — проверка не против чего бросать';
   }
 
-  const block = actor ? resolveActionCostBlock(actor, escape.cost) : null;
+  const block = actor
+    ? resolveActionCostBlock(actor, escape.cost, [], inCombat)
+    : null;
 
   return block ? formatActionCostBlock(block) : null;
 }
@@ -473,11 +477,13 @@ export function describeEscapeChecks(
  *
  * @param cost - цена; нет — без затрат
  * @param moveCostFeet - сколько футов стоит цена `move`
+ * @param measure - система мер мира: футы хода в её единице; нет — футы
  * @returns подпись цены
  */
 export function formatEffectActionCost(
   cost: EffectActionCost | undefined,
   moveCostFeet?: number,
+  measure?: WorldDistanceMeasure,
 ): string {
   if (!cost) {
     return EFFECT_ACTION_COST_LABELS.free;
@@ -489,7 +495,7 @@ export function formatEffectActionCost(
 
   const feet = moveCostFeet ?? DEFAULT_EFFECT_MOVE_COST_FEET;
 
-  return `${EFFECT_ACTION_COST_LABELS.move} ${feet} фт`;
+  return `${EFFECT_ACTION_COST_LABELS.move} ${formatRulesFeetInWorld(feet, measure)}`;
 }
 
 /**

@@ -1,4 +1,6 @@
 <script setup lang="ts">
+  import type { ProficiencyBaseType } from './utils/proficiencySelection';
+
   import { computed, ref, watch } from 'vue';
 
   import UDraggableModal from '@/shared_ui/components/UDraggableModal.vue';
@@ -6,6 +8,13 @@
 
   import { useSystemDataStore } from '../../stores/systemDataStore';
   import { MODAL_BUTTON_LABELS, PROFICIENCY_MODAL_LABELS } from './constants';
+  import {
+    filterKnownProficiencyKeys,
+    isProficiencyCategorySelected,
+    isProficiencyItemSelected,
+    toggleProficiencyCategory,
+    toggleProficiencyItem,
+  } from './utils/proficiencySelection';
 
   interface Props {
     open: boolean;
@@ -34,13 +43,13 @@
     () => props.open,
     (opened) => {
       if (opened) {
-        // Отсеиваем устаревшие ключи (русские названия из старого формата)
-        const validKeys = new Set(
-          systemDataStore.weaponBaseTypes.map((bt) => bt.key),
-        );
-
+        // Устаревшие русские названия отсеиваем, а категории из даров сохраняем
         localWeapons.value = new Set(
-          props.selectedWeapons.filter((key) => validKeys.has(key)),
+          filterKnownProficiencyKeys(
+            props.selectedWeapons,
+            systemDataStore.weaponBaseTypes,
+            systemDataStore.weaponCategories.map((category) => category.key),
+          ),
         );
       }
     },
@@ -48,67 +57,68 @@
 
   /** Простое оружие */
   const simpleWeapons = computed(() =>
-    systemDataStore.weaponBaseTypes.filter((bt) => bt.category === 'simple'),
+    systemDataStore.weaponBaseTypes.filter(
+      (baseType) => baseType.category === 'simple',
+    ),
   );
 
   /** Воинское оружие */
   const martialWeapons = computed(() =>
-    systemDataStore.weaponBaseTypes.filter((bt) => bt.category === 'martial'),
+    systemDataStore.weaponBaseTypes.filter(
+      (baseType) => baseType.category === 'martial',
+    ),
   );
 
   /**
-   * Переключает владение конкретным оружием
-   * @param key - ключ оружия
+   * Проверяет владение оружием с учётом владения всей его категорией.
+   *
+   * @param weapon - базовый тип оружия
    */
-  function toggleWeapon(key: string): void {
-    const set = new Set(localWeapons.value);
-
-    if (set.has(key)) {
-      set.delete(key);
-    } else {
-      set.add(key);
-    }
-
-    localWeapons.value = set;
+  function isWeaponSelected(weapon: ProficiencyBaseType): boolean {
+    return isProficiencyItemSelected(localWeapons.value, weapon);
   }
 
   /**
-   * Переключает «{{ PROFICIENCY_MODAL_LABELS.weaponsAllSimple }}» / «{{ PROFICIENCY_MODAL_LABELS.weaponsAllMartial }}»
-   * @param category - 'simple' | 'martial'
+   * Переключает владение конкретным оружием.
+   *
+   * @param weapon - базовый тип оружия
+   */
+  function toggleWeapon(weapon: ProficiencyBaseType): void {
+    localWeapons.value = toggleProficiencyItem(
+      localWeapons.value,
+      weapon,
+      systemDataStore.weaponBaseTypes.filter(
+        (baseType) => baseType.category === weapon.category,
+      ),
+    );
+  }
+
+  /**
+   * Переключает «Все простые» / «Все воинские».
+   *
+   * @param category - категория оружия
    */
   function toggleAllCategory(category: 'simple' | 'martial'): void {
     const weapons =
       category === 'simple' ? simpleWeapons.value : martialWeapons.value;
 
-    const allKeys = weapons.map((weapon) => weapon.key);
-    const set = new Set(localWeapons.value);
-    const allSelected = allKeys.every((key) => set.has(key));
-
-    if (allSelected) {
-      // Убрать все
-      for (const key of allKeys) {
-        set.delete(key);
-      }
-
-      localWeapons.value = set;
-    } else {
-      // Добавить все
-      for (const key of allKeys) {
-        set.add(key);
-      }
-
-      localWeapons.value = set;
-    }
+    localWeapons.value = toggleProficiencyCategory(
+      localWeapons.value,
+      category,
+      weapons,
+    );
   }
 
   /**
-   * Проверяет, выбраны ли все оружия категории
+   * Проверяет, выбраны ли все оружия категории явно либо её ключом.
+   *
+   * @param category - категория оружия
    */
   function isAllCategorySelected(category: 'simple' | 'martial'): boolean {
     const weapons =
       category === 'simple' ? simpleWeapons.value : martialWeapons.value;
 
-    return weapons.every((weapon) => localWeapons.value.has(weapon.key));
+    return isProficiencyCategorySelected(localWeapons.value, category, weapons);
   }
 
   /**
@@ -185,8 +195,8 @@
               </span>
 
               <UCheckbox
-                :model-value="localWeapons.has(weapon.key)"
-                @update:model-value="toggleWeapon(weapon.key)"
+                :model-value="isWeaponSelected(weapon)"
+                @update:model-value="toggleWeapon(weapon)"
               />
             </div>
           </div>
@@ -240,8 +250,8 @@
               </span>
 
               <UCheckbox
-                :model-value="localWeapons.has(weapon.key)"
-                @update:model-value="toggleWeapon(weapon.key)"
+                :model-value="isWeaponSelected(weapon)"
+                @update:model-value="toggleWeapon(weapon)"
               />
             </div>
           </div>

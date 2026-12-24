@@ -6,8 +6,8 @@
    * взять черту из компендиума: по правилам 2024 года повышение характеристик
    * — тоже черта, и пул выбора задаёт само умение класса.
    */
-  import type { AbilityType } from '@vtt/shared';
   import type {
+    AbilityType,
     DnDAbilityScores,
     DnDActor,
     FeatChoice,
@@ -21,6 +21,12 @@
   } from './useClassWizard';
 
   import { computed } from 'vue';
+
+  import {
+    ABILITY_SCORE_INCREASE_LIMIT,
+    DEFAULT_ABILITY_SCORE,
+    MAX_ABILITY_INCREASE_PER_SCORE,
+  } from '@vtt/shared/system/dnd.js';
 
   import { CLASS_WIZARD_LABELS, WIZARD_ASI_LABELS } from '../../constants';
   import FeatChoicesFields from '../../feat/FeatChoicesFields.vue';
@@ -44,6 +50,11 @@
     proficiencyBonus: number;
     /** Заклинания каталога — пул выбора заклинания */
     spells?: ReadonlyArray<Spell>;
+    /**
+     * Наибольший круг ячеек на получаемом уровне — граница выбора «не выше
+     * доступных ячеек»: лист этот уровень ещё не получил.
+     */
+    maxSpellSlotLevel?: number;
   }>();
 
   const emit = defineEmits<{
@@ -86,6 +97,24 @@
   /** Остаток очков для распределения */
   const pointsRemaining = computed(() => 2 - totalSpent.value);
 
+  /**
+   * Погашен ли «+» у характеристики: очков не осталось, прибавка уже
+   * наибольшая или итог поднялся бы выше предела повышения.
+   *
+   * @param ability - характеристика
+   * @returns `true`, если повышать дальше нельзя
+   */
+  function isIncrementBlocked(ability: AbilityType): boolean {
+    const increment = props.asiState.abilityIncreases[ability] ?? 0;
+    const score = props.currentAbilities[ability] ?? DEFAULT_ABILITY_SCORE;
+
+    return (
+      pointsRemaining.value <= 0
+      || increment >= MAX_ABILITY_INCREASE_PER_SCORE
+      || score + increment >= ABILITY_SCORE_INCREASE_LIMIT
+    );
+  }
+
   /** Переключает режим ASI/Feat */
   function setMode(mode: 'asi' | 'feat') {
     emit('update:asiState', {
@@ -98,18 +127,20 @@
 
   /** Увеличивает значение характеристики на 1 (максимум +2 на одну, до 20 итого) */
   function incrementAbility(ability: AbilityType) {
-    const currentScore = props.currentAbilities[ability] ?? 10;
+    const currentScore =
+      props.currentAbilities[ability] ?? DEFAULT_ABILITY_SCORE;
+
     const currentIncrement = props.asiState.abilityIncreases[ability] ?? 0;
 
     if (pointsRemaining.value <= 0) {
       return;
     }
 
-    if (currentIncrement >= 2) {
+    if (currentIncrement >= MAX_ABILITY_INCREASE_PER_SCORE) {
       return;
     }
 
-    if (currentScore + currentIncrement + 1 > 20) {
+    if (currentScore + currentIncrement + 1 > ABILITY_SCORE_INCREASE_LIMIT) {
       return;
     }
 
@@ -264,13 +295,7 @@
               color="neutral"
               variant="soft"
               icon="tabler:plus"
-              :disabled="
-                pointsRemaining <= 0
-                || (asiState.abilityIncreases[ability] ?? 0) >= 2
-                || (currentAbilities[ability] ?? 10)
-                  + (asiState.abilityIncreases[ability] ?? 0)
-                  >= 20
-              "
+              :disabled="isIncrementBlocked(ability)"
               @click.left.exact.prevent="incrementAbility(ability)"
             />
           </div>
@@ -313,6 +338,7 @@
           :actor="actor"
           :proficiency-bonus="proficiencyBonus"
           :spells="spells"
+          :max-spell-slot-level="maxSpellSlotLevel"
           @update:model-value="updateFeatOwnAnswers"
         />
       </div>

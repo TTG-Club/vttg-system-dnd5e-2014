@@ -12,9 +12,7 @@
  * @module system/dnd/proficiencyBonus
  */
 
-import type { AbilityType } from '@vtt/shared';
-
-import type { DnDProficiencySettings } from './types.js';
+import type { AbilityType, DnDProficiencySettings } from './types.js';
 
 import { isRecord } from '@vtt/shared';
 
@@ -22,6 +20,7 @@ import {
   getCustomBonusesValue,
   parseCustomBonuses,
   toStoredCustomBonus,
+  withCustomBonusScope,
 } from './customBonuses.js';
 
 /**
@@ -94,7 +93,10 @@ export function getProficiencyBonusBreakdown(
   // Бонусу к самому мастерству источником «мастерство» служит основа, а не
   // итог: иначе расчёт ссылался бы сам на себя и никогда не сходился
   const bonus = getCustomBonusesValue(
-    { abilityMods: params.abilityMods, proficiencyBonus: base },
+    withCustomBonusScope(
+      { abilityMods: params.abilityMods, proficiencyBonus: base },
+      'proficiency',
+    ),
     params.settings?.bonuses ?? [],
   );
 

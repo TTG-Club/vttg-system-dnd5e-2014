@@ -17,16 +17,22 @@
  * @module system/dnd/featGrantsSummary
  */
 
-import type { Feature } from '@vtt/shared';
-
 import type { BackgroundDefinition } from './backgroundTypes.js';
 import type { CounterRecovery } from './classTypes.js';
-import type { DnDGameItem } from './dndEntities.js';
+import type { DnDGameItem, Feature } from './dndEntities.js';
 import type { FeatCounterDefinition, FeatData } from './featTypes.js';
+import type { GrantedSpellRef } from './speciesTypes.js';
+import type { WorldDistanceMeasure } from './worldDistance.js';
 
 import { SENSE_LABELS } from './actorSenses.js';
 import { getConditionEntry } from './conditionTemplates.js';
-import { ABILITY_LABELS, isAbilityType, SKILLS_LABELS } from './consts.js';
+import {
+  ABILITY_LABELS,
+  FEET_UNIT_LABEL,
+  getLanguageLabel,
+  isAbilityType,
+  SKILLS_LABELS,
+} from './consts.js';
 import {
   DAMAGE_DEFENSE_KIND_LABELS,
   DAMAGE_TYPE_LABELS,
@@ -37,6 +43,8 @@ import {
   isFeatClassFeatureRequirement,
 } from './featPrerequisites.js';
 import { toolProficiencyLabel } from './toolProficiency.js';
+import { weaponPropertyProficiencyLabel } from './weaponProficiency.js';
+import { formatRulesFeetInWorld } from './worldDistance.js';
 
 /** Подписи владения доспехами (нет в shared — компактно дублируем). */
 const ARMOR_LABELS: Record<string, string> = {
@@ -138,7 +146,12 @@ function proficiencyLine(featData: FeatData): string | null {
   if (featData.weaponProficiencies?.length) {
     parts.push(
       featData.weaponProficiencies
-        .map((weapon) => WEAPON_LABELS[weapon] ?? weapon)
+        .map(
+          (weapon) =>
+            WEAPON_LABELS[weapon]
+            ?? weaponPropertyProficiencyLabel(weapon)?.toLocaleLowerCase()
+            ?? weapon,
+        )
         .join(', '),
     );
   }
@@ -306,8 +319,18 @@ function counterMinimumLine(min: number | undefined): string {
  * Строка постоянных модификаторов листа (хиты, скорости, КД, инициатива).
  * Прибавка к хитам показана формулой источника, а не итогом: итог зависит от
  * уровня взятия, а сводка описывает саму черту, а не конкретное применение.
+ *
+ * @param featData - данные черты
+ * @param measure - система мер мира: скорости и чувства в её единице
+ * @returns строка сводки либо `null`, если модификаторов нет
  */
-function modifiersLine(featData: FeatData): string | null {
+function modifiersLine(
+  featData: FeatData,
+  measure: WorldDistanceMeasure | undefined,
+): string | null {
+  const feet = (value: number): string =>
+    formatRulesFeetInWorld(value, measure, FEET_UNIT_LABEL);
+
   const modifiers = featData.modifiers;
 
   if (!modifiers) {
@@ -343,7 +366,7 @@ function modifiersLine(featData: FeatData): string | null {
 
   if (speed) {
     if (speed.walkBonus) {
-      parts.push(`скорость +${speed.walkBonus} фт.`);
+      parts.push(`скорость +${feet(speed.walkBonus)}`);
     }
 
     const movementLabels: Array<
@@ -356,7 +379,7 @@ function modifiersLine(featData: FeatData): string | null {
 
     for (const [value, equalsWalk, label] of movementLabels) {
       if (value) {
-        parts.push(`${label} ${value} фт.`);
+        parts.push(`${label} ${feet(value)}`);
       } else if (equalsWalk) {
         parts.push(`${label} как скорость ходьбы`);
       }
@@ -370,13 +393,13 @@ function modifiersLine(featData: FeatData): string | null {
   for (const sense of modifiers.senses ?? []) {
     if (sense.range > 0) {
       parts.push(
-        `${SENSE_LABELS[sense.type].toLowerCase()} ${sense.range} фт.`,
+        `${SENSE_LABELS[sense.type].toLowerCase()} ${feet(sense.range)}`,
       );
     }
   }
 
   if (modifiers.telepathyRange) {
-    parts.push(`телепатия ${modifiers.telepathyRange} фт.`);
+    parts.push(`телепатия ${feet(modifiers.telepathyRange)}`);
   }
 
   if (modifiers.initiativeProficiencyBonus) {
@@ -544,14 +567,39 @@ function classSpellsLine(featData: FeatData): string | null {
 }
 
 /**
+ * Подпись выданного заклинания в сводке: имя и условия открытия — уровень
+ * персонажа и ячейка круга самого заклинания.
+ *
+ * @param spell - ссылка на выдаваемое заклинание
+ */
+function grantedSpellLabel(spell: GrantedSpellRef): string {
+  const details: string[] = [];
+
+  if (spell.requiredLevel && spell.requiredLevel > 1) {
+    details.push(fromLevelLabel(spell.requiredLevel));
+  }
+
+  if (spell.fromSlots) {
+    // Круга в ссылке нет — только имя, — поэтому без числа
+    details.push('при ячейке его круга');
+  }
+
+  return details.length > 0
+    ? `${spell.name} (${details.join(', ')})`
+    : spell.name;
+}
+
+/**
  * Собирает читаемую сводку даров записи — тот текст, который карточка
  * показывает под описанием.
  *
  * @param feat - черта, особенность или предыстория
+ * @param measure - система мер мира: расстояния в её единице; нет — футы
  * @returns сводка в Markdown; пустая строка, когда механики у записи нет
  */
 export function buildFeatGrantsSummary(
   feat: Feature | DnDGameItem | BackgroundDefinition,
+  measure?: WorldDistanceMeasure,
 ): string {
   // `featData` есть у GameItem-черты и у применённой черты на акторе (несётся
   // через AppliedFeatFeature). У обычной особенности (Feature) его нет — сводка
@@ -564,11 +612,7 @@ export function buildFeatGrantsSummary(
   if (featData?.grantedSpells?.length) {
     lines.push(
       `- **Заклинания:** ${featData.grantedSpells
-        .map((spell) =>
-          spell.requiredLevel && spell.requiredLevel > 1
-            ? `${spell.name} (${fromLevelLabel(spell.requiredLevel)})`
-            : spell.name,
-        )
+        .map(grantedSpellLabel)
         .join(', ')}`,
     );
   }
@@ -599,7 +643,9 @@ export function buildFeatGrantsSummary(
     }
 
     if (featData.languages?.length) {
-      lines.push(`- **Языки:** ${featData.languages.join(', ')}`);
+      lines.push(
+        `- **Языки:** ${featData.languages.map(getLanguageLabel).join(', ')}`,
+      );
     }
 
     const defenses = defenseLine(featData);
@@ -609,10 +655,12 @@ export function buildFeatGrantsSummary(
     }
 
     if (featData.darkvision && featData.darkvision > 0) {
-      lines.push(`- **Чувства:** тёмное зрение ${featData.darkvision} фт.`);
+      lines.push(
+        `- **Чувства:** тёмное зрение ${formatRulesFeetInWorld(featData.darkvision, measure, FEET_UNIT_LABEL)}`,
+      );
     }
 
-    const modifiers = modifiersLine(featData);
+    const modifiers = modifiersLine(featData, measure);
 
     if (modifiers) {
       lines.push(modifiers);

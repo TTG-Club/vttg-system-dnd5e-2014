@@ -15,6 +15,7 @@ import {
   isDndSceneEntity,
 } from '@vtt/shared/system/dnd.js';
 
+import { resolveCombatRound } from './encounterTurn';
 import { collectDefenderRollFormulas } from './incomingAttack';
 import { findAlliesAdjacentToTarget } from './targetAllyAdjacent';
 import { useBonusDamageParts } from './useBonusDamageParts';
@@ -57,11 +58,14 @@ function withAdjacentAllies(
  * @param getEntity - текущая сущность, выполняющая бросок
  * @param targetKeys - ключ бонуса атаки, спасброска или проверки; у спасброска
  *   концентрации их два
+ * @param weaponContext - оружие броска атаки (предмет, свойства, безоружный
+ *   удар) — для условий о нём; нет — бросок не оружием
  * @returns сборщик формул по фактическому режиму броска
  */
 export function buildRollBonusEvaluator(
   getEntity: () => DnDSceneEntity | null | undefined,
   targetKeys: EffectTargetKey | readonly EffectTargetKey[],
+  weaponContext: Partial<RollContext> = {},
 ): RollBonusEvaluator {
   const keys = typeof targetKeys === 'string' ? [targetKeys] : targetKeys;
   const attackType = getAttackFlagCategoryOfKeys(keys);
@@ -76,12 +80,14 @@ export function buildRollBonusEvaluator(
     }
 
     const rollContext = {
+      ...weaponContext,
       ...context,
       // Явно переданная неизвестная цель не заменяется отдельно выбранным токеном.
       target:
         'target' in context
           ? withAdjacentAllies(context.target, entity.id)
           : buildTargetHpContext(undefined, entity.id),
+      combatRound: resolveCombatRound(),
       self: buildCarrierContext(entity),
     };
 

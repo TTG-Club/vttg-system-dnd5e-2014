@@ -2,11 +2,11 @@
  * Подписи списка «Срабатывания» окна эффекта.
  */
 
-import type { DamageType } from '@vtt/shared';
 import type {
   ConditionRef,
   CreatureCategory,
   CreatureSize,
+  DamageType,
   EffectCastOwner,
   EffectNotifyTarget,
   EffectRestoreKind,
@@ -51,14 +51,56 @@ export const EFFECT_TRIGGERS_STEP_LABELS = {
     'Что эффект делает сам по ходу боя: урон каждый ход, повторный спасбросок, '
     + 'снятие после атаки или своё — «когда → спасбросок → что сделать → сколько '
     + 'раз».',
-  empty: 'Срабатываний нет.',
+  empty: 'Событий нет. Добавьте готовое ниже.',
   addTitle: 'Добавить',
+  /** Фраза строки, о которой сводке сказать нечего и события которой нет в списке */
+  rowFallback: 'Срабатывание',
   chargesToggle: 'Заряды',
+  chargesMax: 'Сколько зарядов',
   chargesToggleHint:
     'Сколько раз срабатывания эффекта сработают всего. Каждое сработавшее '
     + 'тратит заряд; зарядов не осталось — эффект молчит. Считаются только у '
     + 'эффекта, который лежит на существе: у ауры и зоны своего экземпляра нет.',
   chargesEndsWhenEmpty: 'Последний заряд снимает эффект',
+} as const;
+
+/** Поворот стрелки у раскрытой строки события: вниз вместо «вправо» */
+export const EFFECT_TRIGGER_ROW_EXPANDED_CLASS = 'rotate-90';
+
+/** Заголовки разделов раскрытой строки события */
+export const EFFECT_TRIGGER_SECTION_LABELS = {
+  when: 'Когда и кому',
+  limits: 'Шанс, предел и цена',
+} as const;
+
+/** Значки разделов раскрытой строки события */
+export const EFFECT_TRIGGER_SECTION_ICONS = {
+  when: 'tabler:clock-bolt',
+  save: 'tabler:shield-half',
+  actions: 'tabler:wand',
+  limits: 'tabler:adjustments-horizontal',
+} as const;
+
+/** Подписи раздела «Варианты на выбор» строки срабатывания */
+export const EFFECT_TRIGGER_VARIANT_LABELS = {
+  title: 'Варианты на выбор',
+  icon: 'tabler:arrows-split-2',
+  hint: 'Владельцу уйдёт один вопрос «Какой вариант применить?» с пунктом «Не применять». Спасбросок, действия, цена и своё условие — у каждого варианта; событие, получатель, общее условие и предел — общие.',
+  empty:
+    'Вариантов нет: срабатывание выполняет свои действия. Добавьте варианты, если владелец выбирает ОДИН из эффектов.',
+  add: 'Добавить вариант',
+  label: 'Подпись',
+  edit: 'Настроить',
+  editing: 'Настраивается',
+  moveUp: 'Выше',
+  moveDown: 'Ниже',
+  remove: 'Убрать вариант',
+  condition: 'Условие варианта',
+  conditionEmpty: 'вариант предлагается всегда',
+  ownFieldsHint:
+    'Спасбросок, действия и цена ниже — выбранного варианта: у срабатывания с вариантами своих нет.',
+  titleJoiner: ' — ',
+  payHint: 'Цена варианта',
 } as const;
 
 /** Подписи строки срабатывания */
@@ -109,9 +151,23 @@ export const EFFECT_TRIGGER_ROW_LABELS = {
   autoOutcomeEmpty: 'Без условия — спасбросок бросается как обычно.',
   moveKind: 'Как двигать',
   moveDistance: 'Футов',
-  moveUpTo: 'До стольких футов — выбирает применивший',
-  moveUpToHint:
-    '«Переместить на расстояние до 10 футов»: применившего спросят, на сколько, с шагом в клетку и вариантом «не двигать». Где спросить некого — на все футы.',
+  moveUpTo: 'Не дальше этого — выбирает применивший',
+  /**
+   * Подсказка переключателя «Не дальше этого».
+   *
+   * @param upTo - пример предела подписью в единице мира: «10 футов» либо
+   *   «3 м»
+   * @param whole - «всё расстояние» в единице мира: «все футы»
+   * @returns текст подсказки
+   */
+  moveUpToHint: (upTo: string, whole: string): string =>
+    `«Переместить на расстояние до ${upTo}»: применившего спросят, на сколько, с шагом в клетку и вариантом «не двигать». Где спросить некого — на ${whole}.`,
+  /** Пример предела в подсказке «Не дальше этого»: подпись футов словом */
+  moveUpToHintFeetWord: 'футов',
+  /** «Всё расстояние» подсказки в мире футов */
+  moveUpToHintWholeFeet: 'все футы',
+  /** «Всё расстояние» подсказки в мире другой единицы */
+  moveUpToHintWholeWorld: 'всё расстояние',
   moveFrom: 'От кого',
   moveHint: 'Ядро ставит фишку; препятствия не учитываются',
   areaShiftKind: 'Куда',
@@ -176,6 +232,9 @@ export const EFFECT_TRIGGER_ROW_LABELS = {
   recurringSaveTiming: 'Когда',
   tagStack: 'Счётчик',
   tagStackHint: 'Повторная отметка прибавляет ступень, а не заменяет прежнюю',
+  tagFlags: 'Правила, пока отметка лежит',
+  tagFlagsHint:
+    'Особые правила на носителе отметки: «цель не может совершать провоцированные атаки до начала своего следующего хода». Снимаются вместе с отметкой.',
   maxHpAmount: 'На сколько',
   maxHpAmountPlaceholder: DEFAULT_MAX_HP_REDUCTION,
   maxHpAmountHint: '@damage — урон события; можно число или кости',
@@ -200,9 +259,11 @@ export const EFFECT_TRIGGER_EVENT_LABELS: Partial<
   healed: 'Когда носителя лечат',
   hpZero: 'Когда хиты носителя падают до 0',
   downedOther: 'Когда носитель сваливает цель',
+  damageDealt: 'Когда носитель наносит урон',
   allyHurt: 'Когда на глазах носителя ранят союзника',
   conditionLost: 'Когда с носителя снимается состояние',
   castEnd: 'Когда заклинание заканчивается',
+  spellCast: 'Когда носитель накладывает заклинание',
   moved: 'Когда носитель проходит путь',
   rest: 'После отдыха',
 };
@@ -342,6 +403,7 @@ export const EFFECT_TRIGGER_ACTION_LABELS: Record<
   notify: 'Сообщить человеку',
   nextStage: 'Следующая ступень',
   removeSelf: 'Снять эффект',
+  refreshDuration: 'Продлить срок',
 };
 
 /** Иконки видов действий */
@@ -369,6 +431,7 @@ export const EFFECT_TRIGGER_ACTION_ICONS: Record<
   notify: 'tabler:message-2',
   nextStage: 'tabler:stairs-up',
   removeSelf: 'tabler:circle-x',
+  refreshDuration: 'tabler:clock-plus',
 };
 
 /** Исход спасброска, при котором выполняется действие */
@@ -453,6 +516,7 @@ export const EFFECT_TRIGGER_CONDITION_KIND_LABELS: Record<
   otherCreatureType: 'Другая сторона — существо типа',
   otherCreatureTypeNot: 'Другая сторона — не существо типа',
   otherMarkedBySelf: 'Другая сторона помечена носителем',
+  otherGrappledBySelf: 'Другая сторона схвачена носителем',
   selfHpAtMost: 'У носителя хитов не больше',
   selfHpAtLeast: 'У носителя хитов не меньше',
   selfHpMaxAtMost: 'Максимум хитов носителя не больше',
@@ -484,6 +548,8 @@ export const EFFECT_TRIGGER_CONDITION_KIND_LABELS: Record<
   attackAbility: 'Атака считается характеристикой',
   attackLanded: 'Атака попала',
   attackMissed: 'Атака промахнулась',
+  attackSneakAttack: 'Атака нанесла урон Скрытой атакой',
+  attackFlurry: 'Удар из запаса (Шквал ударов)',
   combatRoundIs: 'Идёт раунд боя',
   combatRoundAtLeast: 'Раунд боя не раньше',
   movementOwn: 'Носитель шёл сам',
@@ -496,6 +562,8 @@ export const EFFECT_TRIGGER_CONDITION_KIND_LABELS: Record<
   selfInLight: 'Носитель на свету',
   otherInDarkness: 'Другая сторона в темноте',
   otherInLight: 'Другая сторона на свету',
+  spellVerbal: 'Заклинание с вербальным компонентом',
+  selfTurn: 'Идёт ход носителя (вне боя — всегда)',
 };
 
 /**
@@ -585,3 +653,10 @@ export const EFFECT_TRIGGER_MOVE_ORIGIN_LABELS: Record<
   source: 'От наложившего',
   subject: 'От носителя',
 };
+
+/**
+ * Часть условия, значение которой — расстояние в футах правил («наложивший
+ * в пределах»): поле показывает его в единице мира
+ */
+export const EFFECT_TRIGGER_DISTANCE_CONDITION_KIND: TriggerConditionKind =
+  'sourceWithin';

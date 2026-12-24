@@ -1,19 +1,16 @@
 <script setup lang="ts">
+  import type { BaseCreature, TypedWebSocketClient } from '@vtt/shared';
   import type {
     AbilityType,
-    BaseCreature,
-    ProficiencyLevel,
-    SkillType,
-    TypedWebSocketClient,
-  } from '@vtt/shared';
-  import type {
     AttackRollMode,
     DnDCreature,
     DnDCustomBonusContext,
     DnDSavingThrowSettings,
     DnDSkillSettings,
+    ProficiencyLevel,
     RestTriggerOptions,
     RestType,
+    SkillType,
     Spell,
   } from '@vtt/shared/system/dnd.js';
 
@@ -26,12 +23,18 @@
   import { computed, ref, toRef, useTemplateRef, watch } from 'vue';
 
   import { generateEntityId, requireSocket } from '@/core/entityUtils';
+  import {
+    buildItemDropAttributes,
+    hasDraggedGameItem,
+    ITEM_DROP_ENTITY_ATTRIBUTE,
+  } from '@/core/itemStorageDrag';
   import FieldsetLabel from '@/shared_ui/components/FieldsetLabel.vue';
   import ItemDescriptionRenderer from '@/shared_ui/components/ItemDescriptionRenderer.vue';
   import RichTextEditor from '@/shared_ui/components/RichTextEditor.vue';
   import UDraggableModal from '@/shared_ui/components/UDraggableModal.vue';
   import { useModalManager } from '@/shared_ui/composables/useModalManager';
   import { Z_INDEX } from '@/shared_ui/consts';
+  import { useItemStorageStore } from '@/stores/itemStorageStore';
   import { useWorldStore } from '@/stores/worldStore';
   import { generateId, isEntityOwner } from '@vtt/shared';
   import {
@@ -52,6 +55,7 @@
     getCustomBonusesValue,
     getCustomSkillValue,
     getEntityExhaustionLevel,
+    getLanguageLabel,
     getProficiencyContribution,
     getSkillCheckBonusKeys,
     getSkillSetting,
@@ -73,6 +77,7 @@
   } from '@vtt/shared/system/dnd.js';
 
   import { runRestWithTriggers } from '../../composables/restTriggerPrompt';
+  import { confirmRestWithGm } from '../../composables/restWorldTime';
   import { buildRollBonusEvaluator } from '../../composables/rollBonusEvaluator';
   import {
     refuseWhileSheetEditing,
@@ -85,12 +90,15 @@
     useItemTransfer,
   } from '../../composables/useItemTransfer';
   import { useResolvedStats } from '../../composables/useResolvedStats';
+  import { useSheetColumnWidths } from '../../composables/useSheetColumnWidths';
   import { useSheetLayout } from '../../composables/useSheetLayout';
   import { useSheetMinimize } from '../../composables/useSheetMinimize';
   import { useWorldSheetSync } from '../../composables/useWorldSheetSync';
+  import { useWorldDistance } from '../../composables/worldDistance';
   import { useSystemDataStore } from '../../stores/systemDataStore';
   import {
     ABILITY_CHECK_ROLL_LABELS,
+    CREATURE_SHEET_BACKGROUND_URL,
     CREATURE_SHEET_WIDE_MIN_WIDTH_REM,
     DICE_ROLL_DEFAULT_BUTTON,
     DRAG_OVER_RESET_DELAY_MS,
@@ -107,6 +115,7 @@
     SAVING_THROW_ABILITIES,
     SAVING_THROW_ROLL_LABELS,
     SAVING_THROW_SETTINGS_LABELS,
+    SHEET_BACKGROUND_IMAGE_CLASS,
     SHEET_BLOCK_VIEW_BORDER_CLASS,
     SHEET_FRAME_CLASSES,
     SHEET_MAIN_TAB_ID,
@@ -120,12 +129,14 @@
   import ExhaustionPanel from '../actor/ExhaustionPanel.vue';
   import LanguageProficiencyModal from '../actor/LanguageProficiencyModal.vue';
   import SavingThrowSettingsModal from '../actor/SavingThrowSettingsModal.vue';
+  import SheetColumnResizeHandles from '../actor/SheetColumnResizeHandles.vue';
   import SheetSettingsGear from '../actor/SheetSettingsGear.vue';
   import SheetTabs from '../actor/SheetTabs.vue';
   import SkillSettingsModal from '../actor/SkillSettingsModal.vue';
   import { formatSignedNumber } from '../actor/utils/formatSignedNumber';
   import { getSheetBlockClass } from '../actor/utils/sheetBlockClass';
   import {
+    CREATURE_SHEET_COLUMNS,
     CREATURE_SHEET_DEFAULT_TAB_ID,
     CREATURE_SHEET_LABELS,
     CREATURE_SHEET_LAYOUT_CLASSES,
@@ -184,6 +195,7 @@
   const props = defineProps<Props>();
 
   const worldStore = useWorldStore();
+  const itemStorageStore = useItemStorageStore();
 
   /**
    * Режим только просмотр (компендиум, без сокета). Черновик своего
@@ -204,6 +216,7 @@
   }>();
 
   const toast = useToast();
+  const { measure: worldMeasure, formatRulesFeet } = useWorldDistance();
   const { updateModalProps, openModal } = useModalManager();
 
   // Состояние
@@ -325,6 +338,27 @@
   const sheetFrameClass = computed(() =>
     isWide.value ? SHEET_FRAME_CLASSES.wide : SHEET_FRAME_CLASSES.compact,
   );
+
+  // Ширина сводки широкого листа: растёт вместе с окном, а ручкой справа от
+  // неё игрок выставляет свою — лист её запоминает
+  const sheetColumnsRef = useTemplateRef<HTMLElement>('sheetColumns');
+
+  const {
+    widths: columnWidths,
+    handleOffsets: columnHandleOffsets,
+    activeHandle: activeColumnHandle,
+    startResize: startColumnResize,
+    resetWidths: resetColumnWidths,
+  } = useSheetColumnWidths(sheetColumnsRef, CREATURE_SHEET_COLUMNS);
+
+  /** Ширина сводки; на узком листе сводка во вкладке и тянется во всю ширину */
+  const summaryColumnStyle = computed(() => {
+    const [summaryWidth] = columnWidths.value;
+
+    return isWide.value && summaryWidth !== undefined
+      ? { width: `${summaryWidth}px` }
+      : {};
+  });
 
   // Вкладки: «Основное» есть только у узкого листа — в ней живёт сводка
   const tabs = computed<SheetTabEntry[]>(() => {
@@ -667,7 +701,15 @@
 
   function handleSystemUpdate(updates: Partial<DnDCreature['system']>) {
     if (localCreature.value) {
+      const previousSize = localCreature.value.system.size;
+
       Object.assign(localCreature.value.system, updates);
+
+      // Размер сменили руками — выбор из размеров статблока этим сделан, и
+      // существо о нём больше не спрашивает
+      if (updates.size && updates.size !== previousSize) {
+        delete localCreature.value.system.sizeOptions;
+      }
 
       // Размер существа и масштаб его токена — одна величина. Без этой
       // синхронизации выбранный «Огромный» остаётся токеном 1×1 на сцене, а
@@ -695,9 +737,17 @@
 
   const isLanguagesOpen = ref(false);
 
-  function onLanguagesApply(selected: string[]) {
+  /** Ни языков, ни примечания к ним — блок показывает «пусто» */
+  const hasNoLanguages = computed(
+    () =>
+      !localCreature.value?.system.languages?.length
+      && !localCreature.value?.system.languagesNote,
+  );
+
+  function onLanguagesApply(selected: string[], note: string) {
     if (localCreature.value) {
       localCreature.value.system.languages = selected;
+      localCreature.value.system.languagesNote = note;
       isDirty.value = true;
       handleImmediateSave();
     }
@@ -1018,7 +1068,10 @@
       conditionImmunities:
         isEditing || Boolean(defenses?.conditionImmunities.length),
       skills: isEditing || skillBadges.value.length > 0,
-      languages: isEditing || Boolean(system?.languages?.length),
+      languages:
+        isEditing
+        || Boolean(system?.languages?.length)
+        || Boolean(system?.languagesNote),
       environments:
         isEditing
         || Boolean(system?.environments?.length)
@@ -1349,16 +1402,32 @@
 
   /**
    * Отдых существа: сперва владельца спрашивают о срабатываниях «после
-   * отдыха» с ценой или согласием, затем идёт сам отдых.
+   * отдыха» с ценой или согласием, затем идёт сам отдых. Игрок сперва просит
+   * разрешения у ведущего (`confirmRestWithGm`).
    * @param restType - тип отдыха
    */
-  function handleRest(restType: RestType): void {
+  async function handleRest(restType: RestType): Promise<void> {
     // Отдых в режиме правки ждёт «Сохранить» или отмены, как и действия
     if (refuseWhileSheetEditing(localCreature.value?.id)) {
       return;
     }
 
-    if (!localCreature.value) {
+    const creatureId = localCreature.value?.id;
+
+    if (
+      !localCreature.value
+      || !(await confirmRestWithGm(localCreature.value, restType))
+    ) {
+      return;
+    }
+
+    // Пока ведущий думал, лист могли закрыть, сменить на другое существо или
+    // перевести в режим правки — тогда разрешённый отдых не начинается
+    if (
+      localCreature.value?.id !== creatureId
+      || refuseWhileSheetEditing(creatureId)
+      || !localCreature.value
+    ) {
       return;
     }
 
@@ -1394,7 +1463,9 @@
     const types = event.dataTransfer.types;
 
     const hasItem =
-      types.includes(GAME_ITEM_MIME) || types.includes(GAME_ITEM_TRANSFER_MIME);
+      types.includes(GAME_ITEM_MIME)
+      || types.includes(GAME_ITEM_TRANSFER_MIME)
+      || hasDraggedGameItem(event.dataTransfer);
 
     if (!types.includes(SPELL_MIME) && !hasItem) {
       return;
@@ -1464,14 +1535,50 @@
   }
 
   /**
+   * Метка листа для значка предмета, который тащат с карты: по ней ядро
+   * кладёт предмет в инвентарь этого существа. В режиме правки и у черновика
+   * своего компендиума метки нет — туда предметы не принимаются.
+   */
+  const itemDropAttributes = computed(() =>
+    buildItemDropAttributes(
+      ITEM_DROP_ENTITY_ATTRIBUTE,
+      isEditMode.value || props.draftSave ? undefined : localCreature.value?.id,
+    ),
+  );
+
+  /**
+   * Над листом держат значок предмета, который тащат с карты. У такого
+   * перетаскивания нет событий `dragover` — цель под курсором сообщает ядро.
+   */
+  const isMapItemDropTarget = computed(() => {
+    const target = itemStorageStore.pointerDropTarget;
+
+    return (
+      target?.kind === 'entity'
+      && target.entityId === localCreature.value?.id
+      && !isEditMode.value
+    );
+  });
+
+  /** Подсветка инвентаря: предмет тащат из окна, листа или с карты */
+  const isItemDropActive = computed(
+    () => isItemDragOver.value || isMapItemDropTarget.value,
+  );
+
+  /**
    * Дожидается ответа сервера на передачу и говорит игроку итог.
    *
    * @param transfer - обещание итога передачи
    */
   async function reportItemTransfer(
-    transfer: Promise<ItemTransferResult>,
+    transfer: Promise<ItemTransferResult | null>,
   ): Promise<void> {
     const result = await transfer;
+
+    // Игрок передумал в окне «сколько переложить» — сообщать нечего
+    if (!result) {
+      return;
+    }
 
     if (result.outcome.ok) {
       activeTab.value = 'equipment';
@@ -1680,7 +1787,10 @@
    * равнозначны нулю — существо видит без ограничения по дистанции.
    */
   const creatureVisionRangeLabel = computed(() => {
-    return formatVisionRange(localCreature.value?.token?.vision?.range ?? 0);
+    return formatVisionRange(
+      localCreature.value?.token?.vision?.range ?? 0,
+      worldMeasure.value,
+    );
   });
 
   /**
@@ -1772,6 +1882,7 @@
     <div
       v-if="localCreature"
       :class="sheetLayoutClasses.summary"
+      :style="summaryColumnStyle"
     >
       <div :class="sheetLayoutClasses.summaryBlocks">
         <!-- Боевой блок: КД, ХП, Скорость -->
@@ -1781,6 +1892,7 @@
           :ability-mods="skillAbilityMods"
           :proficiency-bonus="creatureProficiencyBonus"
           :armor-class="resolvedStats?.armorClass"
+          :active-flags="resolvedStats?.activeFlags"
           :resolved-movement="resolvedStats?.movement"
           :active-effects="combinedEffects"
           :hit-dice-bonus-context="hitDiceBonusContext"
@@ -2101,8 +2213,12 @@
               </span>
 
               <span>
-                {{ localCreature.token.vision.darkvision }}
-                {{ FEET_UNIT_LABEL }}
+                {{
+                  formatRulesFeet(
+                    localCreature.token.vision.darkvision,
+                    FEET_UNIT_LABEL,
+                  )
+                }}
               </span>
             </div>
 
@@ -2139,7 +2255,7 @@
             <UBadge
               v-for="language in localCreature.system.languages"
               :key="language"
-              :label="language"
+              :label="getLanguageLabel(language)"
               color="neutral"
               variant="subtle"
               :ui="{
@@ -2150,13 +2266,17 @@
             />
 
             <span
-              v-if="
-                !localCreature.system.languages
-                || localCreature.system.languages.length === 0
-              "
+              v-if="hasNoLanguages"
               class="text-xs text-dimmed italic"
             >
               {{ CREATURE_SHEET_LABELS.empty }}
+            </span>
+
+            <span
+              v-if="localCreature.system.languagesNote"
+              class="w-full text-sm text-toned"
+            >
+              {{ localCreature.system.languagesNote }}
             </span>
           </div>
         </FieldsetLabel>
@@ -2254,15 +2374,16 @@
         v-if="localCreature"
         ref="sheetBody"
         class="relative flex h-full flex-col"
+        v-bind="itemDropAttributes"
         @dragover="handleSheetDragOver"
         @dragleave="handleSheetDragLeave"
         @drop="handleSheetDrop"
       >
-        <!-- Фоновая картинка с затуханием -->
+        <!-- Фоновая картинка с затуханием (раскладка — в константе) -->
         <img
-          src="/assets/modals/actor_bg.webp"
+          :src="CREATURE_SHEET_BACKGROUND_URL"
           alt=""
-          class="pointer-events-none absolute inset-0 h-full w-full object-cover opacity-8"
+          :class="SHEET_BACKGROUND_IMAGE_CLASS"
         />
 
         <div :class="sheetFrameClass">
@@ -2292,10 +2413,19 @@
           <div :class="sheetLayoutClasses.content">
             <div
               v-if="isMeasured"
+              ref="sheetColumns"
               :class="sheetLayoutClasses.columns"
             >
               <!-- Широкий лист: сводка — левой колонкой -->
               <ReuseSummary v-if="isWide" />
+
+              <SheetColumnResizeHandles
+                v-if="isWide"
+                :offsets="columnHandleOffsets"
+                :active-index="activeColumnHandle"
+                @resize-start="startColumnResize"
+                @reset="resetColumnWidths"
+              />
 
               <!-- Правая колонка -->
               <div class="flex min-w-0 flex-1 flex-col gap-4">
@@ -2335,7 +2465,7 @@
                     <CreatureEquipmentBlock
                       :creature="localCreature"
                       :is-edit-mode="isEditMode"
-                      :is-drag-over="isItemDragOver"
+                      :is-drag-over="isItemDropActive"
                       :is-read-only="isReadOnly || !canControl"
                       @update:creature="handleCreatureUpdate"
                     />
@@ -2481,6 +2611,7 @@
     v-if="localCreature"
     v-model:open="isLanguagesOpen"
     :selected="localCreature.system.languages || []"
+    :note="localCreature.system.languagesNote ?? ''"
     @apply="onLanguagesApply"
   />
 

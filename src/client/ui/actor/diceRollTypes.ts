@@ -1,9 +1,15 @@
+import type { ForcedSaveOutcome } from '@vtt/shared/system/dnd.js';
+
 import type { AttackRollSnapshot } from '../../composables/attackRollSnapshot';
 import type { DamageTypeChoiceRequest } from '../../composables/damageTypeChoice';
+import type { BonusPartsRollContext } from '../../composables/useBonusDamageParts';
 import type {
   RolledSpellDamagePart,
   SpellDamagePartInput,
 } from '../../composables/useSpellResolution';
+
+/** Кому виден бросок: всем, только ведущему или только себе */
+export type RollVisibility = 'public' | 'gm' | 'private';
 
 /**
  * Результат чистой d20-проверки из окна броска — в разбивке.
@@ -25,6 +31,48 @@ export interface CheckRollResult {
    * Числа выше тогда условные — по ним исход не считают
    */
   willing?: true;
+  /**
+   * Исход засчитан без броска: «тут точно успех» или «тут точно провал».
+   * Числа выше тогда условные (нули) — по ним исход не считают
+   */
+  forced?: ForcedSaveOutcome;
+  /**
+   * Сообщение чата с этим броском: исход действия дописывается в его
+   * карточку, как урон в карточку атаки. Нет — броска в чате нет
+   */
+  messageId?: string;
+}
+
+/** Пункт переключателя окна броска */
+export interface RollSwitchOption {
+  /** Значение пункта: его получает обработчик выбора */
+  value: string;
+  /** Подпись кнопки */
+  label: string;
+  /** Пункт сейчас не выбрать (цель этим видом атаки не достать) */
+  disabled: boolean;
+}
+
+/**
+ * Переключатель окна броска — выбор перед атакой: вид атаки («Удар / Бросок»)
+ * и хват универсального оружия. От выбора зависит весь бросок (бонус атаки,
+ * помеха дистанции, кость урона), поэтому окно само ничего не пересчитывает:
+ * оно зовёт `onSelect`, и открывший собирает атаку заново — это же окно
+ * получает новые свойства на месте.
+ */
+export interface RollSwitch {
+  /** Ключ переключателя */
+  key: string;
+  /** Что выбирают: название группы кнопок для чтения с экрана */
+  label: string;
+  /** Значение выбранного пункта */
+  value: string;
+  /** Пункты по порядку */
+  options: RollSwitchOption[];
+  /** Пояснение под кнопками: почему выбор ограничен */
+  hint?: string;
+  /** Выбран другой пункт */
+  onSelect: (value: string) => void;
 }
 
 /**
@@ -35,6 +83,12 @@ export interface CheckRollResult {
 export interface RollDamageVariant {
   /** Подпись в поле «Урон» */
   label: string;
+  /**
+   * Набор «если у атаки преимущество» (`@roll.advantage`): окно выбирает его
+   * само, пока режим броска — преимущество, и основной урон — пока нет.
+   * Выбор руками держится до следующей смены режима
+   */
+  whenAdvantage?: true;
   /** Формула для показа и одночастного пути */
   formula: string;
   /** Основной тип урона набора */
@@ -42,10 +96,9 @@ export interface RollDamageVariant {
   /** Части урона набора */
   damageParts: SpellDamagePartInput[];
   /** Бонус-части эффектов в момент броска */
-  evaluateBonusDamageParts?: (context: {
-    hasAdvantage: boolean;
-    hasDisadvantage: boolean;
-  }) => SpellDamagePartInput[];
+  evaluateBonusDamageParts?: (
+    context: BonusPartsRollContext,
+  ) => SpellDamagePartInput[];
   /** Тип урона на выбор в наборе */
   damageTypeChoice?: DamageTypeChoiceRequest;
   /**

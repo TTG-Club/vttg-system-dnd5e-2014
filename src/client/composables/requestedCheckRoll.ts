@@ -24,6 +24,7 @@ import {
   getNaturalD20Roll,
   parseNaturalD20Roll,
   parseSavingThrowResult,
+  resolvePublicEntityName,
   withRequestSource,
 } from '@vtt/shared/system/dnd.js';
 
@@ -42,8 +43,16 @@ export interface RequestedCheckModalOptions {
   takeover?: boolean;
   /** Бросок сделан */
   onResult: (result: SavingThrowResult) => void;
-  /** Окно закрыли, не бросив */
+  /**
+   * Окно закрыли, не бросив. У броска по чужому запросу (есть `onDecline`)
+   * это не отказ: окно лишь спрятали, запрос ждёт дальше
+   */
   onCancel: () => void;
+  /**
+   * Отказ от чужого запроса — кнопка-иконка рядом с кнопкой броска. Только у
+   * броска по запросу
+   */
+  onDecline?: () => void;
 }
 
 /**
@@ -68,7 +77,8 @@ function buildCheckResult(
 }
 
 /**
- * Подпись броска в чате: «Проверка навыка Скрытность — Гримли».
+ * Подпись броска в чате: «Проверка навыка Скрытность — Гримли». Чат читают
+ * все, поэтому скрытое от игроков имя существа заменяется заглушкой.
  *
  * @param entity - кто бросает
  * @param payload - что проверяют
@@ -78,7 +88,7 @@ function formatCheckRollLabel(
   entity: DnDSceneEntity,
   payload: AbilityCheckRequestPayload,
 ): string {
-  return `${formatAbilityCheckName(payload)}${SAVING_THROW_ROLL_LABELS.nameSeparator}${entity.name}`;
+  return `${formatAbilityCheckName(payload)}${SAVING_THROW_ROLL_LABELS.nameSeparator}${resolvePublicEntityName(entity)}`;
 }
 
 /**
@@ -123,6 +133,7 @@ export function openRequestedCheckModal(
         );
       },
       onCancel: options.onCancel,
+      ...(options.onDecline ? { onDecline: options.onDecline } : {}),
     },
     options.modalKey === undefined ? {} : { modalKey: options.modalKey },
   );

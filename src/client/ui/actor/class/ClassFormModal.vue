@@ -1,21 +1,21 @@
 <script setup lang="ts">
   import type { PackKindEntries } from '@/core/compendiumDataClient';
   import type {
-    AbilityType,
-    ArmorCategory,
     CompendiumEntry,
-    SkillType,
     SourceDefinition,
     TypedWebSocketClient,
   } from '@vtt/shared';
   import type {
     AbilityDelimiter,
+    AbilityType,
     ActiveEffect,
+    ArmorCategory,
     ClassDefinition,
     ClassFeature,
     DnDGameItem,
     GrantedSpellRef,
     HitDie,
+    SkillType,
     Spell,
   } from '@vtt/shared/system/dnd.js';
 
@@ -43,7 +43,6 @@
 
   import { loadCompendiumKindByPack } from '@/core/compendiumDataClient';
   import RichTextEditor from '@/shared_ui/components/RichTextEditor.vue';
-  import UDraggableModal from '@/shared_ui/components/UDraggableModal.vue';
   import { useModalManager } from '@/shared_ui/composables/useModalManager';
   import { useItemsStore } from '@/stores/itemsStore';
   import { generateId, isRecord } from '@vtt/shared';
@@ -66,6 +65,14 @@
     findSpellInPacks,
     loadSpellPacks,
   } from '../../../composables/spellCompendium';
+  import { useWeaponProficiencyLabels } from '../../../composables/useWeaponProficiencyLabels';
+  import {
+    DETAIL_COLUMN_CLASS,
+    DETAIL_KINDS,
+    DETAIL_TABS_UI,
+    DetailWindow,
+  } from '../../detail';
+  import SystemTabs from '../../tabs/SystemTabs.vue';
   import CompendiumRefPickerModal from '../CompendiumRefPickerModal.vue';
   import {
     ABILITY_DELIMITER_OPTIONS,
@@ -77,6 +84,7 @@
     DEFINITION_FORM_LABELS,
     FEAT_GRANTS_LABELS,
     FORM_FIELD_LABELS,
+    FORM_SECTION_EDITOR_CLASS,
     FORM_SECTION_TOGGLE_UI,
     FORM_TAB_LABELS,
     GRANT_FIELD_LABELS,
@@ -91,6 +99,7 @@
     TOOL_PROF_LABELS,
     WEAPON_PROF_LABELS,
   } from '../constants';
+  import { buildCounterOptions } from '../counterEditorTypes';
   import CounterRowsEditor from '../CounterRowsEditor.vue';
   import EntityEffectsEditor from '../EntityEffectsEditor.vue';
   import {
@@ -157,12 +166,6 @@
     'bring-to-front': [];
   }>();
 
-  const initialPosition = computed(() =>
-    props.positionOffset
-      ? { x: props.positionOffset, y: props.positionOffset }
-      : undefined,
-  );
-
   const { getNextZIndex, openModal } = useModalManager();
   const itemsStore = useItemsStore();
 
@@ -174,9 +177,18 @@
     { value: 'shield', label: ARMOR_PROF_LABELS.shield },
   ];
 
-  const weaponOptions = Object.entries(WEAPON_PROF_LABELS).map(
-    ([value, label]) => ({ value, label }),
-  );
+  const { propertyProficiencyOptions, weaponProficiencyLabel } =
+    useWeaponProficiencyLabels();
+
+  // Категории и отдельные виды, затем «категория со свойством» — так класс
+  // мира может владеть, например, воинским фехтовальным оружием, как плут
+  const baseWeaponOptions = computed(() => [
+    ...Object.entries(WEAPON_PROF_LABELS).map(([value, label]) => ({
+      value,
+      label,
+    })),
+    ...propertyProficiencyOptions.value,
+  ]);
 
   const toolOptions = Object.entries(TOOL_PROF_LABELS).map(
     ([value, label]) => ({
@@ -251,6 +263,27 @@
   const multiclassArmorCustom = ref('');
   const multiclassWeapons = ref<string[]>([]);
   const multiclassWeaponsCustom = ref('');
+
+  // Сохранённый ключ, которого нет среди вариантов (вид оружия вне короткого
+  // списка, свойство, которого справочник мира пока не прислал), остаётся в
+  // списке со своей подписью: правка класса не должна прятать или терять его
+  const weaponOptions = computed(() => {
+    const knownValues = new Set(
+      baseWeaponOptions.value.map((option) => option.value),
+    );
+
+    const savedValues = new Set([
+      ...weaponProficiencies.value,
+      ...multiclassWeapons.value,
+    ]);
+
+    const extraOptions = [...savedValues]
+      .filter((value) => !knownValues.has(value))
+      .map((value) => ({ value, label: weaponProficiencyLabel(value) }));
+
+    return [...baseWeaponOptions.value, ...extraOptions];
+  });
+
   const multiclassTools = ref<string[]>([]);
   const multiclassSkillChoices = ref(0);
 
@@ -279,6 +312,20 @@
    * блоком, что у черты. Форма правит их на вкладке «Дары», как на сайте.
    */
   const grants = ref<EditableFeatGrants>(createEmptyFeatGrants());
+
+  /**
+   * Ресурсы класса для «без ячейки за счёт ресурса» у выдачи заклинаний:
+   * счётчики класса и ресурсы его умений и вариантов
+   */
+  const classCounterOptions = computed(() =>
+    buildCounterOptions(
+      counters.value,
+      ...features.value.flatMap((feature) => [
+        feature.grants.counters,
+        ...feature.choices.map((choice) => choice.grants.counters),
+      ]),
+    ),
+  );
 
   /** Занятые ключи выборов класса: два выбора с одним ключом схлопнулись бы в один. */
   const classTakenChoiceKeys = computed(() => [
@@ -933,46 +980,41 @@
   const spellListGroups = useTemplateRef('spellListGroups');
   const counterRows = useTemplateRef('counterRows');
   const effectRows = useTemplateRef('effectRows');
+
+  /** Подпись над названием: правка записи или создание новой */
+  const windowLabel = computed(() =>
+    props.classDefinition
+      ? CLASS_FORM_LABELS.editTitle
+      : CLASS_FORM_LABELS.createTitle,
+  );
 </script>
 
 <template>
-  <UDraggableModal
+  <DetailWindow
     :open="open"
-    :title="
-      classDefinition
-        ? CLASS_FORM_LABELS.editTitle
-        : CLASS_FORM_LABELS.createTitle
-    "
-    :subtitle="nameEn || undefined"
+    :kind="DETAIL_KINDS.class"
+    :kind-label="windowLabel"
+    :title="name"
+    :subtitle="nameEn"
+    :icon="icon"
     :initial-width="1100"
     :initial-height="800"
     :min-width="640"
     :min-height="480"
-    :resizable="true"
     :z-index="zIndex"
-    :saved-position="initialPosition"
-    :ui="{ body: 'flex min-h-0 flex-col' }"
+    :position-offset="positionOffset"
+    persist-key="ClassFormModal"
     @update:open="handleOpenChange"
     @bring-to-front="emit('bring-to-front')"
   >
     <!-- Тело окна — колонка на всю высоту, а прокручивается только содержимое
       вкладки: у окна с изменяемым размером фиксированная высота вкладок
       оставляла бы под ними пустоту, сколько окно ни растягивай -->
-    <template #body>
-      <!-- Вкладки не переносятся, а прокручиваются лентой: у варианта «pill»
-        каждая вкладка растёт по ширине, и одинокая вкладка второй строки
-        занимала всю ширину окна. Индикатор активной вкладки при переносе тоже
-        ломался — Reka считает ему только горизонтальное положение и на второй
-        строке оставлял его под чужой вкладкой -->
-      <UTabs
+    <template #default>
+      <SystemTabs
         :items="visibleTabItems"
-        variant="pill"
-        class="flex min-h-0 flex-1 flex-col"
-        :ui="{
-          list: 'custom-scrollbar mb-3 shrink-0 overflow-x-auto',
-          trigger: 'shrink-0 justify-center',
-          content: 'min-h-0 flex-1 overflow-y-auto',
-        }"
+        :class="DETAIL_COLUMN_CLASS"
+        :ui="DETAIL_TABS_UI"
       >
         <!-- ОСНОВНОЕ -->
         <template #basic>
@@ -1169,8 +1211,12 @@
             <FormSection
               :title="FORM_FIELD_LABELS.descriptionMarkdown"
               icon="tabler:file-text"
+              flush
             >
-              <RichTextEditor v-model="description" />
+              <RichTextEditor
+                v-model="description"
+                :class="FORM_SECTION_EDITOR_CLASS"
+              />
             </FormSection>
           </div>
         </template>
@@ -1383,6 +1429,7 @@
                 v-model="grants.grantedSpellGroups"
                 :available-spells="availableSpells"
                 :socket="socket"
+                :counter-options="classCounterOptions"
                 @open-spell="openSpellDetail"
               />
             </FormSection>
@@ -1474,6 +1521,7 @@
               ref="featureRows"
               v-model="features"
               :available-spells="availableSpells"
+              :counter-options="classCounterOptions"
               :socket="props.socket"
               @open-spell="openSpellDetail"
             />
@@ -1490,6 +1538,7 @@
             <ClassSubclassesEditor
               v-model="subclasses"
               :available-spells="availableSpells"
+              :counter-options="classCounterOptions"
               :socket="props.socket"
               :subclass-level="subclassLevel"
               @open-spell="openSpellDetail"
@@ -1531,7 +1580,7 @@
             />
           </FormSection>
         </template>
-      </UTabs>
+      </SystemTabs>
     </template>
 
     <template #footer>
@@ -1564,7 +1613,7 @@
         </div>
       </div>
     </template>
-  </UDraggableModal>
+  </DetailWindow>
 
   <!-- Выбор родительского класса стоит рядом с формой, а не внутри её вкладки:
     вкладка при переключении размонтируется и унесла бы окно выбора с собой -->
