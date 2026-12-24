@@ -5,14 +5,129 @@
  * длительности, форм областей и утилиты маппинга.
  */
 
-import type {
-  SpellAreaShape,
-  SpellCastingTimeUnit,
-  SpellDurationUnit,
-  SpellSaveType,
-  SpellSchool,
-  SpellTargetType,
-} from '@vtt/shared';
+import type { DistanceUnit, MeasurementTemplateType } from '@vtt/shared';
+
+// ── Понятия заклинаний D&D ───────────────────────────────────
+// Свои объявления системы. Форма совпадает с прежней формой ядра: область
+// заклинания система отдаёт ядру для шаблона на сцене, и она должна проходить
+// проверку типов ядра.
+
+/** Способ доставки заклинания: дальнобойное, рукопашное, на себя, касанием, в пределах видимости или никак */
+export type SpellDeliveryType =
+  'ranged' | 'melee' | 'self' | 'touch' | 'sight' | 'none';
+
+/** Тип цели заклинания */
+export type SpellTargetType =
+  'creature' | 'object' | 'point' | 'self' | 'area' | 'none';
+
+/** Форма области заклинания (совпадает с формой шаблона ядра на 2D-сцене) */
+export type SpellAreaShape = MeasurementTemplateType;
+
+/** Школа магии D&D 5.5e */
+export type SpellSchool =
+  | 'abjuration'
+  | 'conjuration'
+  | 'divination'
+  | 'enchantment'
+  | 'evocation'
+  | 'illusion'
+  | 'necromancy'
+  | 'transmutation';
+
+/** Время сотворения */
+export type SpellCastingTimeUnit =
+  | 'action'
+  | 'bonus-action'
+  | 'bonus-action-after-hit'
+  | 'reaction'
+  | 'minute'
+  | 'hour';
+
+/** Единица длительности заклинания */
+export type SpellDurationUnit =
+  | 'instantaneous'
+  | 'round'
+  | 'minute'
+  | 'hour'
+  | 'day'
+  | 'special'
+  | 'until-dispelled';
+
+/** Тип спасброска */
+export type SpellSaveType =
+  | 'none'
+  | 'strength'
+  | 'dexterity'
+  | 'constitution'
+  | 'intelligence'
+  | 'wisdom'
+  | 'charisma';
+
+/** Компоненты заклинания */
+export interface SpellComponents {
+  /** Вербальный (V) */
+  verbal: boolean;
+  /** Соматический (S) */
+  somatic: boolean;
+  /** Материальный (M) */
+  material: boolean;
+  /** Описание материального компонента (если material === true) */
+  materialDescription?: string;
+  /** Стоимость материального компонента (в зм, 0 = бесплатный) */
+  materialCost?: number;
+  /** Расходуется ли материальный компонент */
+  materialConsumed?: boolean;
+}
+
+/** Компонент заклинания: вербальный, соматический, материальный */
+export type SpellComponentKey = 'verbal' | 'somatic' | 'material';
+
+/** Компоненты в порядке показа — как в книге: В, С, М */
+export const SPELL_COMPONENT_KEYS: readonly SpellComponentKey[] = [
+  'verbal',
+  'somatic',
+  'material',
+];
+
+/** Компоненты одной буквой — для значков строки листа и карточки чата */
+export const SPELL_COMPONENT_SHORT_LABELS: Record<SpellComponentKey, string> = {
+  verbal: 'В',
+  somatic: 'С',
+  material: 'М',
+};
+
+/** Область воздействия заклинания */
+export interface SpellAreaOfEffect {
+  /** Форма области (совпадает с формой шаблона ядра) */
+  shape: SpellAreaShape;
+  /** Размер (радиус для circle/sphere, длина для cone/ray/line) */
+  size: number;
+  /** Ширина (для ray/line) */
+  width?: number;
+  /** Высота (для cylinder) */
+  height?: number;
+  /** Единица измерения */
+  unit: DistanceUnit;
+  /** Можно ли менять размер при размещении шаблона */
+  resizable?: boolean;
+}
+
+/** Масштабирование заклинания при усилении */
+export interface SpellScaling {
+  /** Формула дополнительного урона за круг усиления (напр. "1к6") */
+  additionalDice?: string;
+  /** Дополнительное количество целей/снарядов за круг усиления (напр. 1 для Волшебной стрелы) */
+  additionalTargets?: number;
+  /**
+   * На сколько растёт размер области (`SpellAreaOfEffect.size`, в её единицах —
+   * обычно футы) за каждый круг ячейки выше базового: «Туманное облако» —
+   * радиус +20 фт за круг. Размер шаблона при касте считает система; нет
+   * поля — область от круга не растёт.
+   */
+  additionalAreaSize?: number;
+  /** Описание усиления (текстовое, для описания в UI) */
+  description?: string;
+}
 
 // ── Школы магии ──────────────────────────────────────────────
 
@@ -89,6 +204,54 @@ export const CASTING_TIME_OPTIONS: ReadonlyArray<{
   value,
   label: CASTING_TIME_LABELS[value],
 }));
+
+/** Время «бонусное действие» — то, под которым отбирают все бонусные заклинания */
+const BONUS_ACTION_CASTING_TIME: Extract<SpellCastingTimeUnit, 'bonus-action'> =
+  'bonus-action';
+
+/**
+ * Единицы времени, которые оплачиваются бонусным действием. «Сразу после
+ * попадания» (кары паладина) — то же бонусное действие, только с условием,
+ * поэтому стоит здесь же.
+ */
+const BONUS_ACTION_CASTING_TIMES: ReadonlySet<string> =
+  new Set<SpellCastingTimeUnit>([
+    BONUS_ACTION_CASTING_TIME,
+    'bonus-action-after-hit',
+  ]);
+
+/**
+ * Накладывается ли заклинание бонусным действием — обычным или «сразу после
+ * попадания». Обратное неверно: обычное бонусное действие «после попадания» не
+ * считается (это решает `isAfterHitSpell`).
+ *
+ * @param unit - единица времени накладывания; нет — `false`
+ * @returns `true` для бонусного действия любого вида
+ */
+export function isBonusActionCastingTime(unit: string | undefined): boolean {
+  return unit !== undefined && BONUS_ACTION_CASTING_TIMES.has(unit);
+}
+
+/**
+ * Подходит ли время накладывания заклинания под искомое при отборе: совпадает
+ * точно, а под «бонусное действие» подходит и «сразу после попадания» — его
+ * оплачивают тем же бонусным действием. Искомое «после попадания» остаётся
+ * точным и обычных бонусных заклинаний не берёт.
+ *
+ * @param unit - время накладывания заклинания
+ * @param wanted - искомое время (ключ фильтра)
+ * @returns `true`, если заклинание проходит отбор по времени
+ */
+export function matchesCastingTimeUnit(
+  unit: SpellCastingTimeUnit,
+  wanted: string,
+): boolean {
+  if (unit === wanted) {
+    return true;
+  }
+
+  return wanted === BONUS_ACTION_CASTING_TIME && isBonusActionCastingTime(unit);
+}
 
 // ── Длительность ─────────────────────────────────────────────
 
@@ -329,11 +492,25 @@ export const SPELL_LEVEL_LABELS: Record<number, string> = Object.fromEntries(
   SPELL_LEVEL_OPTIONS.map((option) => [option.value, option.label]),
 );
 
+/**
+ * Что спасбросок цели делает с уроном источника:
+ * - `half` — успех вдвое уменьшает урон;
+ * - `none` — успех снимает урон целиком;
+ * - `special` — урон полный, исход разбирает ведущий;
+ * - `double` — успех ничего не меняет, ПРОВАЛ удваивает урон («Смертельный
+ *   удар» Убийцы: спасбросок до записи урона атаки).
+ */
+export type SaveDamageEffect = 'half' | 'none' | 'special' | 'double';
+
+/** Исход спасброска «провал удваивает урон» */
+export const SAVE_EFFECT_DOUBLE: Extract<SaveDamageEffect, 'double'> = 'double';
+
 /** Эффект спасброска для UI */
 export const SAVE_EFFECT_OPTIONS = [
   { value: 'half' as const, label: 'Половина урона' },
   { value: 'none' as const, label: 'Нет урона' },
   { value: 'special' as const, label: 'Особый' },
+  { value: SAVE_EFFECT_DOUBLE, label: 'Провал — урон удвоен' },
 ] as const;
 
 // ── Маппинг форм на шаблоны ─────────────────────────────────

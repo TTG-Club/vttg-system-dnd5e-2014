@@ -12,7 +12,11 @@
 
 import type { EffectDuration } from '@vtt/shared';
 
-import type { ActiveEffect, EffectSaveTiming } from './activeEffectTypes.js';
+import type {
+  ActiveEffect,
+  EffectEscape,
+  EffectSaveTiming,
+} from './activeEffectTypes.js';
 import type { CreatureCategory } from './creatureTypes.js';
 import type {
   DnDEquipmentCategory,
@@ -39,6 +43,7 @@ import type {
   EffectTriggerSave,
   EffectTriggerSaveMode,
   EffectTriggerTempHpAction,
+  EffectTriggerVariant,
 } from './effectTriggerTypes.js';
 import type { SaveDamageDefense } from './saveDamage.js';
 import type { SceneSight } from './sceneSight.js';
@@ -65,7 +70,7 @@ import {
   removeOrSwitchOffEffects,
 } from './activeEffectTypes.js';
 import { resolveAreaShift } from './areaShift.js';
-import { combineRollMode } from './attackUtils.js';
+import { combineRollMode, D20_SIDES } from './attackUtils.js';
 import { DEATH_CONDITION_KEY } from './conditionKeys.js';
 import {
   buildConditionActiveEffect,
@@ -83,7 +88,7 @@ import {
 } from './diceFormula.js';
 import {
   hasLastingEffectPayload,
-  isImmuneToCondition,
+  isEffectBlockedByImmunity,
   mergeAppliedEffects,
 } from './effectAutomation.js';
 import { advanceEffectChangeSteps } from './effectChangeSteps.js';
@@ -110,12 +115,15 @@ import {
   findUnresolvedSaveDc,
   formatUnresolvedSaveDcNote,
 } from './effectSaveDcProblem.js';
+import { missesSaveFailThreshold } from './effectSaveSharing.js';
+import { SOURCE_SAVE_DC } from './effectSchemaParts.js';
 import { advanceEffectStage, formatEffectStageLabel } from './effectStages.js';
 import {
   isClientAttackRollTrigger,
   isLegacyTrigger,
   listEffectEventTriggers,
   listEffectListTriggers,
+  listTriggerTags,
   readEffectLandingTrigger,
   resolveGateScale,
   resolveTriggerActionGate,
@@ -131,8 +139,11 @@ import {
   MAX_HP_REDUCTION_NEVER_ENDS,
   MIN_REVIVE_HP,
   PRESENCE_TRIGGER_EVENTS,
+  resolveTriggerVariant,
+  SELF_EFFECT_ACTIONS,
   triggerAsksPermission,
   triggerChanceHolds,
+  triggerHasVariants,
 } from './effectTriggerTypes.js';
 import {
   buildTriggerUsageScope,
@@ -143,6 +154,7 @@ import {
 } from './effectTriggerUsage.js';
 import {
   findSceneToken,
+  findSceneTokenRange,
   resolveForcedMoveOptions,
   resolveForcedMoveOrigin,
   resolveForcedMovePosition,
@@ -153,6 +165,7 @@ import {
 } from './formulaParser.js';
 import { withTempHpGainBonus } from './healingLimits.js';
 import {
+  clampCurrentHpToLoweredMax,
   resolveEntityCurrentHp,
   resolveEntityMaxHp,
   resolveEntityTempHp,
@@ -165,6 +178,9 @@ import { MIN_SPELL_SLOT_LEVEL } from './spellSlotTable.js';
 import {
   countEffectTag,
   isTriggerConditionMet,
+  listConditionCountedTags,
+  resolveEventDamageTaken,
+  withActiveTurn,
   withCombatRound,
   withSceneSight,
 } from './triggerConditions.js';
@@ -176,6 +192,7 @@ import {
   buildEffectSavingThrowContext,
   formatSkippedFormulaNote,
   resolveEffectMagicCircumstances,
+  restartEffectDuration,
   restoreEntityHitPoints,
   rollEffectDamage,
   rollEffectHealing,
@@ -211,6 +228,13 @@ export interface DeferredTurnTrigger extends EffectTriggerSource {
    * по ним режим «если…» так же, как бросок сервера
    */
   eventData: TriggerEventData;
+  /**
+   * Пороги того же события, ждущие этого ответа: их условие читает число
+   * отметок, которые поставит отложенный спасбросок. Проверять их до ответа
+   * значит видеть старое число — «третий провал» сработал бы на четвёртом.
+   * Ответ ставит отметки и прогоняет эти срабатывания ({@link runHeldTurnTriggers}).
+   */
+  heldTriggers?: EffectTriggerSource[];
 }
 
 /**
@@ -253,7 +277,8 @@ export function admitTrigger(
     && triggerChanceHolds(source.trigger)
     // Реакцию и бонусное действие под запретом не тратят: срабатывание не
     // выполняется и лимит не расходует
-    && resolveActionCostBlock(entity, source.trigger.cost) === null;
+    && resolveActionCostBlock(entity, source.trigger.cost, [], inCombat)
+      === null;
 
   if (!passes) {
     return false;
@@ -311,6 +336,75 @@ function findUnresolvedTriggerSaveDc(
     : null;
 }
 
+/** Строка сводки о выбранном варианте срабатывания */
+export const TRIGGER_VARIANT_CHAT_NOTES = {
+  chosen: 'выбран вариант',
+  gone: 'выбранного варианта уже нет — срабатывание отменено',
+} as const;
+
+/**
+ * Строка сводки чата: какой вариант срабатывания выбрал владелец.
+ *
+ * @param effectName - название эффекта
+ * @param variant - выбранный вариант
+ * @returns строка сводки
+ */
+export function formatTriggerVariantNote(
+  effectName: string,
+  variant: EffectTriggerVariant,
+): string {
+  return `${effectName}: ${TRIGGER_VARIANT_CHAT_NOTES.chosen} «${variant.label}»`;
+}
+
+/**
+ * Срабатывание с источником, где вместо вариантов — выбранный вариант: дальше
+ * оно идёт обычным конвейером ({@link resolveTriggerVariant}). Срабатывание
+ * без вариантов возвращается как есть — подготовка может прийти дважды.
+ *
+ * @param source - срабатывание с источником
+ * @param variant - выбранный вариант
+ * @returns срабатывание выбранного варианта
+ */
+export function withTriggerVariant(
+  source: EffectTriggerSource,
+  variant: EffectTriggerVariant,
+): EffectTriggerSource {
+  return triggerHasVariants(source.trigger)
+    ? { ...source, trigger: resolveTriggerVariant(source.trigger, variant) }
+    : source;
+}
+
+/**
+ * Можно ли предложить вариант владельцу: его условие выполняется, а Сл его
+ * спасброска есть из чего посчитать — бросок против нуля был бы успехом у
+ * любого. Цену проверяет тот, кто спрашивает: разбор цены нужен ему и для
+ * вопроса.
+ *
+ * @param entity - субъект срабатывания
+ * @param source - срабатывание с вариантами и источником
+ * @param variant - вариант
+ * @param eventData - данные события
+ * @returns `true`, если вариант попадёт в вопрос
+ */
+export function isTriggerVariantAvailable(
+  entity: DnDSceneEntity,
+  source: EffectTriggerSource,
+  variant: EffectTriggerVariant,
+  eventData: TriggerEventData = {},
+): boolean {
+  return (
+    isTriggerConditionMet(entity, variant, {
+      ...eventData,
+      sourceId: source.effect.sourceActorId,
+    })
+    && findUnresolvedTriggerSaveDc(
+      entity,
+      withTriggerVariant(source, variant),
+      eventData,
+    ) === null
+  );
+}
+
 /**
  * Тратит лимит «не чаще N раз» и заряд эффекта — то, что срабатывание,
  * спросившее человека, оставило до его согласия.
@@ -365,11 +459,15 @@ export function resolveTriggerSaveDc(
   save: EffectTriggerSave,
   event?: TriggerSaveEvent,
 ): number {
-  return resolveSaveDc(save, event?.entity, event?.eventData.damage?.amount);
+  return resolveSaveDc(
+    save,
+    event?.entity,
+    resolveEventDamageTaken(event?.eventData.damage),
+  );
 }
 
 /** Кость автоматического успеха спасброска — условная */
-const AUTO_SAVE_SUCCESS_ROLL = 20;
+const AUTO_SAVE_SUCCESS_ROLL = D20_SIDES;
 
 /** Кость автоматического провала спасброска — условная */
 const AUTO_SAVE_FAILURE_ROLL = 1;
@@ -716,17 +814,15 @@ export function rollTriggerHealing(
 }
 
 /**
- * Действия срабатывания, которые источник может выполнить: снять эффект можно,
- * только если он лежит на субъекте.
+ * Действия срабатывания, которые источник может выполнить: снять эффект и
+ * продлить его срок можно, только если он лежит на субъекте.
  *
  * @param source - срабатывание с источником
  * @returns действия
  */
 function listSourceActions(source: EffectTriggerSource): EffectTriggerAction[] {
   return source.trigger.actions.filter(
-    (action) =>
-      (action.type !== 'removeSelf' && action.type !== 'endCast')
-      || source.instance,
+    (action) => !SELF_EFFECT_ACTIONS.has(action.type) || source.instance,
   );
 }
 
@@ -906,7 +1002,8 @@ export function listCarrierEventSources(
 }
 
 /**
- * Снимает с сущности эффекты по id одной записью.
+ * Снимает с сущности эффекты по id одной записью. Упавший максимум хитов
+ * опускает текущие: «Подмогу» сняло срабатывание.
  *
  * @param entity - сущность (мутируется)
  * @param effectIds - id снимаемых эффектов
@@ -919,10 +1016,14 @@ export function removeEffectsById(
     return;
   }
 
+  const maxHpBefore = resolveEntityMaxHp(entity);
+
   entity.activeEffects = removeOrSwitchOffEffects(
     entity.activeEffects ?? [],
     (effect) => effectIds.has(effect.id),
   );
+
+  clampCurrentHpToLoweredMax(entity, maxHpBefore);
 }
 
 /**
@@ -1015,7 +1116,8 @@ function buildTagEffect(action: EffectTriggerApplyTagAction): ActiveEffect {
       ? { durationFormula: action.durationFormula }
       : {}),
     changes: [],
-    flags: [],
+    // Флаги отметки: «без провоцированных атак до начала своего хода»
+    flags: action.flags ?? [],
     tag: action.tag,
   });
 }
@@ -1181,21 +1283,61 @@ function buildActionTag(
 }
 
 /**
+ * Выход из состояния, наложенного срабатыванием: Сл «источника» (0) без
+ * формулы становится Сл спасброска самого срабатывания — тем же числом, против
+ * которого бросали. Так «Схвачен» от «удара и захвата» несёт Сл вырывания сам,
+ * как захват приёмом, а ведущего не спрашивают. Без спасброска брать Сл
+ * неоткуда — выход остаётся как есть (у захвата его Сл называет бросающий).
+ *
+ * @param escape - выход состояния или автора
+ * @param trigger - срабатывание, которое накладывает состояние (с числами
+ *   владельца в Сл)
+ * @param entity - кто бросал спасбросок срабатывания
+ * @param eventDamage - урон события для `@damage`
+ * @returns выход с Сл
+ */
+function withTriggerSaveEscapeDc(
+  escape: EffectEscape | undefined,
+  trigger: EffectTrigger,
+  entity: DnDSceneEntity,
+  eventDamage: number | undefined,
+): EffectEscape | undefined {
+  const check = escape?.check;
+
+  if (
+    !escape
+    || !check
+    || !trigger.save
+    || check.dc !== SOURCE_SAVE_DC
+    || check.dcFormula !== undefined
+  ) {
+    return escape;
+  }
+
+  return {
+    ...escape,
+    check: { ...check, dc: resolveSaveDc(trigger.save, entity, eventDamage) },
+  };
+}
+
+/**
  * Что кладёт на субъекта действие наложения: копию эффекта, отметку или
  * состояние.
  *
  * @param entity - получатель
  * @param action - действие наложения
- * @param effect - эффект, чьё срабатывание выполняется
+ * @param source - срабатывание с эффектом, который его несёт
  * @param options - откуда пришли наложения
  * @returns длящийся эффект либо `null`, если класть нечего
  */
 function buildActionStatus(
   entity: DnDSceneEntity,
   action: StatusTriggerAction,
-  effect: ActiveEffect,
+  source: EffectTriggerSource,
   options: EntryEffectOptions,
 ): ActiveEffect | null {
+  const { effect } = source;
+
   if (action.type === 'applySelf') {
     const copy = buildEffectStatusCopy(effect, options.sourceAreaId);
 
@@ -1241,7 +1383,15 @@ function buildActionStatus(
   // Выход самого состояния (захват) уступает выходу автора, а запертому
   // состоянию не положен вовсе: его снимает только то, что наложило
   const { escape: conditionEscape, ...conditionBase } = condition;
-  const escape = action.escape ?? (action.locked ? undefined : conditionEscape);
+
+  // Сл выхода «Сл источника» (0) у срабатывания со спасброском — Сл этого
+  // спасброска: захват срабатыванием держит так же, как захват приёмом
+  const escape = withTriggerSaveEscapeDc(
+    action.escape ?? (action.locked ? undefined : conditionEscape),
+    source.trigger,
+    entity,
+    options.eventDamage,
+  );
 
   return bindStatusToSource(
     withInitializedDuration({
@@ -1309,6 +1459,36 @@ function formatNotifyNote(
 }
 
 /**
+ * Заменяет эффект в `activeEffects` носителя его новой записью — той самой,
+ * что гасит граница хода и тикает раунд, а не копией, собранной для
+ * срабатывания.
+ *
+ * @param entity - носитель (меняется)
+ * @param effectId - эффект
+ * @param update - новая запись эффекта; пусто — менять нечего
+ * @returns новая запись либо `undefined`, если эффекта нет или он не изменился
+ */
+function updateCarrierEffect(
+  entity: DnDSceneEntity,
+  effectId: string,
+  update: (current: ActiveEffect) => ActiveEffect | null | undefined,
+): ActiveEffect | undefined {
+  const effects = entity.activeEffects ?? [];
+  const current = effects.find((entry) => entry.id === effectId);
+  const updated = current ? update(current) : undefined;
+
+  if (!updated) {
+    return undefined;
+  }
+
+  entity.activeEffects = effects.map((entry) =>
+    entry.id === effectId ? updated : entry,
+  );
+
+  return updated;
+}
+
+/**
  * Переводит эффект носителя на следующую ступень.
  *
  * Ступени меняют сам эффект на сущности, поэтому эффект ищется на ней по id:
@@ -1324,22 +1504,11 @@ function advanceCarrierStage(
   effect: ActiveEffect,
   options: EntryEffectOptions,
 ): boolean {
-  const effects = entity.activeEffects ?? [];
-  const current = effects.find((entry) => entry.id === effect.id);
-
-  if (!current) {
-    return false;
-  }
-
-  const advanced = advanceEffectStage(current);
+  const advanced = updateCarrierEffect(entity, effect.id, advanceEffectStage);
 
   if (!advanced) {
     return false;
   }
-
-  entity.activeEffects = effects.map((entry) =>
-    entry.id === advanced.id ? advanced : entry,
-  );
 
   const label = formatEffectStageLabel(advanced);
 
@@ -1348,6 +1517,37 @@ function advanceCarrierStage(
   }
 
   return true;
+}
+
+/**
+ * Продлевает срок эффекта на носителе — действие «Продлить срок». Эффекта на
+ * сущности нет (действия достались другой стороне) — продлевать нечего.
+ *
+ * @param entity - носитель эффекта (меняется)
+ * @param effect - эффект, чьё срабатывание сработало
+ * @param options - чей сейчас ход
+ * @returns `true`, если срок изменился
+ */
+function refreshCarrierDuration(
+  entity: DnDSceneEntity,
+  effect: ActiveEffect,
+  options: EntryEffectOptions,
+): boolean {
+  const refreshed = updateCarrierEffect(entity, effect.id, (current) => {
+    const restarted = restartEffectDuration(current, {
+      carrierId: entity.id,
+      activeTurnActorId: options.activeTurnActorId,
+    });
+
+    // Срок уже свежий (вторая атака в том же ходу) — сущность не меняется, и
+    // сохранять её незачем
+    return restarted
+      && JSON.stringify(restarted.duration) !== JSON.stringify(current.duration)
+      ? restarted
+      : undefined;
+  });
+
+  return refreshed !== undefined;
 }
 
 /**
@@ -1711,9 +1911,13 @@ function endEntityCastEffects(
 
   const endedIds = new Set(ended.map((effect) => effect.id));
 
+  const maxHpBefore = resolveEntityMaxHp(entity);
+
   entity.activeEffects = (entity.activeEffects ?? []).filter(
     (effect) => !endedIds.has(effect.id),
   );
+
+  clampCurrentHpToLoweredMax(entity, maxHpBefore);
 
   return true;
 }
@@ -1777,7 +1981,7 @@ function dispelEntityCasts(
  * Двигает фишку получателя: толчок, притягивание, перенос.
  *
  * Ставит фишку ядро — система только считает точку. Нет сцены или нет
- * возможности двигать (старое ядро) — действие молчит: двигать фишку сама
+ * возможности двигать (ядро её не передало) — действие молчит: двигать фишку сама
  * система не вправе.
  *
  * @param entity - получатель
@@ -1809,15 +2013,31 @@ function pushRecipient(
     return;
   }
 
+  const targetRange = findSceneTokenRange(surroundings, target);
+  const originRange = findSceneTokenRange(surroundings, origin);
+
   const position = resolveForcedMovePosition(action, {
     target,
     origin,
     gridSettings: surroundings.gridSettings,
     targetFlags: resolveActorStats(entity).activeFlags,
+    ...(targetRange && originRange
+      ? { vertical: { target: targetRange, origin: originRange } }
+      : {}),
   });
 
   if (position) {
-    moveToken(target.id, position, resolveForcedMoveOptions(action));
+    // Высота толчка — опцией ядра
+    moveToken(
+      target.id,
+      { x: position.x, y: position.y },
+      position.aboveFloor === undefined
+        ? resolveForcedMoveOptions(action)
+        : {
+            ...resolveForcedMoveOptions(action),
+            aboveFloor: position.aboveFloor,
+          },
+    );
   }
 }
 
@@ -1826,7 +2046,7 @@ function pushRecipient(
  * `source.castId`, у эффекта — `castId`.
  *
  * Вершины переносит ядро — система только считает смещение. Нет сцены, каста,
- * зоны или возможности сдвигать (старое ядро) — действие молчит.
+ * зоны или возможности сдвигать (ядро её не передало) — действие молчит.
  *
  * @param entity - получатель: от него и к нему сдвигается зона
  * @param action - действие «Сдвинуть зону»
@@ -1894,16 +2114,18 @@ function grantEntityInspiration(entity: DnDSceneEntity): boolean {
  * @param source - срабатывание с источником
  * @param passed - пройден ли спасбросок
  * @param options - откуда пришли наложения и чей сейчас ход
- * @returns снимается ли эффект и было ли наложение
+ * @returns снимается ли эффект, было ли наложение и продлевается ли срок
+ *   (продление на самом субъекте уже сделано)
  */
 export function applyTriggerEffectActions(
   entity: DnDSceneEntity,
   source: EffectTriggerSource,
   passed: boolean,
   options: EntryEffectOptions = {},
-): { removes: boolean; applied: boolean } {
+): { removes: boolean; applied: boolean; refreshes: boolean } {
   let removes = false;
   let applied = false;
+  let refreshes = false;
 
   for (const action of listSourceActions(source)) {
     if (
@@ -1915,6 +2137,15 @@ export function applyTriggerEffectActions(
 
     if (action.type === 'removeSelf') {
       removes = true;
+
+      continue;
+    }
+
+    if (action.type === 'refreshDuration') {
+      refreshes = true;
+
+      applied =
+        refreshCarrierDuration(entity, source.effect, options) || applied;
 
       continue;
     }
@@ -2029,20 +2260,20 @@ export function applyTriggerEffectActions(
       continue;
     }
 
-    const status = buildActionStatus(entity, action, source.effect, options);
+    const status = buildActionStatus(entity, action, source, options);
 
     // Иммунитет к состоянию — как при наложении атакой: срабатывание — такой
     // же путь наложения, и обходить статблок оно не должно
     const blocked =
-      status?.conditionKey !== undefined
-      && isImmuneToCondition(
+      status
+      && isEffectBlockedByImmunity(
+        status,
         getEntityConditionImmunities(
           entity,
           options.ambientEffects ?? [],
           // Кто наложил эффект со срабатыванием — тот и накладывает состояние
           source.effect.sourceCreatureType,
         ),
-        status.conditionKey,
       );
 
     if (!status || blocked) {
@@ -2050,7 +2281,8 @@ export function applyTriggerEffectActions(
     }
 
     // Правило PHB 2024 «Combining Game Effects»: одноимённый статус не
-    // стакается — повторное наложение обновляет его, а не плодит копии
+    // стакается — повторное наложение обновляет его (или уступает более
+    // сильному), а не плодит копии
     entity.activeEffects = mergeAppliedEffects(entity.activeEffects ?? [], [
       stampAppliedEffect(status, {
         carrierId: entity.id,
@@ -2073,7 +2305,7 @@ export function applyTriggerEffectActions(
     applied = true;
   }
 
-  return { removes, applied };
+  return { removes, applied, refreshes };
 }
 
 /**
@@ -2143,6 +2375,107 @@ function listTurnTriggers(
 }
 
 /**
+ * Есть ли у сущности что прогонять на ходу наложившего: срабатывания «ход
+ * наложившего» её эффектов и черт, наложенных этим участником, либо такие же
+ * срабатывания его аур «пока внутри».
+ *
+ * Ядро зовёт ход наложившего у каждой сущности мира на каждой границе хода, а
+ * у почти всех ответ «нечего». Проверка не спрашивает ядро ни об аурах на
+ * сцене, ни об окружении фишки: копия ауры несёт наложившим носителя ауры
+ * (`calculateAmbientAuras`), поэтому на ходу участника срабатывают только его
+ * собственные ауры — их список передаёт вызывающий. Ответ — с запасом: дошла
+ * ли аура до сущности, здесь не проверяется.
+ *
+ * @param entity - сущность, чьи эффекты проверяются
+ * @param timing - начало или конец хода
+ * @param sourceTurnActorId - чей ход идёт
+ * @param sourceAuraEffects - эффекты-ауры того, чей ход
+ * @returns `true`, если `processTurnEffects` на этом ходу найдёт срабатывания
+ */
+export function hasSourceTurnTriggers(
+  entity: DnDSceneEntity,
+  timing: EffectSaveTiming,
+  sourceTurnActorId: string,
+  sourceAuraEffects: readonly ActiveEffect[],
+): boolean {
+  const event = turnTriggerEventOf(timing);
+  const turnOptions = { sourceTurnActorId };
+
+  const hasTriggers = (effect: ActiveEffect): boolean =>
+    listTurnTriggers(effect, event, turnOptions).length > 0;
+
+  return (
+    (entity.activeEffects ?? []).some(hasTriggers)
+    || listTraitEffects(entity).some(hasTriggers)
+    || sourceAuraEffects.some(
+      (effect) =>
+        isStayAuraEffect(effect)
+        && hasTriggers({ ...effect, sourceActorId: sourceTurnActorId }),
+    )
+  );
+}
+
+/**
+ * Аура «пока внутри»: тикает на ходу того, кто в ней стоит. Ауры входа и
+ * выхода разовые — на границе хода они не срабатывают.
+ *
+ * @param effect - эффект ауры
+ * @returns `true`, если аура действует, пока цель внутри
+ */
+function isStayAuraEffect(effect: ActiveEffect): boolean {
+  return (effect.areaTrigger ?? 'stay') === 'stay';
+}
+
+/** Отложенные счётчики с удержанными порогами */
+interface HeldCountThresholds {
+  /** Отложенные счётчики; пороги их отметок лежат в `heldTriggers` */
+  counters: DeferredTurnTrigger[];
+  /** Удержанные срабатывания: на этой границе хода сейчас не выполняются */
+  held: Set<EffectTrigger>;
+}
+
+/**
+ * Удерживает пороги `self.tagCount[...]`, чьи отметки поставит отложенный
+ * спасбросок счётчика: их проверит ответ, когда отметка уже ляжет. Порог
+ * достаётся первому счётчику, ставящему его отметку, — так он выполнится
+ * один раз.
+ *
+ * @param sources - срабатывания границы хода
+ * @param counters - отложенные счётчики
+ * @param skips - срабатывание уже ждёт человека или уже выполнено и не
+ *   удерживается
+ * @returns счётчики с удержанными порогами и множество удержанных
+ */
+function holdCountThresholds(
+  sources: readonly EffectTriggerSource[],
+  counters: readonly DeferredTurnTrigger[],
+  skips: (trigger: EffectTrigger) => boolean,
+): HeldCountThresholds {
+  const held = new Set<EffectTrigger>();
+
+  const withHeld = counters.map((counter): DeferredTurnTrigger => {
+    const counterTags = new Set(listTriggerTags([counter.trigger]));
+
+    const waiting = sources.filter(
+      (source) =>
+        !held.has(source.trigger)
+        && !skips(source.trigger)
+        && listConditionCountedTags(source.trigger.condition).some((tag) =>
+          counterTags.has(tag),
+        ),
+    );
+
+    for (const source of waiting) {
+      held.add(source.trigger);
+    }
+
+    return waiting.length > 0 ? { ...counter, heldTriggers: waiting } : counter;
+  });
+
+  return { counters: withHeld, held };
+}
+
+/**
  * Прогоняет срабатывания сущности на границе хода (начало/конец): сперва урон и
  * лечение (со спасброском против урона, если он задан), затем снятие и
  * наложение (повторный спасбросок снимает эффект, «Зловоние» накладывает
@@ -2201,15 +2534,30 @@ export function processTurnEffects(
     ),
     // Аура «пока внутри» срабатывает на ходу того, кто в ней стоит
     ...buildTriggerSources(
-      ambientEffects.filter(
-        (effect) => (effect.areaTrigger ?? 'stay') === 'stay',
-      ),
+      ambientEffects.filter(isStayAuraEffect),
       EFFECT_TRIGGER_SOURCE_KINDS.aura,
       turnTriggersOf,
     ),
   ];
 
-  const result: TurnEffectsResult = {
+  const result = createTurnEffectsResult();
+
+  result.changed = stepped;
+
+  if (sources.length === 0) {
+    return result;
+  }
+
+  return runTurnTriggerSources(entity, sources, options, result);
+}
+
+/**
+ * Пустой итог границы хода.
+ *
+ * @returns итог без изменений
+ */
+function createTurnEffectsResult(): TurnEffectsResult {
+  return {
     changed: false,
     damageTotal: 0,
     saveOutcomes: [],
@@ -2221,13 +2569,63 @@ export function processTurnEffects(
     deferredTriggers: [],
     notes: [],
   };
+}
 
-  result.changed = stepped;
+/**
+ * Прогоняет удержанные пороги границы хода, когда пришёл ответ на спасбросок,
+ * поставивший их отметки (`DeferredTurnTrigger.heldTriggers`). Путь тот же,
+ * что у срабатываний самой границы: условие и лимит, урон, снятие, конец
+ * каста. Свой спасбросок порога бросает сервер — ответ уже пришёл, и второй
+ * вопрос на той же границе хода игрок не ждёт.
+ *
+ * Мутирует `entity.activeEffects`, `entity.system.hitPoints` и счётчики лимитов.
+ *
+ * @param entity - живая сущность
+ * @param sources - удержанные срабатывания, найденные на живой сущности заново
+ * @param options - ауры, чей ход, конец каста и данные сцены той же границы
+ * @returns урон, исходы бросков и были ли изменения
+ */
+export function runHeldTurnTriggers(
+  entity: DnDSceneEntity,
+  sources: readonly EffectTriggerSource[],
+  options: TurnEffectsOptions,
+): TurnEffectsResult {
+  const result = createTurnEffectsResult();
 
   if (sources.length === 0) {
     return result;
   }
 
+  // Удержанное уже ждало ответа — второй раз его не откладывают
+  return runTurnTriggerSources(
+    entity,
+    sources,
+    {
+      ...options,
+      deferRecurringSave: undefined,
+      deferRecurringDamageSave: undefined,
+    },
+    result,
+  );
+}
+
+/**
+ * Этапы границы хода над готовым списком срабатываний: согласие и выбор,
+ * отметки-счётчики, урон и лечение, снятие и наложение.
+ *
+ * @param entity - субъект срабатываний
+ * @param sources - срабатывания с источником
+ * @param options - какие спасброски отложить, ауры, чей ход
+ * @param result - итог, в который пишутся исходы
+ * @returns тот же итог
+ */
+function runTurnTriggerSources(
+  entity: DnDSceneEntity,
+  sources: readonly EffectTriggerSource[],
+  options: TurnEffectsOptions,
+  result: TurnEffectsResult,
+): TurnEffectsResult {
+  const ambientEffects = options.ambientEffects ?? [];
   const stats = resolveActorStats(entity, [...ambientEffects]);
 
   let savingThrowContext = buildEffectSavingThrowContext(
@@ -2350,6 +2748,7 @@ export function processTurnEffects(
   // обязан видеть отметку этого события: иначе «на третьем провале» урон ждал
   // бы четвёртого — этап урона идёт раньше наложений
   const countedTriggers = new Set<EffectTrigger>();
+  const deferredCounters: DeferredTurnTrigger[] = [];
 
   for (const source of sources) {
     const { effect, trigger, instance } = source;
@@ -2380,7 +2779,7 @@ export function processTurnEffects(
           result.deferredSaveEffects.push(effect);
         }
 
-        result.deferredTriggers.push({
+        deferredCounters.push({
           ...source,
           stage: 'effects',
           eventData: countedEvent.eventData,
@@ -2426,6 +2825,19 @@ export function processTurnEffects(
     countedTriggers.add(trigger);
   }
 
+  // Счётчик, уже выполненный на этапе 0, не удерживается: ответ выполнил бы
+  // его второй раз — вторая отметка и второй расход лимита
+  const heldTriggers = holdCountThresholds(
+    sources,
+    deferredCounters,
+    (trigger) =>
+      humanAskedTriggers.has(trigger)
+      || deferredSources.has(trigger)
+      || countedTriggers.has(trigger),
+  );
+
+  result.deferredTriggers.push(...heldTriggers.counters);
+
   let healedTotal = 0;
   let tempHpGranted = 0;
 
@@ -2448,6 +2860,7 @@ export function processTurnEffects(
       isEffectDormant(effect)
       || !sourceHasDamage(source)
       || humanAskedTriggers.has(trigger)
+      || heldTriggers.held.has(trigger)
       || (instance && effect.aura && !effect.aura.applyToSelf)
       || !allowTrigger(source)
     ) {
@@ -2545,6 +2958,7 @@ export function processTurnEffects(
       || humanAskedTriggers.has(trigger)
       || countedTriggers.has(trigger)
       || deferredSources.has(trigger)
+      || heldTriggers.held.has(trigger)
       || (instance && removedIds.has(effect.id))
       || !allowTrigger(source)
     ) {
@@ -2659,6 +3073,12 @@ export function applyEntryEffect(
   saveOutcome: TurnSaveOutcome | null,
   options: EntryEffectOptions = {},
 ): EntryEffectResult {
+  if (
+    missesSaveFailThreshold(effect.applySave, saveOutcome, saveOutcome?.dc ?? 0)
+  ) {
+    return { damageOutcome: null, saveOutcome, statusApplied: false };
+  }
+
   const ambientEffects = options.ambientEffects ?? [];
   const stats = resolveActorStats(entity, [...ambientEffects]);
 
@@ -2881,12 +3301,19 @@ export interface SelfTriggerReport {
   results: EntryEffectResult[];
 }
 
+/** Ответ владельца на вопрос одного срабатывания */
+export interface SelfTriggerAnswer {
+  /** Выбранные варианты цены; у срабатывания без цены набор пустой */
+  pickIds: ReadonlySet<string>;
+  /** Выбранный вариант срабатывания «на выбор» */
+  variantId?: string;
+}
+
 /**
  * Ответы владельца на вопросы срабатываний, заданные заранее: ключ
- * срабатывания ({@link selfTriggerKey}) — выбранные варианты цены; у
- * срабатывания без цены набор пустой. Нет ключа — согласия нет.
+ * срабатывания ({@link selfTriggerKey}) — его ответ. Нет ключа — согласия нет.
  */
-export type SelfTriggerAnswers = ReadonlyMap<string, ReadonlySet<string>>;
+export type SelfTriggerAnswers = ReadonlyMap<string, SelfTriggerAnswer>;
 
 /**
  * Ключ срабатывания в ответах владельца: источник эффекта и срабатывание.
@@ -2901,37 +3328,94 @@ export function selfTriggerKey(source: EffectTriggerSource): string {
 /**
  * Цена срабатывания, о котором владельца спросили заранее: списывается по его
  * ответу. Цена не по карману, согласия нет или выбранного варианта уже не
- * стало — срабатывание не состоится, и об этом есть строка сводки.
+ * стало — срабатывание не состоится, и об этом есть строка сводки. У
+ * срабатывания «на выбор» платится цена выбранного варианта, и сводка
+ * называет вариант.
  *
  * @param entity - субъект (меняется)
- * @param source - срабатывание с источником
- * @param pickIds - ответ владельца; нет — согласия не было
+ * @param rawSource - срабатывание с источником
+ * @param answer - ответ владельца; нет — согласия не было
  * @returns срабатывание с числами либо строка сводки — почему оно отменено
  */
 function settleAnsweredTriggerPay(
   entity: DnDSceneEntity,
-  source: EffectTriggerSource,
-  pickIds: ReadonlySet<string> | undefined,
+  rawSource: EffectTriggerSource,
+  answer: SelfTriggerAnswer | undefined,
 ): PreparedTriggerSource | string {
+  const { name } = rawSource.effect;
+
+  // Цену не по карману владельцу не предлагали — ответа нет не из-за отказа.
+  // У срабатывания «на выбор» своей цены нет: варианты не по карману в вопрос
+  // не попали
+  const unaffordable = describeTriggerShortfall(entity, rawSource);
+
+  if (unaffordable) {
+    return unaffordable;
+  }
+
+  if (!answer) {
+    return `${name}: ${TRIGGER_ASK_CHAT_NOTES.declined}`;
+  }
+
+  const variant = rawSource.trigger.variants?.find(
+    (entry) => entry.id === answer.variantId,
+  );
+
+  if (triggerHasVariants(rawSource.trigger) && !variant) {
+    return `${name}: ${TRIGGER_VARIANT_CHAT_NOTES.gone}`;
+  }
+
+  const source = variant ? withTriggerVariant(rawSource, variant) : rawSource;
+  const settled = settleAnsweredSourcePay(entity, source, answer.pickIds);
+
+  return variant && typeof settled !== 'string'
+    ? {
+        ...settled,
+        notes: [formatTriggerVariantNote(name, variant), ...settled.notes],
+      }
+    : settled;
+}
+
+/**
+ * Цена срабатывания без вариантов по выбору владельца.
+ *
+ * @param entity - субъект (меняется)
+ * @param source - срабатывание с источником
+ * @param pickIds - выбранные варианты цены
+ * @returns срабатывание с числами либо строка сводки — почему оно отменено
+ */
+function settleAnsweredSourcePay(
+  entity: DnDSceneEntity,
+  source: EffectTriggerSource,
+  pickIds: ReadonlySet<string>,
+): PreparedTriggerSource | string {
+  return (
+    describeTriggerShortfall(entity, source)
+    ?? payTriggerPrice(entity, source, pickIds)
+    ?? `${source.effect.name}: ${TRIGGER_ASK_CHAT_NOTES.payGone}`
+  );
+}
+
+/**
+ * Строка сводки «цена не по карману» для срабатывания с ценой.
+ *
+ * @param entity - субъект: по его листу считается цена
+ * @param source - срабатывание с источником
+ * @returns строка сводки либо `null`, если цены нет или её хватает
+ */
+function describeTriggerShortfall(
+  entity: DnDSceneEntity,
+  source: EffectTriggerSource,
+): string | null {
   const { pay } = source.trigger;
-  const { name } = source.effect;
 
   const shortfall = pay
     ? planEffectPay(entity, pay, buildTriggerPayContext(source)).shortfall
     : null;
 
-  if (shortfall !== null) {
-    return `${name}: ${TRIGGER_ASK_CHAT_NOTES.unaffordable} (${shortfall})`;
-  }
-
-  if (!pickIds) {
-    return `${name}: ${TRIGGER_ASK_CHAT_NOTES.declined}`;
-  }
-
-  return (
-    payTriggerPrice(entity, source, pickIds)
-    ?? `${name}: ${TRIGGER_ASK_CHAT_NOTES.payGone}`
-  );
+  return shortfall === null
+    ? null
+    : `${source.effect.name}: ${TRIGGER_ASK_CHAT_NOTES.unaffordable} (${shortfall})`;
 }
 
 /** С чем выполняются срабатывания на самой сущности */
@@ -2983,6 +3467,11 @@ export function settleSelfTriggerSources(
     // О срабатывании спросили владельца заранее: решает его ответ
     const answered =
       answers !== undefined && triggerAsksPermission(source.trigger);
+
+    // Вариант выбирает только человек: без вопроса выполнять нечего
+    if (!answered && triggerHasVariants(source.trigger)) {
+      continue;
+    }
 
     // Лимит и заряд срабатывание с ценой или вопросом тратит после оплаты и
     // согласия: не хватило ресурса или отказались — «раз в ход» остаётся
@@ -3094,12 +3583,18 @@ export function settleTriggerOutcome(
   const healed =
     restored !== null && (restored.healed > 0 || restored.tempHp > 0);
 
-  const { applied, removes } = applyTriggerEffectActions(
+  const { applied, removes, refreshes } = applyTriggerEffectActions(
     recipient,
     source,
     passed,
     options,
   );
+
+  // Срок продлевается эффекту субъекта, кому бы ни достались действия
+  const refreshed =
+    refreshes
+    && recipient !== subject
+    && refreshCarrierDuration(subject, source.effect, options);
 
   const removed =
     removes
@@ -3119,7 +3614,7 @@ export function settleTriggerOutcome(
         ? { ...healing, ...restored, rolled: healing.healed }
         : null,
     saveOutcome: save,
-    statusApplied: applied || healed || removed,
+    statusApplied: applied || healed || removed || refreshed,
   };
 }
 
@@ -3201,24 +3696,53 @@ export function runAttackRollTriggers(
   role: EffectTriggerAttackRole,
   options: AttackRollTriggerOptions = {},
 ): AttackRollTriggersResult {
-  const usageBefore = JSON.stringify(entity.system.effectUsage ?? null);
-  const removedIds = new Set<string>();
-
   const eventData = withSceneSight(
-    withCombatRound(
-      {
-        other: options.other,
-        roll: options.roll,
-        ...(options.attack ? { attack: options.attack } : {}),
-      },
-      options.combatRound,
+    withActiveTurn(
+      withCombatRound(
+        {
+          other: options.other,
+          roll: options.roll,
+          ...(options.attack ? { attack: options.attack } : {}),
+        },
+        options.combatRound,
+      ),
+      options.activeTurnActorId,
     ),
     options.sight,
   );
 
+  return runClientCarrierTriggers(
+    entity,
+    listAttackRollSources(entity, role, 'client'),
+    eventData,
+    options,
+  );
+}
+
+/**
+ * Выполняет на клиенте срабатывания поступка носителя: снятие и наложения на
+ * нём самом. Общая часть броска атаки и каста. Мутирует сущность.
+ *
+ * @param entity - носитель
+ * @param sources - срабатывания события, которые выполняет клиент
+ * @param eventData - что известно о событии
+ * @param options - бой и чей ход
+ * @param options.inCombat - носитель участвует в идущем бою
+ * @param options.activeTurnActorId - чей сейчас ход
+ * @returns что изменилось
+ */
+function runClientCarrierTriggers(
+  entity: DnDSceneEntity,
+  sources: readonly EffectTriggerSource[],
+  eventData: TriggerEventData,
+  options: Pick<AttackRollTriggerOptions, 'inCombat' | 'activeTurnActorId'>,
+): AttackRollTriggersResult {
+  const usageBefore = JSON.stringify(entity.system.effectUsage ?? null);
+  const removedIds = new Set<string>();
+
   let applied = false;
 
-  for (const source of listAttackRollSources(entity, role, 'client')) {
+  for (const source of sources) {
     if (!admitTrigger(entity, source, eventData, options.inCombat)) {
       continue;
     }
@@ -3243,4 +3767,56 @@ export function runAttackRollTriggers(
     changed: removedIds.size > 0 || applied || usageChanged,
     usageChanged,
   };
+}
+
+/** С чем прогоняются срабатывания «носитель накладывает заклинание» */
+export interface SpellCastTriggerOptions extends Pick<
+  AttackRollTriggerOptions,
+  'inCombat' | 'activeTurnActorId' | 'combatRound'
+> {
+  /** Заклинание каста: есть ли вербальный компонент */
+  spell: NonNullable<TriggerEventData['spell']>;
+}
+
+/**
+ * Срабатывания «носитель накладывает заклинание», которые выполняет клиент
+ * того, кто колдует: снятие и наложения на нём самом. Засада кончается
+ * заклинанием с вербальным компонентом, «Невидимость» 2024 — любым.
+ *
+ * Срабатывание с уроном, спасброском, вопросом или действиями другим на этом
+ * событии не выполняется: сервер о касте не узнаёт.
+ *
+ * @param entity - заклинатель
+ * @returns срабатывания события, которые выполняет клиент
+ */
+export function listSpellCastSources(
+  entity: DnDSceneEntity,
+): EffectTriggerSource[] {
+  return listCarrierEventSources(entity, (effect) =>
+    listEffectEventTriggers(effect, 'spellCast').filter(
+      isClientAttackRollTrigger,
+    ),
+  );
+}
+
+/**
+ * Прогоняет срабатывания «носитель накладывает заклинание». Мутирует сущность.
+ *
+ * @param entity - заклинатель
+ * @param options - заклинание, бой и чей ход
+ * @returns что изменилось
+ */
+export function runSpellCastTriggers(
+  entity: DnDSceneEntity,
+  options: SpellCastTriggerOptions,
+): AttackRollTriggersResult {
+  return runClientCarrierTriggers(
+    entity,
+    listSpellCastSources(entity),
+    withActiveTurn(
+      withCombatRound({ spell: options.spell }, options.combatRound),
+      options.activeTurnActorId,
+    ),
+    options,
+  );
 }

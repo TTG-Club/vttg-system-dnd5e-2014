@@ -5,18 +5,16 @@
  * записи классов на акторе и вспомогательные утилиты.
  */
 
-import type {
-  AbilityType,
-  ArmorCategory,
-  SkillType,
-  SourceDefinition,
-} from '@vtt/shared';
+import type { SourceDefinition } from '@vtt/shared';
 
 import type { ActiveEffect } from './activeEffectTypes.js';
+import type { DnDCustomBonusLevels } from './customBonuses.js';
+import type { DnDSceneEntity } from './dndEntities.js';
 import type { FeatData, FeatGrantedClassSpells } from './featTypes.js';
+import type { AbilityType, ArmorCategory, SkillType } from './rulesConcepts.js';
 import type { StartingEquipmentOption } from './startingEquipment.js';
 
-import { isRecord } from '@vtt/shared';
+import { isActorEntity, isRecord } from '@vtt/shared';
 
 // ── Литеральные типы ─────────────────────────────────────────
 
@@ -284,6 +282,69 @@ export interface ClassFeatureChoiceConfig {
    * втором он выбирает два новых.
    */
   progression?: Record<string, number>;
+  /**
+   * Можно ли при повышении уровня заменить ОДИН ранее выбранный вариант на
+   * другой доступный — воззвание колдуна, манёвр, метамагию, инфузию. Нет поля
+   * — замены нет. Так же выгружает поле компендиум TTG Club
+   * ({@code VttgClass.ChoiceConfig.replacement}); когда замена разрешена на
+   * этом уровне, решает {@link canReplaceClassFeatureChoiceAt}.
+   */
+  replacement?: ClassFeatureChoiceReplacement;
+}
+
+/**
+ * Когда разрешена замена ранее выбранного варианта умения: на каждом уровне
+ * класса либо только на уровнях, где у выбора есть ступень. Значения заданы
+ * выгрузкой компендиума TTG Club — их не переименовывают.
+ */
+export const CLASS_FEATURE_CHOICE_REPLACEMENTS = [
+  'every-level',
+  'choice-levels',
+] as const;
+
+/** Режимы замены множеством — для проверки значения из записи класса */
+const CLASS_FEATURE_CHOICE_REPLACEMENT_SET: ReadonlySet<string> = new Set(
+  CLASS_FEATURE_CHOICE_REPLACEMENTS,
+);
+
+/** Режим замены выбранного варианта умения при повышении уровня */
+export type ClassFeatureChoiceReplacement =
+  (typeof CLASS_FEATURE_CHOICE_REPLACEMENTS)[number];
+
+/**
+ * Проверяет, что значение — известный режим замены. Поле приходит из
+ * компендиума как есть, и незнакомое значение должно читаться «замены нет», а
+ * не разрешать её молча.
+ *
+ * @param value - значение поля `replacement` из записи класса
+ * @returns `true`, если это режим замены, который система понимает
+ */
+export function isClassFeatureChoiceReplacement(
+  value: unknown,
+): value is ClassFeatureChoiceReplacement {
+  return (
+    typeof value === 'string' && CLASS_FEATURE_CHOICE_REPLACEMENT_SET.has(value)
+  );
+}
+
+/**
+ * Замена одного выбранного варианта умения, сделанная при повышении уровня
+ * класса: что убрали и что взяли взамен.
+ *
+ * Хранится отдельно от {@link ActorClassEntry.featureChoices}, а не правкой
+ * этого списка: так замена откатывается вместе с уровнем, на котором сделана, —
+ * итоговый набор ({@link resolveFeatureChoiceKeys}) учитывает только замены не
+ * выше уровня класса.
+ */
+export interface ActorFeatureChoiceReplacement {
+  /** Ключ умения, чей вариант заменили */
+  featureKey: string;
+  /** Уровень класса, на котором сделана замена */
+  level: number;
+  /** Ключ убранного варианта */
+  removedKey: string;
+  /** Ключ варианта, взятого взамен */
+  addedKey: string;
 }
 
 /**
@@ -574,7 +635,10 @@ export interface ClassDefinition {
    * категорию нельзя, и угаданное владение было бы хуже показанного.
    */
   armorProficienciesCustom?: string;
-  /** Владения: оружие (ключи baseType или 'simple'/'martial') */
+  /**
+   * Владения: оружие — ключи baseType, 'simple'/'martial' или категория со
+   * свойством ('martial:finesse'); см. `expandWeaponProficiencyKeys`
+   */
   weaponProficiencies: string[];
   /** Уточнение владения оружием свободным текстом; см. {@link armorProficienciesCustom} */
   weaponProficienciesCustom?: string;
@@ -711,6 +775,13 @@ export interface ActorClassEntry {
    * строкой; читать их полагается через {@link toFeatureChoiceKeys}.
    */
   featureChoices: Record<string, string[]>;
+  /**
+   * Замены выбранных вариантов, сделанные при повышении уровня, в порядке
+   * уровней. {@link featureChoices} хранит взятое, а итоговый набор — взятое
+   * с этими заменами — даёт {@link resolveFeatureChoiceKeys}. Поля нет —
+   * замен не было (так читаются и записи, сделанные до его появления).
+   */
+  featureChoiceReplacements?: ActorFeatureChoiceReplacement[];
   /**
    * Ответы игрока на выборы самого класса, подкласса и их умений
    * (`featData.choices`): ключ выбора → значения. «Гримуар монстров» — два типа
@@ -934,6 +1005,49 @@ export function newClassFeatureChoicesAt(
 }
 
 /**
+ * Можно ли на этом уровне класса заменить один ранее выбранный вариант умения.
+ *
+ * Режим задаёт настройка выбора ({@link ClassFeatureChoiceConfig.replacement}):
+ * `every-level` — на любом уровне, начиная с уровня умения; `choice-levels` —
+ * только на уровнях со ступенью выбора (уровень самого умения или ключ
+ * `progression`). Колдун 2024 меняет одно воззвание на каждом уровне колдуна,
+ * хотя новые воззвания получает не на каждом.
+ *
+ * Есть ли что менять, функция не знает: на уровне получения умения выбранного
+ * раньше ещё нет, и это решает тот, кто держит запись класса на листе.
+ *
+ * @param feature - умение класса или подкласса
+ * @param classLevel - уровень класса, который берут сейчас
+ * @returns `true` — замена на этом уровне разрешена
+ */
+export function canReplaceClassFeatureChoiceAt(
+  feature: Pick<ClassFeature, 'level' | 'choices' | 'choiceConfig'>,
+  classLevel: number,
+): boolean {
+  const config = feature.choiceConfig;
+
+  if (
+    !config
+    || classLevel < feature.level
+    || !feature.choices?.length
+    || !isClassFeatureChoiceReplacement(config.replacement)
+  ) {
+    return false;
+  }
+
+  if (config.replacement === 'every-level') {
+    return true;
+  }
+
+  return (
+    classLevel === feature.level
+    || Object.keys(config.progression ?? {}).some(
+      (levelKey) => Number(levelKey) === classLevel,
+    )
+  );
+}
+
+/**
  * Сколько вариантов берут из списка, строкой: «1» либо «1–10».
  *
  * Число выбранного растёт по уровням, и говорить о списке одним числом нельзя:
@@ -977,6 +1091,132 @@ export function toFeatureChoiceKeys(value: unknown): string[] {
 }
 
 /**
+ * Замены выбранных вариантов из записи класса на листе.
+ *
+ * Поле читается с проверкой: запись приходит с листа как есть, и замена без
+ * какого-то из ключей ничего не значит — такая отбрасывается.
+ *
+ * @param value - значение из `ActorClassEntry.featureChoiceReplacements`
+ * @returns замены в порядке записи
+ */
+export function readFeatureChoiceReplacements(
+  value: unknown,
+): ActorFeatureChoiceReplacement[] {
+  if (!Array.isArray(value)) {
+    return [];
+  }
+
+  return value.flatMap((entry): ActorFeatureChoiceReplacement[] => {
+    if (!isRecord(entry)) {
+      return [];
+    }
+
+    const { featureKey, level, removedKey, addedKey } = entry;
+
+    if (
+      typeof featureKey !== 'string'
+      || typeof removedKey !== 'string'
+      || typeof addedKey !== 'string'
+      || typeof level !== 'number'
+      || !Number.isFinite(level)
+    ) {
+      return [];
+    }
+
+    return [{ featureKey, level, removedKey, addedKey }];
+  });
+}
+
+/**
+ * Замены, сделанные не выше уровня класса.
+ *
+ * Замена принадлежит уровню, на котором сделана: класс опустили ниже — она
+ * больше не действует, и при новом взятии того же уровня записывается заново.
+ *
+ * @param value - значение из `ActorClassEntry.featureChoiceReplacements`
+ * @param classLevel - уровень класса
+ * @returns действующие замены в порядке записи
+ */
+export function featureChoiceReplacementsUpTo(
+  value: unknown,
+  classLevel: number,
+): ActorFeatureChoiceReplacement[] {
+  return readFeatureChoiceReplacements(value).filter(
+    (replacement) => replacement.level <= classLevel,
+  );
+}
+
+/**
+ * Применяет одну замену к списку выбранных вариантов: убранный вариант
+ * уступает место новому на той же позиции.
+ *
+ * Убранного в списке нет — замена ни к чему не относится, и список остаётся
+ * как был: взять вариант «просто так», без убранного, замена не может. Новый
+ * уже в списке — убранный просто уходит, второй копии не появляется.
+ *
+ * @param keys - ключи выбранных вариантов умения
+ * @param replacement - замена
+ * @param replacement.removedKey - ключ убранного варианта
+ * @param replacement.addedKey - ключ варианта, взятого взамен
+ * @returns ключи после замены
+ */
+export function applyFeatureChoiceReplacement(
+  keys: ReadonlyArray<string>,
+  replacement: Pick<ActorFeatureChoiceReplacement, 'removedKey' | 'addedKey'>,
+): string[] {
+  const removedIndex = keys.indexOf(replacement.removedKey);
+
+  if (removedIndex === -1) {
+    return [...keys];
+  }
+
+  if (keys.includes(replacement.addedKey)) {
+    return keys.filter((_key, position) => position !== removedIndex);
+  }
+
+  return keys.map((key, position) =>
+    position === removedIndex ? replacement.addedKey : key,
+  );
+}
+
+/**
+ * Итоговый набор выбранных вариантов умения на листе: взятое на уровнях с
+ * заменами, действующими на текущем уровне класса.
+ *
+ * Читать выбранное полагается только так: голый `featureChoices` после замены
+ * держал бы убранное воззвание взятым, и мастер не предложил бы его снова, а
+ * взятое взамен — предложил бы второй раз.
+ *
+ * @param entry - запись класса на листе; нет — ничего не выбрано
+ * @param featureKey - ключ умения
+ * @returns ключи выбранных вариантов
+ */
+export function resolveFeatureChoiceKeys(
+  entry:
+    | Pick<
+        ActorClassEntry,
+        'level' | 'featureChoices' | 'featureChoiceReplacements'
+      >
+    | null
+    | undefined,
+  featureKey: string,
+): string[] {
+  if (!entry) {
+    return [];
+  }
+
+  return featureChoiceReplacementsUpTo(
+    entry.featureChoiceReplacements,
+    entry.level,
+  )
+    .filter((replacement) => replacement.featureKey === featureKey)
+    .reduce(
+      applyFeatureChoiceReplacement,
+      toFeatureChoiceKeys(entry.featureChoices?.[featureKey]),
+    );
+}
+
+/**
  * Проверяет, что значение — определение класса. Хватает дискриминанта: он и
  * отличает запись класса от любой другой записи компендиума или предмета мира.
  *
@@ -1002,6 +1242,29 @@ export function getAllClassFeatures(
       (subclass) => subclass.features,
     ),
   ];
+}
+
+/**
+ * Подкласс записи класса по ключу, выбранному на листе.
+ *
+ * Одним местом, потому что подкласс персонажа ищут и лист, и мастер класса, и
+ * расчёты движка (ресурсы, пределы подготовки), — и все по одному правилу.
+ *
+ * @param classDefinition - определение класса
+ * @param subclassKey - ключ подкласса; пусто — подкласс ещё не выбран
+ * @returns подкласс; undefined — не выбран или в записи класса его нет
+ */
+export function findSubclassDefinition(
+  classDefinition: ClassDefinition,
+  subclassKey: string | null | undefined,
+): SubclassDefinition | undefined {
+  if (!subclassKey) {
+    return undefined;
+  }
+
+  return classDefinition.subclasses.find(
+    (subclass) => subclass.key === subclassKey,
+  );
 }
 
 /**
@@ -1038,18 +1301,23 @@ export function hasAbilityImprovementAtLevel(
   });
 }
 
+/** Меньше первого уровня персонаж не бывает */
+const MIN_CHARACTER_LEVEL = 1;
+
 /**
- * Вычисляет суммарный уровень персонажа из массива классов
+ * Вычисляет суммарный уровень персонажа из массива классов.
+ *
+ * Нулевого уровня у персонажа не бывает: без классов или с классами по
+ * `level: 0` (недозаполненная запись) уровень — первый. Иначе бонус
+ * мастерства, кости хитов и пороги по уровню считались бы от нуля.
  *
  * @param classes - массив классов актора (может быть undefined/пустым)
  * @returns суммарный уровень (минимум 1)
  */
 export function getTotalLevel(classes?: ActorClassEntry[]): number {
-  if (!classes || classes.length === 0) {
-    return 1;
-  }
+  const total = (classes ?? []).reduce((sum, entry) => sum + entry.level, 0);
 
-  return classes.reduce((sum, entry) => sum + entry.level, 0);
+  return Math.max(MIN_CHARACTER_LEVEL, total);
 }
 
 /**
@@ -1074,6 +1342,37 @@ export function getClassLevels(
   }
 
   return levels;
+}
+
+/**
+ * Уровни персонажа для своих бонусов: общий уровень и классы с уровнями.
+ * Читаются прямо из классов листа — от бонусов они не зависят и известны в
+ * любом окне. У существа уровней нет: источники «Уровень» там не
+ * предлагаются.
+ *
+ * Живёт рядом с {@link getTotalLevel}, а не в модуле своих бонусов: её зовёт
+ * пайплайн, и лишний импорт тяжёлого модуля менял бы порядок сборки движка.
+ *
+ * @param entity - персонаж или существо
+ * @returns уровни персонажа; у существа — пустая запись
+ */
+export function getCustomBonusLevels(
+  entity: DnDSceneEntity,
+): DnDCustomBonusLevels {
+  if (!isActorEntity(entity)) {
+    return {};
+  }
+
+  const classes = entity.system.classes ?? [];
+
+  return {
+    level: getTotalLevel(classes),
+    classes: classes.map((entry) => ({
+      key: entry.classKey,
+      label: entry.className,
+      level: entry.level,
+    })),
+  };
 }
 
 /**
@@ -1118,7 +1417,10 @@ export interface MulticlassProficiencies {
   armor: ArmorCategory[];
   /** Уточнение владения доспехами свободным текстом («только щиты») */
   armorCustom?: string;
-  /** Владения оружием (категории 'simple'/'martial' или конкретные ключи) */
+  /**
+   * Владения оружием: категории, категория со свойством ('martial:light') или
+   * конкретные ключи
+   */
   weapons: string[];
   /** Уточнение владения оружием свободным текстом */
   weaponsCustom?: string;

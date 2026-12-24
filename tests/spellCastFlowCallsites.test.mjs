@@ -34,6 +34,8 @@ const CREATURE_FLOW_PATH = 'src/client/composables/creatureSpellCast.ts';
 const ALLOWED_CALLERS = {
   'resolveSpellDamage(': [
     FLOW_PATH,
+    // Снаряды существа: формула катится на каждый снаряд, как у персонажа
+    CREATURE_FLOW_PATH,
     'src/client/composables/spellEffectTargeting.ts',
     'src/client/composables/useSpellResolution.ts',
   ],
@@ -136,6 +138,7 @@ const FLOW_FUNCTIONS = [
   'chooseSpellCastTargets',
   'proceedWithSpellCast',
   'spendSpellCastTurn',
+  'findSpellTurnRefusal',
   'commitSpellCastStart',
   'proceedWithPaidSpellCast',
   'resolveSpellCasterSource',
@@ -144,8 +147,10 @@ const FLOW_FUNCTIONS = [
   'claimCastTemplate',
   'markSpellCastApplied',
   'abandonSpellCast',
+  'claimChosenTargets',
   'settleSpellRoll',
   'resolveSpellTargets',
+  'afterHitStrikeSnapshot',
   'settleSpellRollParts',
   'settleSpellProjectileAttack',
   'settleNoRollSpellCast',
@@ -198,6 +203,9 @@ async function loadCastEnvironment(entities, { windowOpens = true } = {}) {
     ...engine,
     ...constants,
     console,
+    // Снятие засады кастом — свои тесты (`stealth.test.mjs`); у этих
+    // заклинателей засады нет
+    dispatchSpellCastTriggers: () => {},
     world,
     changeEntitySheet: writes.changeEntitySheet,
     changeEntityCombatState: writes.changeEntityCombatState,
@@ -264,6 +272,7 @@ async function loadCastEnvironment(entities, { windowOpens = true } = {}) {
     }),
     collectEffectsWithAuras: () => [],
     listAmbientEffects: () => [],
+    isEntityInCombat: () => true,
     resolveTargetedAttackRoll: () => ({ mode: 'normal' }),
     buildRollBonusEvaluator: () => () => [],
     collectProjectileRollBonuses: () => new Map(),
@@ -298,6 +307,7 @@ async function loadCastEnvironment(entities, { windowOpens = true } = {}) {
       completion.then(proceed);
     },
     applySpellTargetEffects: () => sends.push('targets:apply'),
+    createChosenEffectTargets: () => ({ apply: () => {} }),
     settleNoRollSpellTargets: () => sends.push('targets:noRoll'),
     useSpellResolution: () => ({
       resolveSpellDamage: () => sends.push('targets:resolve'),
@@ -313,13 +323,18 @@ async function loadCastEnvironment(entities, { windowOpens = true } = {}) {
     isDnDCreatureEntity: (entity) => entity?.entityType === 'creature',
   };
 
+  // Отказ при броске окна в само окно здесь не смотрится — только уведомление
+  ports.showRefusalInRollWindow = () => false;
+
   for (const name of ['refuseAction', 'refuseSpellCast']) {
     ports[name] = await loadHandler(REFUSAL_PATH, name, ports);
   }
 
-  ports.needsSpellEffectTargets = await loadHandler(
+  // Выбор снарядов — общий у персонажа и существа; правило «цели окном до
+  // каста» (`needsSpellEffectTargets`) приходит из движка
+  ports.requestProjectileTargets = await loadHandler(
     TARGETING_PATH,
-    'needsSpellEffectTargets',
+    'requestProjectileTargets',
     ports,
   );
 

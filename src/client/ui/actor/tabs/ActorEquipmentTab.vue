@@ -8,6 +8,10 @@
     DnDCurrency,
     DnDGameItem,
     DnDSceneEntity,
+    DnDUnarmedStrikeSettings,
+    InventoryDropPosition,
+    InventorySortMode,
+    KitWeights,
     Spell,
   } from '@vtt/shared/system/dnd.js';
 
@@ -19,65 +23,95 @@
     SheetRowStat,
   } from '../sheetRowTypes';
 
-  import { computed, ref, toRef } from 'vue';
+  import { useLocalStorage } from '@vueuse/core';
+  import { computed, ref, shallowRef, toRef, watch } from 'vue';
 
   import { loadCompendiumManifests } from '@/core/compendiumDataClient';
   import { startHotbarDrag } from '@/core/utils/hotbarDrag';
   import { useModalManager } from '@/shared_ui/composables/useModalManager';
   import { useChatStore } from '@/stores/chatStore';
   import { useHotbarStore } from '@/stores/hotbarStore';
-  import { DISTANCE_UNIT_SHORT, formatItemCost } from '@vtt/shared';
   import {
+    buildEntityUnarmedStrike,
     calculateWeaponAttackModifier,
     calculateWeaponDamageModifier,
+    canHoldInOffHand,
     canSpendItemUses,
     canUseItem,
+    collectDamagePartKinds,
     createInventoryItem,
     CURRENCY_OPTIONS,
     DEFAULT_CREATURE_SIZE,
-    DEFAULT_REACH_FEET,
-    describeDamagePart,
     describeWeaponAttack,
     describeWeaponDamage,
     describeWeaponDamageDisplay,
     findLoadedAmmunition,
+    formatItemCost,
+    formatWeight,
+    getInventoryGroup,
     getWeaponDamageParts,
     hasItemUseEffects,
+    INVENTORY_GROUPS,
+    INVENTORY_SORT_MODES,
     isDnDGameItem,
     isItemDepleted,
+    isKitItem,
+    isOffHandWeapon,
     isThrowableMeleeWeapon,
+    isVersatileWeapon,
     itemCostInCopper,
     listItemToggles,
     listLoadableAmmunition,
     listSourceDamageTypeChoices,
     loadWeaponAmmunition,
+    measureKitContents,
+    moveInventoryItem,
     normalizeItemQuantity,
+    planKitFill,
+    readKitContents,
     receiveIntoWallet,
+    releaseOffHandWeapon,
+    resolveHotbarIcon,
+    resolveWeaponIcon,
+    returnKitContentsToInventory,
     setItemUsesCurrent,
+    sortInventoryItems,
     spendItemUses,
     STARTING_EQUIPMENT_ITEM_KINDS,
+    takeWeaponInOffHand,
     TOOL_CATEGORIES,
     weaponUsesAmmunition,
     withLoadedAmmunition,
+    withWeaponGrip,
   } from '@vtt/shared/system/dnd.js';
 
   import { refuseWeaponAttack } from '../../../composables/actionRefusal';
   import {
+    buildAmmunitionPool,
+    findAmmunitionBag,
+  } from '../../../composables/carriedAmmunition';
+  import {
     formatDamageBonusLines,
+    formatDamageKindLabels,
     formatDamageTileFormula,
-    formatDamageTypeChoiceLabel,
     resolveDamageStatIcon,
   } from '../../../composables/damageTypeChoice';
   import { applyEntityItemUse } from '../../../composables/effectActivationUse';
   import { toggleEntityItemEffect } from '../../../composables/itemEffectToggle';
   import { useCarryingCapacity } from '../../../composables/useCarryingCapacity';
   import { useCompendiumWarmup } from '../../../composables/useCompendiumWarmup';
+  import {
+    isContainerRow,
+    useContainerItems,
+  } from '../../../composables/useContainerItems';
   import { useResolvedStats } from '../../../composables/useResolvedStats';
-  import { useWeaponIcon } from '../../../composables/useWeaponIcon';
+  import { resolveStartingEquipment } from '../../../composables/useStartingEquipment';
   import {
     createWeaponAttackPort,
     startWeaponAttack,
+    startWeaponDamageRoll,
   } from '../../../composables/weaponAttackRoll';
+  import { useWorldDistance } from '../../../composables/worldDistance';
   import {
     DND_MACRO_TYPES,
     ITEM_USE_MACRO_ICON,
@@ -99,6 +133,9 @@
   import {
     ACTOR_EQUIPMENT_TAB_LABELS,
     EQUIPMENT_AMMUNITION_BADGE,
+    EQUIPMENT_CONTAINER_LABELS,
+    EQUIPMENT_CONTAINER_OPEN_ICON,
+    EQUIPMENT_EQUIP_ACTION_ICONS,
     EQUIPMENT_EQUIP_ACTION_LABELS,
     EQUIPMENT_MENU_LABELS,
     EQUIPMENT_PURCHASE_ICON,
@@ -106,20 +143,57 @@
     EQUIPMENT_STAT_LABELS,
     FILTER_ROW_CONTROL_SIZE,
     GAME_ITEM_TRANSFER_MIME,
+    INVENTORY_GROUP_LABELS,
+    INVENTORY_REORDER_MIME,
+    INVENTORY_SORT_LABELS,
+    INVENTORY_VIEW_ICONS,
+    INVENTORY_VIEW_LABELS,
+    SHEET_FILTER_LABELS,
+    SHEET_ROW_DAMAGE_STAT_KEY,
     SHEET_ROW_MENU_LABELS,
     SHEET_ROW_TOOLTIP_LINE_BREAK,
+    WEAPON_HAND_ICONS,
     WEAPON_RANGE_TYPE_LABELS,
     WEAPON_THROWN_RANGE_LABEL,
     WEIGHT_UNIT_LABEL,
   } from '../constants';
   import CurrencyModal from '../CurrencyModal.vue';
   import EquipmentPurchaseModal from '../EquipmentPurchaseModal.vue';
+  import SheetFilterMenu from '../SheetFilterMenu.vue';
+  import SheetSearchInput from '../SheetSearchInput.vue';
   import SheetStatTile from '../SheetStatTile.vue';
+  import UnarmedStrikeModal from '../UnarmedStrikeModal.vue';
+  import UnarmedStrikeRow from '../UnarmedStrikeRow.vue';
   import { extractSpellFromGameItem } from '../utils/extractSpellFromGameItem';
-  import { formatMeleeOrRangedDistances } from '../utils/formatAttackDistances';
+  import {
+    formatMeleeOrRangedDistances,
+    resolveRecordAttackDistances,
+  } from '../utils/formatAttackDistances';
   import { formatSignedNumber } from '../utils/formatSignedNumber';
   import { formatWeaponModifierParts } from '../utils/formatWeaponModifierParts';
+  import {
+    DEFAULT_INVENTORY_SORT_MODE,
+    INVENTORY_GROUPING_STORAGE_KEY,
+    INVENTORY_SORT_STORAGE_KEY,
+    parseInventorySortMode,
+  } from '../utils/inventorySortStorage';
   import { getItemIcon } from '../utils/itemIcon';
+  import { keepMenuOpen } from '../utils/keepMenuOpen';
+
+  /** Заголовок группы предметов, над которым ничего нет */
+  const GROUP_HEADING_FLUSH_CLASS = 'mt-0';
+
+  /** Заголовок группы под другой группой или под строкой безоружного удара */
+  const GROUP_HEADING_SPACED_CLASS = 'mt-5';
+
+  /** Ключ единственной группы, когда список не поделён */
+  const UNGROUPED_LIST_KEY = 'all';
+
+  /**
+   * Список без групп: до строки безоружного удара над ним — тот же промежуток,
+   * что между строками предметов
+   */
+  const UNGROUPED_LIST_CLASS = 'mt-1';
 
   const props = defineProps<Props>();
 
@@ -140,6 +214,10 @@
     'update:equipment': [equipment: DnDGameItem[]];
     'update:currency': [currency: DnDCurrency];
     'update:carrying-capacity': [capacity: DnDCarryingCapacity];
+    /** Настройка безоружного удара; `undefined` — удар по правилам */
+    'update:unarmed-strike-settings': [
+      settings: DnDUnarmedStrikeSettings | undefined,
+    ];
     'immediate-save': [];
   }>();
 
@@ -172,6 +250,12 @@
      * инвентарь пополняют только перетаскиванием (быстрое окно), её нет
      */
     showAddButton?: boolean;
+    /**
+     * Показывать строку безоружного удара над оружием. Только у листа
+     * персонажа: у существа удары — его действия статблока, а быстрое окно
+     * снаряжения про инвентарь, не про бой
+     */
+    showUnarmedStrike?: boolean;
   }
 
   /**
@@ -179,6 +263,35 @@
    * в быстром окне лист приезжает из стора хоста без нормализации
    */
   const inventory = computed<DnDGameItem[]>(() => props.entity.equipment ?? []);
+
+  /**
+   * Чем можно стрелять: инвентарь и всё из мешков персонажа (стрелы в
+   * колчане). Только для поиска боеприпаса — в лист пишется `inventory`
+   */
+  const ammunitionPool = computed<DnDGameItem[]>(() =>
+    buildAmmunitionPool(props.entity.id, inventory.value),
+  );
+
+  /**
+   * Подпись боеприпаса в меню: остаток, а у лежащего в мешке — и мешок, чтобы
+   * стрелы из колчана и из инвентаря не путались.
+   *
+   * @param ammunition - боеприпас
+   * @returns подпись под названием
+   */
+  function describeAmmunitionOption(ammunition: DnDGameItem): string {
+    const quantity = `${EQUIPMENT_MENU_LABELS.ammunitionQuantity}${ammunition.quantity}`;
+
+    const bag = findAmmunitionBag(
+      props.entity.id,
+      inventory.value,
+      ammunition.id,
+    );
+
+    return bag
+      ? `${quantity}${EQUIPMENT_MENU_LABELS.ammunitionBagSeparator}${bag.name}`
+      : quantity;
+  }
 
   /**
    * Текущий кошелёк актёра. Нули подставляются намеренно: во вкладку попадает и
@@ -233,7 +346,7 @@
     triggerSaveIfNotEdit();
   }
 
-  const { getWeaponIcon } = useWeaponIcon();
+  const { measure } = useWorldDistance();
 
   const systemDataStore = useSystemDataStore();
   const hotbarStore = useHotbarStore();
@@ -307,45 +420,110 @@
     return found ? (WEAPON_CATEGORY_LABELS[found.category] ?? '') : '';
   }
 
-  /** Конфигурация групп предметов для разделителей */
-  const EQUIPMENT_GROUP_ORDER = [
-    { type: 'weapon', label: ACTOR_EQUIPMENT_TAB_LABELS.sectionWeapons },
-    { type: 'equipment', label: ACTOR_EQUIPMENT_TAB_LABELS.sectionEquipment },
-    { type: 'tool', label: ACTOR_EQUIPMENT_TAB_LABELS.sectionTools },
-  ];
+  /**
+   * Порядок показа предметов. Это вид списка у игрока, а не данные персонажа,
+   * поэтому он живёт в браузере и общий для всех листов
+   */
+  const sortMode = useLocalStorage<InventorySortMode>(
+    INVENTORY_SORT_STORAGE_KEY,
+    DEFAULT_INVENTORY_SORT_MODE,
+    {
+      serializer: {
+        read: parseInventorySortMode,
+        write: (mode) => mode,
+      },
+    },
+  );
+
+  /** Делить ли список на группы. Живёт там же, где порядок показа */
+  const isGroupingEnabled = useLocalStorage<boolean>(
+    INVENTORY_GROUPING_STORAGE_KEY,
+    true,
+  );
+
+  /** Строка поиска по названию предмета */
+  const searchQuery = ref('');
 
   /**
-   * Группировка предметов по типу:
-   * Оружие, Доспехи, Прочее
+   * Показывать ли поиск и меню вида: искать и упорядочивать нечего, пока
+   * предметов меньше двух. Начатый поиск поле держит — иначе последний предмет
+   * остался бы скрыт без возможности снять отбор
    */
-  const equipmentGroups = computed(() => {
-    const groups: Array<{ label: string; items: DnDGameItem[] }> = [];
+  const hasListControls = computed(
+    () => inventory.value.length > 1 || searchQuery.value.length > 0,
+  );
 
-    for (const group of EQUIPMENT_GROUP_ORDER) {
-      const items = inventory.value.filter((item) => item.type === group.type);
+  /** Список показан не как по умолчанию: отсортирован либо без групп */
+  const isViewCustomized = computed(
+    () =>
+      sortMode.value !== DEFAULT_INVENTORY_SORT_MODE
+      || !isGroupingEnabled.value,
+  );
 
-      if (items.length > 0) {
-        groups.push({ label: group.label, items });
-      }
-    }
+  /** Меню вида: раздел сортировки и переключатель групп */
+  const viewMenuItems = computed<DropdownMenuItem[]>(() => [
+    {
+      label: INVENTORY_VIEW_LABELS.sorting,
+      icon: INVENTORY_VIEW_ICONS.sorting,
+      children: INVENTORY_SORT_MODES.map((mode): DropdownMenuItem => ({
+        label: INVENTORY_SORT_LABELS[mode],
+        type: 'checkbox',
+        checked: sortMode.value === mode,
+        onSelect: keepMenuOpen,
+        onUpdateChecked: () => {
+          sortMode.value = mode;
+        },
+      })),
+    },
+    {
+      label: INVENTORY_VIEW_LABELS.grouping,
+      icon: INVENTORY_VIEW_ICONS.grouping,
+      type: 'checkbox',
+      checked: isGroupingEnabled.value,
+      onSelect: keepMenuOpen,
+      onUpdateChecked: (isChecked: boolean) => {
+        isGroupingEnabled.value = isChecked;
+      },
+    },
+  ]);
 
-    // Прочее — всё, что не weapon и не armor
-    const knownTypes = new Set(
-      EQUIPMENT_GROUP_ORDER.map((group) => group.type),
+  /** Предметы, прошедшие поиск, в выбранном порядке */
+  const shownItems = computed(() => {
+    const query = searchQuery.value.toLowerCase().trim();
+
+    return sortInventoryItems(
+      inventory.value.filter((item) => item.name.toLowerCase().includes(query)),
+      sortMode.value,
+      getShownWeight,
     );
+  });
 
-    const otherItems = inventory.value.filter(
-      (item) => !knownTypes.has(item.type),
-    );
+  /** Группа списка: без заголовка — список, показанный одним куском */
+  interface EquipmentGroup {
+    /** Ключ группы в списке */
+    key: string;
+    /** Заголовок над строками */
+    label?: string;
+    /** Предметы группы в порядке показа */
+    items: DnDGameItem[];
+  }
 
-    if (otherItems.length > 0) {
-      groups.push({
-        label: ACTOR_EQUIPMENT_TAB_LABELS.sectionOther,
-        items: otherItems,
-      });
-    }
+  /**
+   * Предметы по группам либо одним списком, если деление выключено. При
+   * ручной сортировке порядок — как в инвентаре, его и меняет перетаскивание.
+   */
+  const equipmentGroups = computed<EquipmentGroup[]>(() => {
+    const groups: EquipmentGroup[] = isGroupingEnabled.value
+      ? INVENTORY_GROUPS.map((group) => ({
+          key: group,
+          label: INVENTORY_GROUP_LABELS[group],
+          items: shownItems.value.filter(
+            (item) => getInventoryGroup(item) === group,
+          ),
+        }))
+      : [{ key: UNGROUPED_LIST_KEY, items: shownItems.value }];
 
-    return groups;
+    return groups.filter((group) => group.items.length > 0);
   });
 
   /** Категории, являющиеся настоящей бронёй (нельзя носить 2 одновременно) */
@@ -408,6 +586,33 @@
   }
 
   /**
+   * Бросает только урон оружия — плитка «Урон»: без броска попадания, ход и
+   * боеприпас не тратятся.
+   *
+   * @param sourceWeapon - оружие с формулой урона
+   */
+  function rollWeaponDamage(sourceWeapon: DnDGameItem): void {
+    startWeaponDamageRoll(
+      sourceWeapon,
+      createWeaponAttackPort(props.entity.id, refuseWeaponAttack),
+    );
+  }
+
+  /**
+   * Предмет этого списка, который сейчас тащат. Живёт в самой вкладке, а не в
+   * нагрузке события: во время `dragover` браузер нагрузку не показывает. Тем
+   * же отличается свой предмет от пришедшего с другого листа — тот приезжает
+   * из другого экземпляра вкладки, и здесь поле пусто.
+   */
+  const draggedItemId = ref<string | null>(null);
+
+  /** Строка, у которой показана черта вставки, и сторона этой строки */
+  const reorderTarget = ref<{
+    itemId: string;
+    position: InventoryDropPosition;
+  } | null>(null);
+
+  /**
    * Обработчик dragstart для перетаскивания оружия на hotbar.
    * @param event - событие dragstart
    * @param weapon - оружие
@@ -417,8 +622,7 @@
       return;
     }
 
-    const { iconName, svgContent } = getWeaponIcon(weapon.baseType);
-    const hotbarIcon = svgContent ?? iconName ?? 'tabler:target-arrow';
+    const hotbarIcon = resolveHotbarIcon(weapon, resolveWeaponIcon(weapon));
 
     startHotbarDrag(event, {
       id: weapon.id,
@@ -445,8 +649,9 @@
       id: item.id,
       type: DND_MACRO_TYPES.itemUse,
       label: `${EFFECT_USE_LABELS.hotbarPrefix}${item.name}`,
-      // Значок самого предмета, как в инвентаре, а не общий значок применения
-      icon: getItemIcon(item),
+      // Картинка или значок самого предмета, как в инвентаре, а не общий
+      // значок применения
+      icon: resolveHotbarIcon(item, getItemIcon(item)),
       ref: item.id,
       actorId: props.entity.id,
     });
@@ -459,10 +664,19 @@
    * @param item - передаваемый предмет
    */
   function handleItemDragStart(event: DragEvent, item: DnDGameItem): void {
-    // Из листа в режиме чтения и из листа в режиме правки предмет не вынимается:
-    // у получателя он появится сразу, а здесь правка либо запрещена, либо ещё
-    // не сохранена, и предмет бы размножился
-    if (!event.dataTransfer || props.isReadOnly || props.isEditMode) {
+    if (!event.dataTransfer || props.isReadOnly) {
+      return;
+    }
+
+    // Перестановка внутри списка доступна и в режиме правки: она меняет только
+    // черновик листа, как любая другая правка инвентаря
+    draggedItemId.value = item.id;
+    reorderTarget.value = null;
+    event.dataTransfer.setData(INVENTORY_REORDER_MIME, item.id);
+
+    // Из листа в режиме правки предмет наружу не вынимается: у получателя он
+    // появится сразу, а здесь правка ещё не сохранена, и предмет бы размножился
+    if (props.isEditMode) {
       return;
     }
 
@@ -486,6 +700,155 @@
       handleWeaponDragStart(event, item);
     } else if (hasItemUseEffects(item)) {
       handleItemUseDragStart(event, item);
+    }
+  }
+
+  // --- Порядок предметов ---
+
+  /**
+   * Можно ли поставить перетаскиваемый предмет к этой строке: свой предмет,
+   * другая строка, та же группа списка (если он поделён на группы). Только при ручном порядке: в
+   * отсортированном списке предмет встал бы не туда, куда показала черта.
+   *
+   * @param target - предмет строки под курсором
+   * @returns `true`, если строка принимает перестановку
+   */
+  function canReorderOnto(target: DnDGameItem): boolean {
+    const dragged = inventory.value.find(
+      (item) => item.id === draggedItemId.value,
+    );
+
+    return (
+      dragged !== undefined
+      && sortMode.value === 'manual'
+      && !props.isReadOnly
+      && dragged.id !== target.id
+      && (!isGroupingEnabled.value
+        || getInventoryGroup(dragged) === getInventoryGroup(target))
+    );
+  }
+
+  /**
+   * Показывает, куда встанет перетаскиваемый предмет. Чужую нагрузку и строку
+   * другой группы не трогает — событие идёт дальше, к листу.
+   *
+   * @param event - событие dragover строки
+   * @param target - предмет строки под курсором
+   * @param position - сторона строки, над которой курсор
+   */
+  function handleRowDragOver(
+    event: DragEvent,
+    target: DnDGameItem,
+    position: InventoryDropPosition,
+  ): void {
+    if (!canReorderOnto(target)) {
+      reorderTarget.value = null;
+
+      return;
+    }
+
+    // Событие гасим: лист не должен подсвечивать приём предмета, пока его
+    // двигают внутри собственного списка
+    event.preventDefault();
+    event.stopPropagation();
+
+    if (event.dataTransfer) {
+      event.dataTransfer.dropEffect = 'move';
+    }
+
+    // `dragover` идёт десятки раз в секунду — пишем только смену места
+    if (
+      reorderTarget.value?.itemId !== target.id
+      || reorderTarget.value.position !== position
+    ) {
+      reorderTarget.value = { itemId: target.id, position };
+    }
+  }
+
+  /**
+   * Сторона строки, с которой показать черту вставки.
+   *
+   * @param itemId - предмет строки
+   * @returns сторона либо `undefined`, если черты у строки нет
+   */
+  function getRowDropPosition(
+    itemId: string,
+  ): InventoryDropPosition | undefined {
+    return reorderTarget.value?.itemId === itemId
+      ? reorderTarget.value.position
+      : undefined;
+  }
+
+  /**
+   * Тащат ли сейчас эту строку.
+   *
+   * @param itemId - предмет строки
+   * @returns `true` у строки в пути
+   */
+  function isRowDragged(itemId: string): boolean {
+    return draggedItemId.value === itemId;
+  }
+
+  /** Убирает следы жеста: строка отпущена, где бы это ни случилось */
+  function resetItemReorder(): void {
+    draggedItemId.value = null;
+    reorderTarget.value = null;
+  }
+
+  /**
+   * Курсор ушёл со списка — черта вставки гаснет. Переход между элементами
+   * внутри списка тоже шлёт `dragleave`, поэтому смотрим, куда курсор пришёл.
+   *
+   * @param event - событие dragleave списка
+   */
+  function handleListDragLeave(event: DragEvent): void {
+    const list = event.currentTarget;
+    const next = event.relatedTarget;
+
+    if (
+      list instanceof HTMLElement
+      && next instanceof Node
+      && list.contains(next)
+    ) {
+      return;
+    }
+
+    reorderTarget.value = null;
+  }
+
+  /**
+   * Предмет отпустили над списком. Свой предмет дальше не идёт в любом случае:
+   * лист принял бы его как передачу самому себе. Если есть черта вставки —
+   * предмет встаёт туда; отпущен мимо строк — остаётся на месте.
+   *
+   * @param event - событие drop списка
+   */
+  function handleListDrop(event: DragEvent): void {
+    const itemId = draggedItemId.value;
+    const target = reorderTarget.value;
+
+    if (!itemId) {
+      return;
+    }
+
+    event.preventDefault();
+    event.stopPropagation();
+
+    resetItemReorder();
+
+    if (!target) {
+      return;
+    }
+
+    const reordered = moveInventoryItem(
+      inventory.value,
+      itemId,
+      target.itemId,
+      target.position,
+    );
+
+    if (reordered) {
+      commitEquipment(reordered);
     }
   }
 
@@ -554,8 +917,9 @@
    * @param formId - ID модалки для закрытия
    */
   function saveEquipmentEdit(updatedItem: DnDGameItem, formId: string): void {
-    // Надет ли предмет и чем заряжено оружие — состояние листа, а не записи:
-    // форма его не знает, и правка его не сбрасывает
+    // Надет ли предмет, чем заряжено оружие и где лежит содержимое мешка —
+    // состояние листа, а не записи: форма его не знает, и правка его не
+    // сбрасывает
     const equipment = inventory.value.map((item) =>
       item.id === updatedItem.id
         ? {
@@ -564,6 +928,7 @@
             ...(item.loadedAmmunitionId
               ? { loadedAmmunitionId: item.loadedAmmunitionId }
               : {}),
+            ...(item.storageId ? { storageId: item.storageId } : {}),
           }
         : item,
     );
@@ -582,6 +947,7 @@
       ...originalItem,
       name: updatedSpell.name,
       nameEn: updatedSpell.nameEn,
+      image: updatedSpell.image,
       description: updatedSpell.description,
       spellData: updatedSpell,
     };
@@ -609,9 +975,21 @@
    * хват при каждом снятии — и после надевания урон молча падал бы до меньшей
    * кости.
    *
+   * Отметка второй руки, наоборот, уходит вместе со снятием: это и есть
+   * состояние рук, и у снятого оружия она бы молча резала урон. Снятое из
+   * второй руки оружие возвращается в стопку такого же — `releaseOffHandWeapon`.
+   *
    * @param itemId - ID предмета
    */
   function toggleEquipped(itemId: string): void {
+    const toggled = inventory.value.find((item) => item.id === itemId);
+
+    if (toggled?.equipped && toggled.offHand) {
+      commitEquipment(releaseOffHandWeapon(inventory.value, itemId, true));
+
+      return;
+    }
+
     const equipment = inventory.value.map((item) =>
       item.id === itemId ? { ...item, equipped: !item.equipped } : item,
     );
@@ -629,13 +1007,73 @@
    * @param itemId - ID предмета
    */
   function toggleTwoHandedGrip(itemId: string): void {
+    // Через `withWeaponGrip`: двуручный хват снимает отметку второй руки
     const equipment = inventory.value.map((item) =>
       item.id === itemId
-        ? { ...item, twoHandedGrip: !item.twoHandedGrip }
+        ? withWeaponGrip(item, item.twoHandedGrip ? 'oneHanded' : 'twoHanded')
         : item,
     );
 
     commitEquipment(equipment);
+  }
+
+  /**
+   * Берёт оружие во вторую руку. Вторая рука одна, взятое оружие сразу надето,
+   * из стопки берётся один предмет отдельной строкой — правила в
+   * `takeWeaponInOffHand`.
+   *
+   * @param itemId - ID оружия
+   */
+  function takeInOffHand(itemId: string): void {
+    commitEquipment(takeWeaponInOffHand(inventory.value, itemId));
+  }
+
+  /**
+   * Перекладывает оружие из второй руки в основную; с таким же оружием в
+   * основной руке оно снова становится одной стопкой.
+   *
+   * @param itemId - ID оружия
+   */
+  function moveToMainHand(itemId: string): void {
+    commitEquipment(releaseOffHandWeapon(inventory.value, itemId, false));
+  }
+
+  /**
+   * Пункты меню о руках оружия: надеть сразу в нужную руку, снять, переложить.
+   * Одной кнопки «Надеть» оружию мало — ей не сказать, в какую руку.
+   *
+   * @param item - оружие, которое можно держать во второй руке
+   * @returns пункты меню
+   */
+  function buildWeaponHandMenu(item: DnDGameItem): DropdownMenuItem[] {
+    const mainHand: DropdownMenuItem = {
+      label: item.equipped
+        ? EQUIPMENT_MENU_LABELS.moveToMainHand
+        : EQUIPMENT_MENU_LABELS.equipMainHand,
+      icon: WEAPON_HAND_ICONS.mainHand,
+      onSelect: () =>
+        item.equipped ? moveToMainHand(item.id) : toggleEquipped(item.id),
+    };
+
+    const offHand: DropdownMenuItem = {
+      label: item.equipped
+        ? EQUIPMENT_MENU_LABELS.moveToOffHand
+        : EQUIPMENT_MENU_LABELS.equipOffHand,
+      icon: WEAPON_HAND_ICONS.offHand,
+      onSelect: () => takeInOffHand(item.id),
+    };
+
+    const unequip: DropdownMenuItem = {
+      label: EQUIPMENT_EQUIP_ACTION_LABELS.unequip,
+      icon: EQUIPMENT_EQUIP_ACTION_ICONS.unequip,
+      onSelect: () => toggleEquipped(item.id),
+    };
+
+    if (!item.equipped) {
+      return [mainHand, offHand];
+    }
+
+    return isOffHandWeapon(item) ? [unequip, mainHand] : [unequip, offHand];
   }
 
   /**
@@ -675,29 +1113,36 @@
   }
 
   /**
-   * Подменю «Боеприпасы» стрелкового оружия: расходуемые предметы инвентаря,
-   * отмечен тот, которым оружие выстрелит.
+   * Подменю «Боеприпасы» стрелкового оружия: расходуемые предметы инвентаря
+   * и мешков персонажа, отмечен тот, которым оружие выстрелит.
    *
    * @param weapon - оружие со свойством «Боеприпасы»
    * @returns пункт меню с подменю
    */
   function buildAmmunitionMenu(weapon: DnDGameItem): DropdownMenuItem {
-    const loadable = listLoadableAmmunition(inventory.value, weapon);
-    const current = findLoadedAmmunition(inventory.value, weapon);
+    const loadable = listLoadableAmmunition(ammunitionPool.value, weapon);
+    const current = findLoadedAmmunition(ammunitionPool.value, weapon);
 
     return {
       label: EQUIPMENT_MENU_LABELS.ammunition,
       icon: 'tabler:archery-arrow',
       children:
         loadable.length > 0
-          ? loadable.map((ammunition): DropdownMenuItem => ({
-              label: ammunition.name,
-              description: `${EQUIPMENT_MENU_LABELS.ammunitionQuantity}${ammunition.quantity}`,
-              type: 'checkbox',
-              checked: ammunition.id === current?.id,
-              onUpdateChecked: () =>
-                toggleLoadedAmmunition(weapon, ammunition.id),
-            }))
+          ? loadable.map((ammunition): DropdownMenuItem => {
+              const isLoaded = ammunition.id === current?.id;
+
+              // Заряженный боеприпас — основным цветом: одна галочка в
+              // длинном списке стрел и болтов теряется
+              return {
+                label: ammunition.name,
+                description: describeAmmunitionOption(ammunition),
+                type: 'checkbox',
+                checked: isLoaded,
+                ...(isLoaded ? { color: 'primary' } : {}),
+                onUpdateChecked: () =>
+                  toggleLoadedAmmunition(weapon, ammunition.id),
+              };
+            })
           : [{ label: EQUIPMENT_MENU_LABELS.ammunitionEmpty, disabled: true }],
     };
   }
@@ -716,7 +1161,7 @@
       return undefined;
     }
 
-    const current = findLoadedAmmunition(inventory.value, item);
+    const current = findLoadedAmmunition(ammunitionPool.value, item);
 
     if (current) {
       return {
@@ -726,7 +1171,7 @@
       };
     }
 
-    if (listLoadableAmmunition(inventory.value, item).length === 0) {
+    if (listLoadableAmmunition(ammunitionPool.value, item).length === 0) {
       return undefined;
     }
 
@@ -847,6 +1292,116 @@
   /** Типы записей, у которых на листе есть своя форма правки */
   const EDITABLE_ITEM_TYPES = new Set(['weapon', 'equipment', 'spell', 'tool']);
 
+  // --- Мешки ---
+
+  const { getContainerFillLabel, openContainer, openFilledContainer } =
+    useContainerItems();
+
+  /**
+   * Можно ли открыть мешок с этого листа. В режиме правки и у листа только
+   * для чтения — нет: открытие мешка без хранилища переписывает инвентарь на
+   * сервере, и сохранение черновика затёрло бы это.
+   *
+   * @param item - предмет инвентаря
+   * @returns `true`, если показывать «Открыть»
+   */
+  function canOpenContainer(item: DnDGameItem): boolean {
+    return !props.isReadOnly && !props.isEditMode && isContainerRow(item);
+  }
+
+  /**
+   * Открывает окно мешка из строки снаряжения.
+   *
+   * @param item - предмет-мешок
+   */
+  function openContainerRow(item: DnDGameItem): void {
+    if (isKitItem(item)) {
+      void openKitRow(item);
+
+      return;
+    }
+
+    void openContainer(props.entity.id, item.id);
+  }
+
+  /**
+   * Снимок строк снаряжения и плитки веса, пока набор наполняется при первом
+   * открытии.
+   *
+   * Открытие идёт в два шага: набор на листе становится мешком (вес падает до
+   * веса рюкзака), потом ядро заводит его хранилище с вещами. Между шагами вес
+   * и счётчик «внутри» показали бы промежуточные числа. Вкладка поэтому
+   * показывает то, что было до щелчка, и обновляется один раз — когда набор
+   * уже наполнен.
+   */
+  const heldEquipmentView = shallowRef<HeldEquipmentView | null>(null);
+
+  /**
+   * Наборы, которые прямо сейчас наполняются. Повторный щелчок «Открыть», пока
+   * грузится компендиум, иначе положил бы состав дважды.
+   */
+  const fillingKitIds = new Set<string>();
+
+  /**
+   * Открывает набор снаряжения как мешок: при первом открытии его состав
+   * собирается из компендиума и ложится внутрь, дальше набор — обычный мешок.
+   *
+   * Состав уходит ядру в запросе открытия, и мешок заводится уже наполненным:
+   * в инвентаре предметы не появляются. Шагов всё равно два — набор сначала
+   * становится мешком на листе, потом заводится хранилище, — поэтому вкладка
+   * на это время показывает снимок (`heldEquipmentView`) и обновляется один
+   * раз. Ядро состав не приняло — вещи возвращаются в инвентарь, чтобы не
+   * пропасть. Инвентарь читается заново после ожидания компендиума — пока
+   * записи грузились, лист мог измениться.
+   *
+   * @param item - набор
+   */
+  async function openKitRow(item: DnDGameItem): Promise<void> {
+    if (fillingKitIds.has(item.id)) {
+      return;
+    }
+
+    fillingKitIds.add(item.id);
+
+    try {
+      const unpacked = await resolveStartingEquipment(
+        chatStore.getSocket(),
+        readKitContents(item),
+      );
+
+      const plan = planKitFill(inventory.value, item.id, unpacked);
+
+      if (!plan) {
+        await openContainer(props.entity.id, item.id);
+
+        return;
+      }
+
+      holdEquipmentView();
+
+      commitEquipment(plan.equipment);
+
+      const isFilled = await openFilledContainer(
+        props.entity.id,
+        plan.kitItemId,
+        plan.contentItems,
+      );
+
+      if (!isFilled) {
+        commitEquipment(
+          returnKitContentsToInventory(
+            plan.equipment,
+            plan.kitItemId,
+            plan.contentItems,
+          ),
+        );
+      }
+    } finally {
+      heldEquipmentView.value = null;
+      fillingKitIds.delete(item.id);
+    }
+  }
+
   /**
    * Пункты меню строки предмета. Меню одно на правую кнопку мыши и на «⋮» в
    * конце строки: два набора действий у одной строки расходились бы.
@@ -860,18 +1415,33 @@
   function getItemMenuItems(item: DnDGameItem): DropdownMenuItem[][] {
     const gameActions: DropdownMenuItem[] = [];
 
+    if (canOpenContainer(item)) {
+      gameActions.push({
+        label: EQUIPMENT_CONTAINER_LABELS.open,
+        icon: EQUIPMENT_CONTAINER_OPEN_ICON,
+        onSelect: () => openContainerRow(item),
+      });
+    }
+
     // Надевание стоит первым и повторяет кнопку со значком слева: по одному
     // значку не всякий поймёт, что предмет им и берут в руки. Значок —
     // человечек: надевают тут и оружие, и кольцо, а рубашка обещала одежду,
     // щит же — доспех.
-    gameActions.push({
-      label: item.equipped
-        ? EQUIPMENT_EQUIP_ACTION_LABELS.unequip
-        : EQUIPMENT_EQUIP_ACTION_LABELS.equip,
-      icon: item.equipped ? 'tabler:user-off' : 'tabler:user-check',
-      disabled: isEquipDisabled(item),
-      onSelect: () => toggleEquipped(item.id),
-    });
+    // Оружию, которое можно держать во второй руке, руку называют сразу
+    if (canHoldInOffHand(item)) {
+      gameActions.push(...buildWeaponHandMenu(item));
+    } else {
+      gameActions.push({
+        label: item.equipped
+          ? EQUIPMENT_EQUIP_ACTION_LABELS.unequip
+          : EQUIPMENT_EQUIP_ACTION_LABELS.equip,
+        icon: item.equipped
+          ? EQUIPMENT_EQUIP_ACTION_ICONS.unequip
+          : EQUIPMENT_EQUIP_ACTION_ICONS.equip,
+        disabled: isEquipDisabled(item),
+        onSelect: () => toggleEquipped(item.id),
+      });
+    }
 
     // Применение — пункт предмета с эффектами «при применении»: зелье,
     // свиток, масло. Режим правки пункт не гасит: погашенный пункт молчит, а
@@ -913,7 +1483,7 @@
 
     // Хват — не разовое действие, а способ пользоваться оружием: отметка в
     // меню показывает, каким хватом оружие идёт в бой сейчас.
-    if (isVersatile(item)) {
+    if (isVersatileWeapon(item)) {
       gameActions.push({
         label: EQUIPMENT_MENU_LABELS.twoHandedGrip,
         icon: 'tabler:hand-grab',
@@ -1002,17 +1572,6 @@
       title: item.name,
       payload: JSON.stringify(item),
     });
-  }
-
-  /**
-   * Проверяет, является ли оружие универсальным (versatile)
-   * @param item - предмет из инвентаря
-   */
-  function isVersatile(item: DnDGameItem): boolean {
-    return (
-      item.type === 'weapon'
-      && Boolean(item.weaponProperties?.includes('versatile'))
-    );
   }
 
   /**
@@ -1115,37 +1674,14 @@
    * @returns подпись вида «Гром» / «Рубящий + Огонь» / «Лечение»
    */
   function weaponKindLabel(weapon: DnDGameItem): string {
-    const types = new Set<string>();
-    const typeChoices = new Set<string>();
-
     const getTypeLabel = (type: string): string =>
       damageTypeMap.value.get(type) ?? type;
 
-    let hasHealing = false;
-
-    for (const part of getWeaponDamageParts(weapon, resolvedStats.value)) {
-      const info = describeDamagePart(part);
-
-      for (const type of info.types) {
-        types.add(type);
-      }
-
-      for (const choice of info.typeChoices) {
-        typeChoices.add(formatDamageTypeChoiceLabel(choice, getTypeLabel));
-      }
-
-      if (info.isHealing) {
-        hasHealing = true;
-      }
-    }
-
-    const labels = [...[...types].map(getTypeLabel), ...typeChoices];
-
-    if (hasHealing) {
-      labels.push(ACTOR_EQUIPMENT_TAB_LABELS.healing);
-    }
-
-    return labels.join(' + ');
+    return formatDamageKindLabels(
+      collectDamagePartKinds(getWeaponDamageParts(weapon, resolvedStats.value)),
+      getTypeLabel,
+      ACTOR_EQUIPMENT_TAB_LABELS.healing,
+    ).join(' + ');
   }
 
   /**
@@ -1159,11 +1695,9 @@
   function getItemSubtitle(item: DnDGameItem): string {
     // Метательное рукопашное: им и бьют, и бросают — видны обе дальности
     if (item.type === 'weapon' && isThrowableMeleeWeapon(item)) {
-      const distances = formatMeleeOrRangedDistances({
-        reach: item.reach ?? DEFAULT_REACH_FEET,
-        range: item.range,
-        unitLabel: DISTANCE_UNIT_SHORT[item.distanceUnit ?? 'ft'],
-      });
+      const distances = formatMeleeOrRangedDistances(
+        resolveRecordAttackDistances(item, measure.value),
+      );
 
       return [
         getWeaponCategoryLabel(item.baseType),
@@ -1198,6 +1732,207 @@
   }
 
   /**
+   * Плитки атаки и урона оружия — общие у строки предмета и строки
+   * безоружного удара: обе катятся по нажатию.
+   *
+   * @param weapon - оружие (уже с заряженным боеприпасом)
+   * @returns плитки атаки и урона
+   */
+  function getWeaponCombatStats(weapon: DnDGameItem): SheetRowStat[] {
+    return [
+      {
+        key: 'attack',
+        label: EQUIPMENT_STAT_LABELS.attack,
+        value: getWeaponAttackBonusLabel(weapon),
+        tooltip: weaponAttackHint(weapon),
+        accent: true,
+        rollable: true,
+      },
+      {
+        key: SHEET_ROW_DAMAGE_STAT_KEY,
+        label: EQUIPMENT_STAT_LABELS.damage,
+        value: weaponDamageFormulaLabel(weapon),
+        accent: true,
+        rollable: true,
+        ...weaponDamageStatExtras(weapon),
+      },
+    ];
+  }
+
+  // --- Безоружный удар ---
+
+  /**
+   * Безоружный удар листа — тем же входом движка, что у полки действий: с
+   * настройкой из черновика листа, поэтому правка видна до «Сохранить»
+   */
+  const unarmedStrike = computed(() => buildEntityUnarmedStrike(props.entity));
+
+  /** Плитки атаки и урона строки удара */
+  const unarmedStrikeStats = computed(() =>
+    getWeaponCombatStats(unarmedStrike.value),
+  );
+
+  const isUnarmedStrikeModalOpen = ref(false);
+
+  /**
+   * Отступ заголовка группы предметов. Первая группа прижата к верху списка,
+   * только когда над ней ничего нет: под строкой безоружного удара ей нужен
+   * тот же отступ, что и между группами, иначе заголовок липнет к строке.
+   *
+   * @param index - место группы в списке
+   * @returns класс отступа сверху
+   */
+  function getGroupHeadingClass(index: number): string {
+    return index === 0 && !props.showUnarmedStrike
+      ? GROUP_HEADING_FLUSH_CLASS
+      : GROUP_HEADING_SPACED_CLASS;
+  }
+
+  function openUnarmedStrikeModal(): void {
+    isUnarmedStrikeModalOpen.value = true;
+  }
+
+  /** Удар с плитки «Атака» — тем же путём, что удар оружием листа */
+  function rollUnarmedStrike(): void {
+    openRollModal(unarmedStrike.value);
+  }
+
+  /** Только урон удара — плитка «Урон» */
+  function rollUnarmedStrikeDamage(): void {
+    rollWeaponDamage(unarmedStrike.value);
+  }
+
+  /**
+   * Отдаёт настройку удара хозяину листа — так же, как грузоподъёмность: в
+   * режиме правки она копится в черновике до «Сохранить», вне его пишется
+   * сразу.
+   *
+   * @param settings - настройка из окна; `undefined` — удар по правилам
+   */
+  function applyUnarmedStrikeSettings(
+    settings: DnDUnarmedStrikeSettings | undefined,
+  ): void {
+    if (props.isReadOnly) {
+      return;
+    }
+
+    emit('update:unarmed-strike-settings', settings);
+
+    triggerSaveIfNotEdit();
+  }
+
+  // --- Вес набора до первого открытия ---
+
+  /**
+   * Вес неоткрытых наборов по их составу: id набора → вес мешка и вещей.
+   *
+   * У набора, пока его не открыли, записан книжный вес целиком, а внутри
+   * пусто. После открытия вес делится на рюкзак и содержимое — и числа в
+   * строке менялись бы на глазах. Поэтому состав взвешивается заранее, и
+   * строка сразу показывает то, что будет после открытия.
+   */
+  const kitWeights = ref<ReadonlyMap<string, KitWeights>>(new Map());
+
+  /**
+   * Наборы, чей состав прямо сейчас взвешивается. Каждый взвешенный набор
+   * меняет `kitWeights` и заново будит наблюдатель — без этой отметки он
+   * запросил бы компендиум по второму разу для тех, что ещё в пути.
+   */
+  const measuringKitIds = new Set<string>();
+
+  /** Неоткрытые наборы инвентаря, которые ещё не взвешены */
+  const unmeasuredKits = computed(() =>
+    inventory.value.filter(
+      (item) => isKitItem(item) && !kitWeights.value.has(item.id),
+    ),
+  );
+
+  /**
+   * Взвешивает состав набора по записям компендиума и запоминает итог.
+   *
+   * @param kit - неоткрытый набор
+   */
+  async function measureKit(kit: DnDGameItem): Promise<void> {
+    if (measuringKitIds.has(kit.id)) {
+      return;
+    }
+
+    measuringKitIds.add(kit.id);
+
+    try {
+      const unpacked = await resolveStartingEquipment(
+        chatStore.getSocket(),
+        readKitContents(kit),
+      );
+
+      // Состав не собрался (нет связи с миром) — взвешивать нечего: нули
+      // вместо книжного веса обманули бы игрока
+      if (unpacked.length === 0) {
+        return;
+      }
+
+      kitWeights.value = new Map(kitWeights.value).set(
+        kit.id,
+        measureKitContents(unpacked),
+      );
+    } finally {
+      measuringKitIds.delete(kit.id);
+    }
+  }
+
+  // Каждый взвешенный набор уходит из `unmeasuredKits`, поэтому наблюдатель,
+  // сам же меняющий `kitWeights`, останавливается: взвешивать больше некого.
+  // Сбой загрузки компендиума набор не помечает — строка покажет книжный вес
+  watch(
+    unmeasuredKits,
+    (kits) => {
+      for (const kit of kits) {
+        measureKit(kit).catch(() => {
+          // Компендиум не ответил: строка остаётся с книжным весом
+        });
+      }
+    },
+    { immediate: true },
+  );
+
+  /**
+   * Взвешенный состав предмета — только пока он неоткрытый набор: у открытого
+   * вес уже записан в самом предмете и в хранилище, и старый замер ему не указ.
+   *
+   * @param item - предмет снаряжения
+   * @returns вес мешка и вещей либо `undefined`
+   */
+  function findKitWeights(item: DnDGameItem): KitWeights | undefined {
+    return isKitItem(item) ? kitWeights.value.get(item.id) : undefined;
+  }
+
+  /**
+   * Вес в строке предмета: у неоткрытого набора — вес его рюкзака, как будет
+   * после открытия; у остальных — записанный.
+   *
+   * @param item - предмет снаряжения
+   * @returns вес для плитки
+   */
+  function getShownWeight(item: DnDGameItem): number {
+    return findKitWeights(item)?.bagWeight ?? item.weight;
+  }
+
+  /**
+   * Подпись «внутри» в строке мешка: у неоткрытого набора — вес его состава,
+   * у остальных — вес того, что лежит в хранилище.
+   *
+   * @param item - предмет-мешок
+   * @returns подпись заполненности
+   */
+  function getShownContainerFill(item: DnDGameItem): string {
+    const measured = findKitWeights(item);
+
+    return measured
+      ? formatWeight(measured.contentsWeight)
+      : getContainerFillLabel(item);
+  }
+
+  /**
    * Плитки параметров строки: боевой параметр предмета (атака и урон оружия,
    * КД доспеха, бонус инструмента), затем цена и вес.
    *
@@ -1211,25 +1946,10 @@
 
     if (item.type === 'weapon' && item.damageParts?.length) {
       // Числа — как у выстрела: бонус заряженного боеприпаса в счёте
-      const weapon = withLoadedAmmunition(inventory.value, item);
-
       stats.push(
-        {
-          key: 'attack',
-          label: EQUIPMENT_STAT_LABELS.attack,
-          value: getWeaponAttackBonusLabel(weapon),
-          tooltip: weaponAttackHint(weapon),
-          accent: true,
-          rollable: true,
-        },
-        {
-          key: 'damage',
-          label: EQUIPMENT_STAT_LABELS.damage,
-          value: weaponDamageFormulaLabel(weapon),
-          accent: true,
-          rollable: true,
-          ...weaponDamageStatExtras(weapon),
-        },
+        ...getWeaponCombatStats(
+          withLoadedAmmunition(ammunitionPool.value, item),
+        ),
       );
     } else if (item.type === 'equipment' && item.baseArmorAC) {
       // Щит прибавляет к классу доспеха, а не задаёт его — и показан прибавкой
@@ -1278,12 +1998,23 @@
       });
     }
 
-    if (item.weight > 0) {
+    const shownWeight = getShownWeight(item);
+
+    if (shownWeight > 0) {
       stats.push({
         key: 'weight',
         label: WEIGHT_UNIT_LABEL,
-        value: String(item.weight),
+        value: String(shownWeight),
         tooltip: EQUIPMENT_STAT_HINTS.weight,
+      });
+    }
+
+    if (isContainerRow(item)) {
+      stats.push({
+        key: 'containerFill',
+        label: EQUIPMENT_CONTAINER_LABELS.fill,
+        value: getShownContainerFill(item),
+        tooltip: EQUIPMENT_CONTAINER_LABELS.fillHint,
       });
     }
 
@@ -1299,7 +2030,9 @@
    */
   const equipmentRowGroups = computed(() =>
     equipmentGroups.value.map((group) => ({
+      key: group.key,
       label: group.label,
+      listClass: group.label ? undefined : UNGROUPED_LIST_CLASS,
       rows: group.items.map((item) => ({
         item,
         subtitle: getItemSubtitle(item),
@@ -1307,6 +2040,7 @@
         menuItems: getItemMenuItems(item),
         isEquipBlocked: isEquipDisabled(item),
         ammunition: getAmmunitionBadge(item),
+        canOpenContainer: canOpenContainer(item),
       })),
     })),
   );
@@ -1323,6 +2057,34 @@
       value: weightLabel.value,
     },
   ]);
+
+  // --- Вид вкладки на время наполнения набора ---
+
+  /** Снимок того, что вкладка показывает: строки снаряжения и плитка веса */
+  interface HeldEquipmentView {
+    rowGroups: typeof equipmentRowGroups.value;
+    capacityCells: typeof carryingCapacityCells.value;
+  }
+
+  /**
+   * Запоминает нынешний вид вкладки — до того, как набор начнёт наполняться.
+   */
+  function holdEquipmentView(): void {
+    heldEquipmentView.value = {
+      rowGroups: equipmentRowGroups.value,
+      capacityCells: carryingCapacityCells.value,
+    };
+  }
+
+  /** Строки снаряжения для показа: живые либо снимок на время наполнения */
+  const shownEquipmentRowGroups = computed(
+    () => heldEquipmentView.value?.rowGroups ?? equipmentRowGroups.value,
+  );
+
+  /** Плитка веса для показа: живая либо снимок на время наполнения */
+  const shownCarryingCapacityCells = computed(
+    () => heldEquipmentView.value?.capacityCells ?? carryingCapacityCells.value,
+  );
 
   /** Размер листа для расчёта грузоподъёмности */
   const actorSize = computed(
@@ -1535,22 +2297,28 @@
 </script>
 
 <template>
-  <div class="flex min-h-50 flex-1 flex-col space-y-1">
+  <div
+    class="flex min-h-50 flex-1 flex-col space-y-1"
+    @dragleave="handleListDragLeave"
+    @drop="handleListDrop"
+  >
     <!-- Переносимый вес + деньги / валюта (Вплотную к табам) -->
     <div
-      v-if="showCarryingCapacity || showCurrency || canAddItems"
+      v-if="
+        showCarryingCapacity || showCurrency || canAddItems || hasListControls
+      "
       class="mb-5 flex flex-col gap-2"
     >
       <!-- Обёртка-flex: плитка занимает ширину по содержимому, а не всю
-        строку. «Добавить» стоит в правом краю того же ряда — как на вкладке
-        заклинаний -->
+        строку. Поиск, меню вида и «Добавить» стоят в правом краю того же
+        ряда; поле и значок — те же, что в отборе заклинаний -->
       <div
-        v-if="showCarryingCapacity || canAddItems"
-        class="flex items-center gap-2"
+        v-if="showCarryingCapacity || canAddItems || hasListControls"
+        class="flex flex-wrap items-center gap-2"
       >
         <SheetStatTile
           v-if="showCarryingCapacity"
-          :cells="carryingCapacityCells"
+          :cells="shownCarryingCapacityCells"
           :tooltip="ACTOR_EQUIPMENT_TAB_LABELS.carriedWeightHint"
           :aria-label="ACTOR_EQUIPMENT_TAB_LABELS.carryingCapacitySettings"
           clickable
@@ -1558,17 +2326,29 @@
           @click="isCapacityModalOpen = true"
         />
 
-        <UButton
-          v-if="canAddItems"
-          icon="tabler:plus"
-          color="primary"
-          variant="soft"
-          :size="FILTER_ROW_CONTROL_SIZE"
-          class="ml-auto shrink-0"
-          @click.left.exact.prevent="openItemPicker"
-        >
-          {{ ACTOR_EQUIPMENT_TAB_LABELS.add }}
-        </UButton>
+        <div class="ml-auto flex shrink-0 items-center gap-1.5">
+          <template v-if="hasListControls">
+            <SheetSearchInput v-model="searchQuery" />
+
+            <SheetFilterMenu
+              :items="viewMenuItems"
+              :label="INVENTORY_VIEW_LABELS.menu"
+              :tooltip="INVENTORY_VIEW_LABELS.menuHint"
+              :active="isViewCustomized"
+            />
+          </template>
+
+          <UButton
+            v-if="canAddItems"
+            icon="tabler:plus"
+            color="primary"
+            variant="soft"
+            :size="FILTER_ROW_CONTROL_SIZE"
+            @click.left.exact.prevent="openItemPicker"
+          >
+            {{ ACTOR_EQUIPMENT_TAB_LABELS.add }}
+          </UButton>
+        </div>
       </div>
 
       <!-- Высота строки та же, что у ряда отбора на других вкладках (28px,
@@ -1610,6 +2390,17 @@
     -->
     <slot name="note" />
 
+    <!-- Безоружный удар — над оружием и при пустом инвентаре тоже: он есть
+      у каждого персонажа, в инвентаре его нет -->
+    <UnarmedStrikeRow
+      v-if="showUnarmedStrike"
+      :stats="unarmedStrikeStats"
+      :can-configure="!isReadOnly"
+      @roll="rollUnarmedStrike"
+      @roll-damage="rollUnarmedStrikeDamage"
+      @configure="openUnarmedStrikeModal"
+    />
+
     <!-- Индикатор пустого списка -->
     <div
       v-if="inventory.length === 0"
@@ -1623,17 +2414,27 @@
       {{ ACTOR_EQUIPMENT_TAB_LABELS.dropHere }}
     </div>
 
+    <!-- Поиск ничего не нашёл: пустое место объясняет, почему список пуст -->
+    <div
+      v-else-if="shownEquipmentRowGroups.length === 0"
+      class="flex items-center justify-center rounded-lg border border-dashed border-default p-8 text-center text-sm text-dimmed"
+    >
+      {{ SHEET_FILTER_LABELS.empty }}
+    </div>
+
     <!-- Список предметов с разделителями -->
     <template v-if="inventory.length > 0">
       <div
-        v-for="(group, index) in equipmentRowGroups"
-        :key="group.label"
+        v-for="(group, index) in shownEquipmentRowGroups"
+        :key="group.key"
         class="flex flex-col"
+        :class="group.listClass"
       >
-        <!-- Разделитель -->
+        <!-- Разделитель; у списка без групп его нет -->
         <h4
+          v-if="group.label"
           class="mb-1 text-xs font-semibold tracking-wider text-muted uppercase"
-          :class="index === 0 ? 'mt-0' : 'mt-5'"
+          :class="getGroupHeadingClass(index)"
         >
           {{ group.label }}
         </h4>
@@ -1648,12 +2449,19 @@
             :menu-items="row.menuItems"
             :is-equip-blocked="row.isEquipBlocked"
             :ammunition="row.ammunition"
+            :can-open-container="row.canOpenContainer"
             :is-edit-mode="isEditMode"
+            :resolve-is-dragged="isRowDragged"
+            :resolve-drop-position="getRowDropPosition"
             @open="openDetailModal(row.item)"
             @toggle-equip="toggleEquipped(row.item.id)"
             @roll="openRollModal(row.item)"
+            @roll-damage="rollWeaponDamage(row.item)"
             @update:quantity="updateItemQuantity(row.item.id, $event)"
             @dragstart="handleItemDragStart($event, row.item)"
+            @dragover="handleRowDragOver"
+            @dragend="resetItemReorder"
+            @open-container="openContainerRow(row.item)"
           />
         </div>
       </div>
@@ -1697,6 +2505,15 @@
     :strength="strength"
     :actor-size="actorSize"
     @apply="applyCarryingCapacity"
+  />
+
+  <!-- Настройка безоружного удара: разбор и свои бонусы -->
+  <UnarmedStrikeModal
+    v-if="showUnarmedStrike"
+    v-model:open="isUnarmedStrikeModalOpen"
+    :entity="entity"
+    :stats="resolvedStats"
+    @apply="applyUnarmedStrikeSettings"
   />
 
   <!-- Модалка редактирования кошелька -->

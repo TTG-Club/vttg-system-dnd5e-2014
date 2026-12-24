@@ -1,35 +1,58 @@
 import type {
+  RequestCardAction,
+  RequestCardPickOption,
+  RequestedRollCard,
   RequestedRollPrompt,
   RequestedRollReply,
 } from '@/core/systems/uiSystemRegistry';
 import type {
   AbilityCheckRequestPayload,
+  ActionRechargeRequestPayload,
+  EffectPromptOption,
   EffectPromptRequestPayload,
   SaveOverrideRequestPayload,
+  SavingThrowRequestPayload,
+  SavingThrowResult,
+  TargetChoiceCandidate,
   TargetChoiceRequestPayload,
 } from '@vtt/shared/system/dnd.js';
 
 import type { SavingThrowTarget } from './useSpellSavingThrows';
 
 import { useModalManager } from '@/shared_ui/composables/useModalManager';
+import { useWorldStore } from '@/stores/worldStore';
 import {
+  buildSaveRequestBatchKey,
+  EFFECT_PROMPT_CONFIRM,
   findSaveOverride,
   formatSaveOverrideQuestion,
+  isDndCreature,
+  mayDecideSaveWithoutRoll,
   parseAbilityCheckRequestPayload,
+  parseActionRechargeRequestPayload,
   parseEffectPromptRequestPayload,
   parseSaveOverrideRequestPayload,
   parseSavingThrowRequestPayload,
   parseTargetChoiceRequestPayload,
+  readAutoRecharge,
   resolveAutoSaves,
   SAVE_OVERRIDE_ACCEPT,
   SAVE_OVERRIDE_DECLINE,
   SAVE_OVERRIDE_OPTIONS,
+  SAVING_THROW_DECLINED_ANSWER,
 } from '@vtt/shared/system/dnd.js';
 
 import {
-  EFFECT_QUESTION_PROMPT_MODAL,
-  EFFECT_TARGET_PROMPT_MODAL,
+  EFFECT_QUESTION_PROMPT_LABELS,
+  REQUEST_ANSWER_CHAT,
+  REQUEST_CARD,
+  SAVE_REQUEST_CARD,
 } from '../ui/effect/constants';
+import {
+  answerActionRechargeInTurn,
+  openActionRechargeModal,
+} from './actionRechargeRoll';
+import { postRequestAnswerToChat } from './requestAnswerChat';
 import { openRequestedCheckModal } from './requestedCheckRoll';
 import {
   answerWithSaveOverride,
@@ -50,26 +73,192 @@ const REQUESTED_ROLL_MODAL_KEY_PREFIX = 'roll-request:';
 /**
  * Окна открытых запросов: идентификатор запроса → идентификатор окна.
  *
- * Ядро может позвать слот по одному запросу повторно (адресат перезагрузил
- * страницу, ГМ взял бросок на себя). Второе окно тогда не открывается —
- * менеджер поднимает прежнее и отдаёт `null`, — но закрывать по снятию
- * запроса всё равно нужно именно его.
+ * Ядро может позвать слот по одному запросу повторно: адресат переподключился
+ * или нажал на карточке центра запросов «К окну броска». Второе окно тогда не
+ * открывается — прежнее поднимается наверх (и разворачивается из шторки), а
+ * закрывать по снятию запроса всё равно нужно именно его.
  */
 const openRequestModals = new Map<string, string>();
+
+/** Спасбросок по чужому запросу, ждущий решения на карточке */
+interface PendingSaveCard {
+  request: RequestedRollPrompt;
+  reply: RequestedRollReply;
+  target: SavingThrowTarget;
+  /**
+   * Одно действие, к которому относится запрос (`buildSaveRequestBatchKey`):
+   * «Бросить за всех» бросает только за цели этого действия
+   */
+  batchKey: string;
+  /** Замок «ответить ровно один раз» */
+  settle: RequestSettler;
+  /** Показать (или обновить) карточку */
+  present: () => void;
+  /**
+   * Окно броска спрятали крестиком: само оно больше не откроется — только
+   * кнопкой «Бросить» на карточке
+   */
+  windowHidden: boolean;
+}
+
+/**
+ * Спасброски по чужим запросам, ждущие решения: идентификатор запроса →
+ * карточка. Запросов по одной области приходит столько, сколько целей, и
+ * каждая цель решается отдельно; по этому учёту окна броска открываются по
+ * очереди, карточки показывают «бросить за всех», а закрытие одного окна не
+ * теряет остальные запросы.
+ */
+const pendingSaveCards = new Map<string, PendingSaveCard>();
 
 /** Что не открылось — строка консоли, когда окно запроса не показалось */
 const REQUEST_MODAL_FAILURES = {
   save: 'Окно спасброска не открылось',
   check: 'Окно проверки не открылось',
-  choice: 'Окно выбора цели не открылось',
-  question: 'Плашка вопроса не открылась',
+  recharge: 'Окно перезарядки не открылось',
 } as const;
 
 /**
- * Ответ из окна запроса: `respond` говорит инициатору, что выбрали. Зовётся
- * не больше раза — повтор молча пропускается.
+ * Ответ из окна или карточки запроса: `respond` говорит инициатору, что
+ * выбрали. Зовётся не больше раза — повтор молча пропускается.
  */
 type RequestSettler = (respond?: () => void) => void;
+
+/**
+ * Замок «ответить ровно один раз».
+ *
+ * @param onSettled - что сделать при первом срабатывании замка, до ответа
+ * @returns замок ответа
+ */
+function createRequestSettler(onSettled?: () => void): RequestSettler {
+  let settled = false;
+
+  return (respond) => {
+    if (settled) {
+      return;
+    }
+
+    settled = true;
+    onSettled?.();
+    respond?.();
+  };
+}
+
+/**
+ * Показывает вопрос по чужому запросу карточкой центра запросов ядра.
+ *
+ * По запросу отвечают РОВНО один раз: снятие запроса ядром (ответил другой
+ * ведущий, инициатор отозвал, истёк срок) закрывает тот же замок, и поздний
+ * щелчок по карточке ответа уже не шлёт. Карточку ядро снимает само.
+ *
+ * @param reply - ответ инициатору
+ * @param build - собирает карточку; получает замок ответа
+ */
+function presentTrackedRequestCard(
+  reply: RequestedRollReply,
+  build: (settle: RequestSettler) => RequestedRollCard,
+): void {
+  const settle = createRequestSettler();
+
+  reply.onCancelled(() => {
+    settle();
+  });
+
+  reply.present(build(settle));
+}
+
+/**
+ * Ответ словами для чата: подпись выбранного варианта.
+ *
+ * @param options - варианты ответа
+ * @param optionId - выбранный вариант
+ * @returns подпись варианта, а без неё — его ключ
+ */
+function describeChosenOption(
+  options: readonly EffectPromptOption[],
+  optionId: string,
+): string {
+  return options.find((option) => option.id === optionId)?.label ?? optionId;
+}
+
+/**
+ * Выбранные цели словами для чата: имена через запятую или «без цели».
+ *
+ * @param candidates - кандидаты из запроса
+ * @param chosenIds - выбранные цели
+ * @returns строка ответа
+ */
+function describeChosenTargets(
+  candidates: readonly TargetChoiceCandidate[],
+  chosenIds: readonly string[],
+): string {
+  const names = candidates
+    .filter((candidate) => chosenIds.includes(candidate.id))
+    .map((candidate) => candidate.name);
+
+  return names.length > 0
+    ? names.join(REQUEST_ANSWER_CHAT.namesSeparator)
+    : REQUEST_ANSWER_CHAT.noTargets;
+}
+
+/**
+ * Цвет кнопки ответа: согласие выделено, остальные варианты нейтральны.
+ * Согласие — вариант «да» / «преуспеть», а без него — первый в списке.
+ *
+ * @param options - варианты ответа
+ * @returns кнопки карточки
+ */
+function buildQuestionActions(
+  options: readonly EffectPromptOption[],
+): RequestCardAction[] {
+  const affirmativeIds: readonly string[] = [
+    EFFECT_PROMPT_CONFIRM.yes,
+    SAVE_OVERRIDE_ACCEPT,
+  ];
+
+  const affirmative =
+    options.find((option) => affirmativeIds.includes(option.id)) ?? options[0];
+
+  const affirmativeStyle: Pick<RequestCardAction, 'color'> = {
+    color: 'primary',
+  };
+
+  return options.map((option): RequestCardAction => ({
+    id: option.id,
+    label: option.label,
+    ...(option.hint ? { hint: option.hint } : {}),
+    ...(option.id === affirmative?.id ? affirmativeStyle : {}),
+  }));
+}
+
+/**
+ * Пояснение «что случится по согласию» мелким шрифтом карточки.
+ *
+ * @param effectSummary - что случится, если известно
+ * @returns строка пояснения либо `undefined`
+ */
+function formatSummaryDetails(effectSummary?: string): string | undefined {
+  return effectSummary
+    ? `${EFFECT_QUESTION_PROMPT_LABELS.summaryPrefix}${effectSummary}`
+    : undefined;
+}
+
+/**
+ * Вариант выбора цели на карточке: имя и хиты пояснением.
+ *
+ * @param candidate - кандидат из нагрузки запроса
+ * @returns вариант выбора карточки
+ */
+function toPickOption(candidate: TargetChoiceCandidate): RequestCardPickOption {
+  const { hpHintPrefix, hpHintJoiner } = REQUEST_CARD;
+
+  return candidate.hp
+    ? {
+        id: candidate.id,
+        label: candidate.name,
+        hint: `${hpHintPrefix}${candidate.hp.current}${hpHintJoiner}${candidate.hp.max}`,
+      }
+    : { id: candidate.id, label: candidate.name };
+}
 
 /**
  * Открывает окно по чужому запросу и держит его на учёте.
@@ -77,8 +266,14 @@ type RequestSettler = (respond?: () => void) => void;
  * По запросу отвечают РОВНО один раз. Закрытие окна ядром (запрос сняли:
  * бросил ГМ, инициатор отозвал, истёк срок) тоже проходит через этот замок:
  * иначе закрытие окна прислало бы вслед лишний `decline`. Окно по запросу,
- * доставленному повторно (адресат переподключился), второй раз не открывается
- * — ответит первое, со своим замком.
+ * доставленному повторно (адресат переподключился, нажал «К окну броска» на
+ * карточке центра запросов), второй раз не открывается — прежнее поднимается
+ * наверх и разворачивается из шторки; ответит оно, со своим замком.
+ *
+ * Крестик окна — НЕ отказ: человек прячет окно, чтобы посмотреть, что
+ * происходит на сцене, а запрос ждёт дальше. Окно снимается с учёта (`hide`),
+ * и щелчок по карточке центра запросов откроет его заново. Отказ — отдельная
+ * кнопка-иконка рядом с кнопкой броска (`onDecline`).
  *
  * @param request - запрос от ядра
  * @param reply - ответ инициатору
@@ -89,27 +284,19 @@ type RequestSettler = (respond?: () => void) => void;
 function openTrackedRequestModal(
   request: RequestedRollPrompt,
   reply: RequestedRollReply,
-  open: (settle: RequestSettler, modalKey: string) => string | null,
+  open: (
+    settle: RequestSettler,
+    modalKey: string,
+    hide: () => void,
+  ) => string | null,
   failure: string,
 ): void {
-  const { closeModal } = useModalManager();
+  const { bringToFront, closeModal, setModalMinimized } = useModalManager();
 
-  let settled = false;
-
-  /**
-   * Закрывает запрос: снимает окно с учёта и отдаёт ответ инициатору.
-   *
-   * @param respond - что сказать инициатору; не зовётся, если уже отвечали
-   */
-  const settle: RequestSettler = (respond) => {
-    if (settled) {
-      return;
-    }
-
-    settled = true;
+  // Первый ответ снимает окно с учёта: дальше его по этому запросу не ищут
+  const settle = createRequestSettler(() => {
     openRequestModals.delete(request.requestId);
-    respond?.();
-  };
+  });
 
   /** Запрос сняли: окно закрывается, отвечать по нему уже некому */
   function closeOnCancelled(): void {
@@ -122,15 +309,28 @@ function openTrackedRequestModal(
     }
   }
 
-  if (openRequestModals.has(request.requestId)) {
+  const existingModalId = openRequestModals.get(request.requestId);
+
+  if (existingModalId) {
+    setModalMinimized(existingModalId, false);
+    bringToFront(existingModalId);
+    // Повторная регистрация безопасна: ядро держит по ключу запроса только
+    // последний обработчик снятия (`cancelHandlers.set`), а замок ответа
+    // срабатывает один раз — второй вызов `settle` ничего не делает
     reply.onCancelled(closeOnCancelled);
 
     return;
   }
 
+  /** Окно спрятали крестиком: запрос ждёт, окно откроется заново по карточке */
+  function hide(): void {
+    openRequestModals.delete(request.requestId);
+  }
+
   const modalId = open(
     settle,
     `${REQUESTED_ROLL_MODAL_KEY_PREFIX}${request.requestId}`,
+    hide,
   );
 
   // Окна нет и не будет (менеджер нашёл чужое окно с тем же ключом) —
@@ -147,6 +347,9 @@ function openTrackedRequestModal(
 
   openRequestModals.set(request.requestId, modalId);
 
+  // Окно, открытое заново после `hide`, регистрирует обработчик снятия ещё
+  // раз — это безопасно: ядро держит по ключу запроса только последний
+  // (`cancelHandlers.set`), а прежнее окно уже закрыто и до ответа не дойдёт
   reply.onCancelled(closeOnCancelled);
 }
 
@@ -192,6 +395,13 @@ export function promptRequestedRoll(
     return promptSaveOverride(request, reply, override);
   }
 
+  // Перезарядка потраченного действия в начале хода существа
+  const recharge = parseActionRechargeRequestPayload(request.payload);
+
+  if (recharge) {
+    return promptActionRecharge(request, reply, recharge);
+  }
+
   // Проверка характеристики или навыка — мастер попросил бросить
   const check = parseAbilityCheckRequestPayload(request.payload);
 
@@ -233,6 +443,15 @@ export function promptRequestedRoll(
     sourceDamageTypes: payload.sourceDamageTypes,
   };
 
+  // Прямой запрос — окно броска сразу и карточка центра запросов на случай,
+  // если окно спрячут; окно «за адресата» (ГМ или инициатор взяли запрос на
+  // себя) открывается ниже, без карточки
+  if (!resolveAutoSaves(entity) && !request.takeover) {
+    presentSaveRequestCard(request, reply, target, payload);
+
+    return true;
+  }
+
   // Авто-спасброски: владелец не хочет окна на каждый спас — бросаем сразу,
   // бросок уходит в чат от его имени, инициатор получает готовый результат.
   // Провал владелец может превратить в успех, пока инициатор ждёт ответа.
@@ -251,13 +470,21 @@ export function promptRequestedRoll(
     return true;
   }
 
+  // Засчитать исход и отказаться за цель вправе законный адресат и мастер;
+  // инициатор-игрок, взявший чужой запрос на себя, может только бросить
+  const mayDecide = mayDecideSaveWithoutRoll(
+    request.takeover,
+    useWorldStore().isGM,
+  );
+
   openTrackedRequestModal(
     request,
     reply,
-    (settle, modalKey) =>
+    (settle, modalKey, hide) =>
       openSavingThrowModal(target, {
         modalKey,
         takeover: request.takeover,
+        allowForcedOutcome: mayDecide,
         onResult: (result) => {
           settle(() => {
             answerWithSaveOverride(
@@ -270,9 +497,14 @@ export function promptRequestedRoll(
             );
           });
         },
-        onCancel: () => {
-          settle(() => reply.decline());
-        },
+        onCancel: hide,
+        ...(mayDecide
+          ? {
+              onDecline: () => {
+                settle(() => reply.answer(SAVING_THROW_DECLINED_ANSWER));
+              },
+            }
+          : {}),
       }),
     REQUEST_MODAL_FAILURES.save,
   );
@@ -281,8 +513,352 @@ export function promptRequestedRoll(
 }
 
 /**
- * Открывает окно проверки по запросу мастера. Закрытие окна — отказ, как и у
- * спасброска; бросок считается по своей сущности (флаги, «Наставление»).
+ * Отвечает итогом спасброска: засчитанный без броска исход уходит как есть,
+ * брошенный — после вопроса «провал в успех», если он нужен.
+ *
+ * @param entry - карточка запроса
+ * @param result - итог
+ */
+function answerSaveCard(
+  entry: PendingSaveCard,
+  result: SavingThrowResult,
+): void {
+  answerWithSaveOverride(
+    entry.target,
+    result,
+    (final) => {
+      entry.reply.answer(final);
+    },
+    entry.reply.onCancelled,
+  );
+}
+
+/**
+ * Открыто ли сейчас окно броска по запросу. Учёт сверяется с менеджером окон:
+ * окно могли закрыть и мимо наших коллбэков.
+ *
+ * @param requestId - идентификатор запроса
+ * @returns идентификатор открытого окна либо `null`
+ */
+function findOpenSaveWindow(requestId: string): string | null {
+  const openModalId = openRequestModals.get(requestId);
+
+  if (!openModalId) {
+    return null;
+  }
+
+  return useModalManager().getModal(openModalId)?.props.open === true
+    ? openModalId
+    : null;
+}
+
+/**
+ * Открывает окно броска по запросу: сразу по приходе запроса и кнопкой
+ * «Бросить» на карточке. Окно уже открыто — поднимается оно. Крестик окна
+ * только прячет его: запрос ждёт на карточке, и само окно больше не
+ * открывается.
+ *
+ * @param entry - карточка запроса
+ */
+function openSaveCardWindow(entry: PendingSaveCard): void {
+  const { requestId } = entry.request;
+  const modalKey = `${REQUESTED_ROLL_MODAL_KEY_PREFIX}${requestId}`;
+  const { bringToFront, setModalMinimized } = useModalManager();
+  const openModalId = findOpenSaveWindow(requestId);
+
+  if (openModalId) {
+    setModalMinimized(openModalId, false);
+    bringToFront(openModalId);
+
+    return;
+  }
+
+  const { openSavingThrowModal } = useSpellSavingThrows();
+
+  const modalId = openSavingThrowModal(entry.target, {
+    modalKey,
+    onResult: (result) => {
+      entry.settle(() => answerSaveCard(entry, result));
+      openNextSaveWindow();
+    },
+    onCancel: () => {
+      entry.windowHidden = true;
+      openRequestModals.delete(requestId);
+    },
+    onDecline: () => {
+      entry.settle(() => entry.reply.answer(SAVING_THROW_DECLINED_ANSWER));
+      openNextSaveWindow();
+    },
+  });
+
+  // Снятие запроса закрывает окно: обработчик заведён один раз, при создании
+  // карточки (`presentSaveRequestCard`), и находит окно по учёту
+  if (modalId) {
+    openRequestModals.set(requestId, modalId);
+  }
+}
+
+/**
+ * Закрывает окно броска по запросу, если оно открыто: решение приняли на
+ * карточке, и окно больше не нужно.
+ *
+ * @param requestId - идентификатор запроса
+ */
+function closeSaveWindow(requestId: string): void {
+  const openModalId = findOpenSaveWindow(requestId);
+
+  if (openModalId) {
+    useModalManager().closeModal(openModalId);
+  }
+}
+
+/**
+ * Открывает окно следующего ждущего спасброска — по одному за раз: по области
+ * запросов приходит столько, сколько целей, и стопка окон мешала бы. Пока
+ * одно окно открыто, остальные ждут карточками; спрятанные крестиком в
+ * очередь не возвращаются.
+ */
+function openNextSaveWindow(): void {
+  const entries = [...pendingSaveCards.values()];
+
+  if (entries.some((entry) => findOpenSaveWindow(entry.request.requestId))) {
+    return;
+  }
+
+  const next = entries.find((entry) => !entry.windowHidden);
+
+  if (next) {
+    openSaveCardWindow(next);
+  }
+}
+
+/**
+ * Карточки одного действия, что ещё ждут решения.
+ *
+ * @param batchKey - действие
+ * @returns карточки этого действия
+ */
+function listBatchSaveCards(batchKey: string): PendingSaveCard[] {
+  return [...pendingSaveCards.values()].filter(
+    (entry) => entry.batchKey === batchKey,
+  );
+}
+
+/**
+ * Бросает автоматически за все цели ОДНОГО действия, что ещё ждут решения
+ * на карточках. Запросы других инициаторов и других действий не трогаются.
+ *
+ * @param batchKey - действие
+ */
+function rollAllPendingSaves(batchKey: string): void {
+  const { rollSavingThrow } = useSpellSavingThrows();
+
+  for (const entry of listBatchSaveCards(batchKey)) {
+    closeSaveWindow(entry.request.requestId);
+    entry.settle(() => answerSaveCard(entry, rollSavingThrow(entry.target)));
+  }
+}
+
+/**
+ * Кнопки карточки спасброска: «Бросить» (окно броска) и «Отказаться», а при
+ * нескольких ждущих целях того же действия — ещё «бросить за всех».
+ * Засчитать успех или провал без броска можно в самом окне.
+ *
+ * @param batchKey - действие карточки
+ * @returns кнопки
+ */
+function buildSaveCardActions(batchKey: string): RequestCardAction[] {
+  const card = SAVE_REQUEST_CARD;
+
+  const actions: RequestCardAction[] = [
+    {
+      id: card.rollActionId,
+      label: card.rollLabel,
+      hint: card.rollHint,
+      color: 'primary',
+    },
+    {
+      id: card.declineActionId,
+      label: card.declineLabel,
+      hint: card.declineHint,
+    },
+  ];
+
+  const batchSize = listBatchSaveCards(batchKey).length;
+
+  return batchSize > 1
+    ? [
+        ...actions,
+        {
+          id: card.rollAllActionId,
+          label: `${card.rollAllLabelPrefix}${batchSize}`,
+          hint: card.rollAllHint,
+        },
+      ]
+    : actions;
+}
+
+/** Обновляет все ждущие карточки: число в «бросить за всех» */
+function refreshSaveCards(): void {
+  for (const entry of pendingSaveCards.values()) {
+    entry.present();
+  }
+}
+
+/**
+ * Спасбросок по чужому запросу: сразу открывается окно броска — дело важное,
+ * и пропустить его нельзя. Вместе с окном заводится карточка центра запросов,
+ * одна на цель: закрыли окно крестиком — запрос ждёт на ней («Бросить»
+ * открывает окно заново, «Отказаться» — отказ). По области приходит по
+ * запросу на цель: окна открываются по очереди, ответивший запрос уходит из
+ * учёта, остальные остаются.
+ *
+ * @param request - запрос от ядра
+ * @param reply - ответ инициатору
+ * @param target - цель спасброска
+ * @param payload - нагрузка запроса: по ней карточка узнаёт своё действие
+ */
+function presentSaveRequestCard(
+  request: RequestedRollPrompt,
+  reply: RequestedRollReply,
+  target: SavingThrowTarget,
+  payload: SavingThrowRequestPayload,
+): void {
+  const existing = pendingSaveCards.get(request.requestId);
+
+  // Повторный вызов слота (F5, «К окну броска») — карточка та же
+  if (existing) {
+    existing.present();
+
+    return;
+  }
+
+  const settle = createRequestSettler(() => {
+    pendingSaveCards.delete(request.requestId);
+    openRequestModals.delete(request.requestId);
+    refreshSaveCards();
+  });
+
+  const batchKey = buildSaveRequestBatchKey(request.requesterUserId, payload);
+
+  const entry: PendingSaveCard = {
+    request,
+    reply,
+    target,
+    batchKey,
+    settle,
+    windowHidden: false,
+    present: () => {
+      reply.present({
+        icon: SAVE_REQUEST_CARD.icon,
+        text: target.entity.name,
+        actions: buildSaveCardActions(batchKey),
+        onAction: (actionId) => {
+          handleSaveCardAction(entry, actionId);
+        },
+      });
+    },
+  };
+
+  // Запрос сняли (ответил другой, отозвали, истёк срок): карточка уходит, а
+  // окно броска по ней, если открыто, закрывается. Окно ищется по учёту до
+  // замка — замок снимает его с учёта. Обработчик один на карточку: ядро
+  // держит по запросу только последний
+  reply.onCancelled(() => {
+    const openModalId = openRequestModals.get(request.requestId);
+
+    settle();
+
+    if (openModalId) {
+      useModalManager().closeModal(openModalId);
+    }
+  });
+
+  pendingSaveCards.set(request.requestId, entry);
+  refreshSaveCards();
+  openNextSaveWindow();
+}
+
+/**
+ * Кнопка карточки спасброска.
+ *
+ * @param entry - карточка запроса
+ * @param actionId - нажатая кнопка
+ */
+function handleSaveCardAction(entry: PendingSaveCard, actionId: string): void {
+  const card = SAVE_REQUEST_CARD;
+
+  switch (actionId) {
+    case card.rollActionId:
+      openSaveCardWindow(entry);
+
+      break;
+    case card.declineActionId:
+      closeSaveWindow(entry.request.requestId);
+      entry.settle(() => entry.reply.answer(SAVING_THROW_DECLINED_ANSWER));
+
+      break;
+    case card.rollAllActionId:
+      rollAllPendingSaves(entry.batchKey);
+
+      break;
+  }
+}
+
+/**
+ * Бросок перезарядки в начале хода существа: окно к6 либо, при «кидать
+ * автоматически», бросок без окна. Крестик окна только прячет его, запрос
+ * ждёт; отказ — кнопка «Отказаться от броска», и тогда действие остаётся
+ * потраченным до следующего хода.
+ *
+ * @param request - запрос от ядра
+ * @param reply - ответ инициатору
+ * @param payload - разобранная нагрузка перезарядки
+ * @returns `true`, если бросок взяла система; `false` — существа нет, пусть
+ *   ядро бросит формулу запроса само
+ */
+function promptActionRecharge(
+  request: RequestedRollPrompt,
+  reply: RequestedRollReply,
+  payload: ActionRechargeRequestPayload,
+): boolean {
+  const entity = useWorldEntities().findCurrentDndEntity(request.entityId);
+
+  if (!entity || !isDndCreature(entity)) {
+    return false;
+  }
+
+  if (readAutoRecharge(entity)) {
+    answerActionRechargeInTurn(entity, payload, reply);
+
+    return true;
+  }
+
+  openTrackedRequestModal(
+    request,
+    reply,
+    (settle, modalKey, hide) =>
+      openActionRechargeModal(entity, payload, {
+        modalKey,
+        takeover: request.takeover,
+        onResult: (answer) => {
+          settle(() => reply.answer(answer));
+        },
+        onCancel: hide,
+        onDecline: () => {
+          settle(() => reply.decline());
+        },
+      }),
+    REQUEST_MODAL_FAILURES.recharge,
+  );
+
+  return true;
+}
+
+/**
+ * Открывает окно проверки по запросу мастера. Крестик окна только прячет его
+ * (запрос ждёт), отказ — кнопка «Отказаться от броска», как и у спасброска;
+ * бросок считается по своей сущности (флаги, «Наставление»).
  *
  * @param request - запрос от ядра
  * @param reply - ответ инициатору
@@ -304,14 +880,15 @@ function promptAbilityCheck(
   openTrackedRequestModal(
     request,
     reply,
-    (settle, modalKey) =>
+    (settle, modalKey, hide) =>
       openRequestedCheckModal(entity, payload, {
         modalKey,
         takeover: request.takeover,
         onResult: (result) => {
           settle(() => reply.answer(result));
         },
-        onCancel: () => {
+        onCancel: hide,
+        onDecline: () => {
           settle(() => reply.decline());
         },
       }),
@@ -322,10 +899,12 @@ function promptAbilityCheck(
 }
 
 /**
- * Открывает окно выбора цели по чужому запросу.
+ * Выбор цели по чужому запросу — карточкой центра запросов ядра.
  *
  * Кандидатов считает инициатор — у него сцена; здесь их только показывают и
- * возвращают отмеченных. Закрытие окна — отказ, как и у спасброска.
+ * возвращают отмеченных. Отказ есть только у добровольного выбора — кнопка
+ * «Отказаться» (пустой выбор, срабатывание не состоится); у обязательного
+ * отказа нет. Крестик карточки ядро делает «спрятать»: запрос ждёт дальше.
  *
  * @param request - запрос от ядра
  * @param reply - ответ инициатору
@@ -337,27 +916,50 @@ function promptTargetChoice(
   reply: RequestedRollReply,
   payload: TargetChoiceRequestPayload,
 ): boolean {
-  const { openModal } = useModalManager();
+  const {
+    confirmActionId,
+    confirmLabel,
+    declineActionId,
+    declineLabel,
+    targetIcon,
+    targetTextPrefix,
+  } = REQUEST_CARD;
 
-  openTrackedRequestModal(
-    request,
-    reply,
-    (settle, modalKey) =>
-      openModal(EFFECT_TARGET_PROMPT_MODAL, {
-        _modalKey: modalKey,
-        candidates: payload.candidates,
-        count: payload.count,
-        optional: payload.optional,
-        sourceName: payload.sourceName,
-        onConfirm: (chosenIds: string[]) => {
-          settle(() => reply.answer({ chosenIds }));
-        },
-        onCancel: () => {
-          settle(() => reply.decline());
-        },
-      }),
-    REQUEST_MODAL_FAILURES.choice,
-  );
+  const confirmAction: RequestCardAction = {
+    id: confirmActionId,
+    label: confirmLabel,
+    color: 'primary',
+    requiresPick: true,
+  };
+
+  const actions: RequestCardAction[] = payload.optional
+    ? [confirmAction, { id: declineActionId, label: declineLabel }]
+    : [confirmAction];
+
+  presentTrackedRequestCard(reply, (settle) => ({
+    icon: targetIcon,
+    text: `${targetTextPrefix}${payload.count}`,
+    details: formatSummaryDetails(payload.effectSummary),
+    actions,
+    pick: {
+      options: payload.candidates.map(toPickOption),
+      // Обязательный выбор — хотя бы одна цель, как и в окне выбора
+      min: payload.optional ? 0 : 1,
+      max: payload.count,
+    },
+    onAction: (actionId, pickedIds) => {
+      const chosenIds = actionId === confirmActionId ? pickedIds : [];
+
+      settle(() => {
+        reply.answer({ chosenIds });
+
+        postRequestAnswerToChat(
+          request,
+          describeChosenTargets(payload.candidates, chosenIds),
+        );
+      });
+    },
+  }));
 
   return true;
 }
@@ -392,49 +994,42 @@ function promptSaveOverride(
     return true;
   }
 
-  const { openModal } = useModalManager();
+  presentTrackedRequestCard(reply, (settle) => ({
+    icon: REQUEST_CARD.questionIcon,
+    text: formatSaveOverrideQuestion(
+      entity.name,
+      payload.ability,
+      available.source.label,
+      available.remaining,
+    ),
+    actions: buildQuestionActions(SAVE_OVERRIDE_OPTIONS),
+    onAction: (optionId) => {
+      settle(() => {
+        if (optionId === SAVE_OVERRIDE_ACCEPT) {
+          spendEntitySaveOverride(entity, available);
+        }
 
-  openTrackedRequestModal(
-    request,
-    reply,
-    (settle, modalKey) =>
-      openModal(EFFECT_QUESTION_PROMPT_MODAL, {
-        _modalKey: modalKey,
-        question: formatSaveOverrideQuestion(
-          entity.name,
-          payload.ability,
-          available.source.label,
-          available.remaining,
-        ),
-        options: SAVE_OVERRIDE_OPTIONS,
-        // Закрыть без ответа — то же «оставить провал»
-        hideCancel: true,
-        sourceName: payload.sourceName,
-        onAnswer: (optionId: string) => {
-          settle(() => {
-            if (optionId === SAVE_OVERRIDE_ACCEPT) {
-              spendEntitySaveOverride(entity, available);
-            }
+        reply.answer({ optionId });
 
-            reply.answer({ optionId });
-          });
-        },
-        onCancel: () => {
-          settle(() => reply.decline());
-        },
-      }),
-    REQUEST_MODAL_FAILURES.question,
-  );
+        postRequestAnswerToChat(
+          request,
+          describeChosenOption(SAVE_OVERRIDE_OPTIONS, optionId),
+        );
+      });
+    },
+  }));
 
   return true;
 }
 
 /**
- * Открывает плашку вопроса человеку по чужому запросу.
+ * Вопрос человеку по чужому запросу — карточкой центра запросов ядра:
+ * согласие ведущего («Разрешить / Запретить»), срабатывание, расход реакции.
  *
  * Варианты ответа приходят в нагрузке закрытым списком; инициатор сверяет
- * ответ с тем же списком, поэтому окно только показывает их и возвращает
- * выбранный ключ. Закрытие — отказ, как и у спасброска.
+ * ответ с тем же списком, поэтому карточка только показывает их и возвращает
+ * выбранный ключ. Ответ «нет» — одна из кнопок; крестик карточки ядро
+ * делает «спрятать», запрос при этом ждёт.
  *
  * @param request - запрос от ядра
  * @param reply - ответ инициатору
@@ -446,27 +1041,22 @@ function promptEffectQuestion(
   reply: RequestedRollReply,
   payload: EffectPromptRequestPayload,
 ): boolean {
-  const { openModal } = useModalManager();
+  presentTrackedRequestCard(reply, (settle) => ({
+    icon: REQUEST_CARD.questionIcon,
+    text: payload.question,
+    details: formatSummaryDetails(payload.effectSummary),
+    actions: buildQuestionActions(payload.options),
+    onAction: (optionId) => {
+      settle(() => {
+        reply.answer({ optionId });
 
-  openTrackedRequestModal(
-    request,
-    reply,
-    (settle, modalKey) =>
-      openModal(EFFECT_QUESTION_PROMPT_MODAL, {
-        _modalKey: modalKey,
-        question: payload.question,
-        options: payload.options,
-        sourceName: payload.sourceName,
-        effectSummary: payload.effectSummary,
-        onAnswer: (optionId: string) => {
-          settle(() => reply.answer({ optionId }));
-        },
-        onCancel: () => {
-          settle(() => reply.decline());
-        },
-      }),
-    REQUEST_MODAL_FAILURES.question,
-  );
+        postRequestAnswerToChat(
+          request,
+          describeChosenOption(payload.options, optionId),
+        );
+      });
+    },
+  }));
 
   return true;
 }

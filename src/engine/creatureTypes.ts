@@ -6,28 +6,32 @@
  * защиты и спасброски хранятся структурно (ключи/массивы).
  */
 
-import type {
-  AbilityType,
-  DamagePart,
-  DistanceUnit,
-  MovementType,
-  ProficiencyLevel,
-  SkillType,
-  SpellAreaOfEffect,
-  SpellSaveType,
-} from '@vtt/shared';
+import type { DistanceUnit } from '@vtt/shared';
 
 import type { CreatureDamageAlternative } from './creatureDamageAlternatives.js';
 import type { EffectTriggerUsageLedger } from './effectTriggerUsage.js';
+import type {
+  SaveDamageEffect,
+  SpellAreaOfEffect,
+  SpellSaveType,
+} from './spellTypes.js';
 import type { StartingEquipmentItem } from './startingEquipment.js';
 import type {
+  AbilityType,
+  ActorArmorClass,
+  ActorMovement,
   CreatureSize,
+  DamagePart,
   DnDAbilityScores,
   DnDCurrency,
   DnDCustomBonus,
   DnDProficiencySettings,
   DnDSavingThrowSettings,
   DnDSkillSettings,
+  DnDUnarmedStrikeSettings,
+  MovementType,
+  ProficiencyLevel,
+  SkillType,
 } from './types.js';
 
 // ── Категория существа ─────────────────────────────────────────────────────
@@ -99,10 +103,17 @@ export interface CreatureAction {
   /** Описание (массив параграфов — совместимость с API TTG Club) */
   description: string[];
   /**
-   * Условие перезарядки. Расходом применений движок не управляет — это
-   * подсказка статблока мастеру, ровно как в книге.
+   * Условие перезарядки. Применённое действие считается потраченным
+   * (`actionLimit.ts`): `d3`…`d6` возвращает бросок к6 в начале хода
+   * существа, `slr`/`lr` — отдых; любой отдых возвращает и бросковую.
    */
   recharge?: CreatureRecharge;
+  /**
+   * «Раз в N ходов» (2–20): применённое действие снова доступно через N ходов
+   * существа, без броска. В книгах 2024 такого нет — это для своих существ.
+   * С {@link recharge} не сочетается: заданы оба — действует перезарядка.
+   */
+  cooldownTurns?: number;
   /**
    * Сколько раз в день существо может превратить проваленный спасбросок в
    * успех — «Легендарное сопротивление (3/день)». Счётчик ведёт движок
@@ -148,7 +159,7 @@ export interface CreatureAction {
   /** Сложность спасброска (плоская — у существ DC фиксирован, не выводится) */
   saveDC?: number;
   /** Что происходит с уроном при успешном спасброске цели */
-  saveEffect?: 'half' | 'none' | 'special';
+  saveEffect?: SaveDamageEffect;
   /**
    * Область воздействия (конус/сфера/линия дыхательного оружия). Если задана —
    * при активации размещается шаблон у токена существа, спасброски кидают все
@@ -161,7 +172,8 @@ export interface CreatureAction {
    */
   reach?: number;
   /**
-   * Дальность — у `ranged` и `meleeOrRanged`: нормальная и максимальная
+   * Дальность — у `ranged` и `meleeOrRanged`: нормальная и максимальная.
+   * У действия без `rangeType` (спасбросок, эффект) — жёсткий предел без помехи
    */
   range?: { normal: number; long?: number };
   /** Единица измерения расстояния (по умолчанию ft) */
@@ -361,6 +373,12 @@ export interface CreatureSystem {
 
   /** Размер существа */
   size: CreatureSize;
+  /**
+   * Размеры на выбор — у статблока «Средний или Маленький». Поле есть, только
+   * пока выбор не сделан и размеров хотя бы два: выбранный размер уходит в
+   * `size`, а список снимается (`applyCreatureSizeChoice`).
+   */
+  sizeOptions?: CreatureSize[];
   /** Тип существа (Зверь, Нежить, Аберрация...) */
   type: CreatureCategory;
   /** Подтип (напр. "дьявол", "шейпшифтер") */
@@ -371,7 +389,7 @@ export interface CreatureSystem {
   // ── Боевые параметры ────────────────────────────────────────────────────
 
   /** Класс доспеха (теперь структурированный объект) */
-  armorClass: import('@vtt/shared').ActorArmorClass;
+  armorClass: ActorArmorClass;
 
   /**
    * Свои бонусы к классу доспеха. Формат тот же, что у листа персонажа, —
@@ -382,7 +400,7 @@ export interface CreatureSystem {
   /** Хиты */
   hitPoints: CreatureHitPoints;
   /** Структурированное передвижение (аналог ActorMovement) */
-  movement: import('@vtt/shared').ActorMovement;
+  movement: ActorMovement;
 
   /** Свои бонусы к каждому виду передвижения */
   movementBonuses?: Partial<Record<MovementType, DnDCustomBonus[]>>;
@@ -392,10 +410,17 @@ export interface CreatureSystem {
   /** Бонус к инициативе (опционально, по умолчанию используется модификатор Ловкости) */
   initiativeBonus?: number;
   /** Какая характеристика используется для инициативы (обычно dexterity) */
-  initiativeAbility?: import('@vtt/shared').AbilityType;
+  initiativeAbility?: AbilityType;
 
   /** Свои бонусы к инициативе — с пометкой источника, в отличие от `initiativeBonus` */
   initiativeBonuses?: DnDCustomBonus[];
+
+  /**
+   * Добавка к инициативе уже сверена с итогом статблока пака
+   * (`normalizeCreatureInitiative`). Сверка одноразовая: после неё любые
+   * правки мастера (характеристика, добавка) больше не «чинятся»
+   */
+  initiativeBonusChecked?: boolean;
 
   // ── Характеристики ──────────────────────────────────────────────────────
 
@@ -455,6 +480,12 @@ export interface CreatureSystem {
    */
   skillSettings?: DnDSkillSettings;
 
+  /**
+   * Свои бонусы безоружного удара — формат тот же, что у листа персонажа,
+   * удар читает его одним кодом. Поля нет — удар считается по правилам
+   */
+  unarmedStrikeSettings?: DnDUnarmedStrikeSettings;
+
   // ── Защиты ──────────────────────────────────────────────────────────────
 
   /** Защиты (уязвимости, сопротивления, иммунитеты) */
@@ -466,6 +497,12 @@ export interface CreatureSystem {
   senses: string;
   /** Языки (массив строк) */
   languages: string[];
+  /**
+   * Примечание к языкам: то, что статблок пишет текстом рядом со списком —
+   * «плюс пять других языков», «понимает, но не говорит», телепатия. Поля нет
+   * у существ старых миров и у записей без такого текста
+   */
+  languagesNote?: string;
 
   // ── Среда обитания ──────────────────────────────────────────────────────
 
@@ -509,6 +546,18 @@ export interface CreatureSystem {
 
   /** Счётчики лимита «не чаще N раз» у срабатываний эффектов */
   effectUsage?: EffectTriggerUsageLedger;
+
+  /**
+   * Скрытая атака добавляется в окне атаки сама (переключатель включён при
+   * открытии). `false` — игрок включает её руками. Поля нет — добавляется сама
+   */
+  sneakAttackAutoAdd?: boolean;
+
+  /**
+   * Бросок перезарядки в начале хода кидается сам, без окна. Поля нет или
+   * `false` — мастеру или хозяину приходит запрос, и бросает он сам.
+   */
+  autoRecharge?: boolean;
 
   /**
    * Заклинания, разложенные блоками и группами, — так же, как в редакторе

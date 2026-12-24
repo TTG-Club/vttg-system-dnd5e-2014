@@ -188,12 +188,17 @@ function createActor() {
  *
  * @param {object} definition - вид
  * @param {object | null} subspecies - подвид-запись
+ * @param {object[]} records - виды и подвиды компендиума
  */
-function createWizard(definition, subspecies = null) {
+function createWizard(
+  definition,
+  subspecies = null,
+  records = [dwarf, hillDwarf, halfElf],
+) {
   const wizard = runtime.useSpeciesWizard(
     runtime.ref(createActor()),
     runtime.ref(definition),
-    runtime.ref([dwarf, hillDwarf, halfElf]),
+    runtime.ref(records),
   );
 
   wizard.state.value.selectedSize = definition.size[0];
@@ -305,6 +310,71 @@ it('wizard waits for the half-elf choice and applies it', () => {
     charisma: 2,
     dexterity: 1,
     constitution: 1,
+  });
+});
+
+it('subrace with full increases replaces the race ones, choice included', () => {
+  const stormHalfElf = {
+    ...hillDwarf,
+    key: 'half-elf-storm',
+    parentKey: halfElf.key,
+    name: 'Полуэльф (метка бури)',
+    fullAbilityIncreases: true,
+    featData: {
+      type: 'feat',
+      abilityScoreIncrease: { fixed: { charisma: 2, dexterity: 1 } },
+    },
+  };
+
+  const sources = runtime.collectSpeciesFeatDataSources(
+    { ...halfElf, featData: { ...halfElf.featData, darkvision: 60 } },
+    1,
+    [],
+    stormHalfElf,
+  );
+
+  const increases = runtime.collectSpeciesAbilityIncreases(sources);
+
+  assert.deepEqual(runtime.sumSpeciesAbilityIncreases(increases, {}), {
+    charisma: 2,
+    dexterity: 1,
+  });
+
+  assert.ok(runtime.areSpeciesAbilityChoicesComplete(increases, {}));
+  assert.equal(sources[0].featData.darkvision, 60);
+});
+
+it('subrace without its own increases keeps the race ones', () => {
+  const sources = runtime.collectSpeciesFeatDataSources(dwarf, 1, [], {
+    ...hillDwarf,
+    fullAbilityIncreases: true,
+    featData: undefined,
+  });
+
+  assert.deepEqual(
+    runtime.sumSpeciesAbilityIncreases(
+      runtime.collectSpeciesAbilityIncreases(sources),
+      {},
+    ),
+    { constitution: 2 },
+  );
+});
+
+it('wizard applies full subrace increases once', () => {
+  const fullHillDwarf = {
+    ...hillDwarf,
+    fullAbilityIncreases: true,
+    featData: {
+      type: 'feat',
+      abilityScoreIncrease: { fixed: { constitution: 2, wisdom: 1 } },
+    },
+  };
+
+  const wizard = createWizard(dwarf, fullHillDwarf, [dwarf, fullHillDwarf]);
+
+  assert.deepEqual(abilityChanges(wizard.buildUpdates(null, [], null)), {
+    constitution: 2,
+    wisdom: 1,
   });
 });
 

@@ -14,8 +14,8 @@
  * Бросок в чате остаётся «провалом», следом идёт строка о замене.
  */
 
-import type { AbilityType } from '@vtt/shared';
 import type {
+  AbilityType,
   AvailableSaveOverride,
   DnDSceneEntity,
   SavingThrowResult,
@@ -34,6 +34,7 @@ import {
   isDndSceneEntity,
   isRollRequestAnswered,
   parseEffectPromptResult,
+  resolvePublicEntityName,
   SAVE_OVERRIDE_ACCEPT,
   SAVE_OVERRIDE_LABELS,
   SAVE_OVERRIDE_OPTIONS,
@@ -149,7 +150,7 @@ export function spendEntitySaveOverride(
 
   chatStore.sendMessage(
     formatSaveOverrideChatLine(
-      entity.name,
+      resolvePublicEntityName(entity),
       available.source.label,
       available.remaining - 1,
     ),
@@ -200,8 +201,10 @@ export function needsSaveOverrideOffer(
   entity: SaveOverrideTarget['entity'],
   result: SavingThrowResult,
 ): boolean {
+  // Засчитанный без броска провал — решение человека: ресурс не предлагается
   return (
     !result.passed
+    && !result.forced
     && isDndSceneEntity(entity)
     && findSaveOverride(entity) !== null
   );
@@ -247,7 +250,7 @@ export async function offerSaveOverride(
 ): Promise<SavingThrowResult> {
   const { entity, ability, sourceName } = target;
 
-  if (result.passed || !isDndSceneEntity(entity)) {
+  if (!needsSaveOverrideOffer(entity, result) || !isDndSceneEntity(entity)) {
     return result;
   }
 

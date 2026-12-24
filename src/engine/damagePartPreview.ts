@@ -11,14 +11,16 @@
  * разошлись бы на первой же хитрой формуле.
  */
 
-import type { DamagePart } from '@vtt/shared';
-
 import type { CreatureCategory } from './creatureTypes.js';
 import type { DamageTypeChoice, HealKind } from './formulaTokens.js';
 import type { ResolvedDamagePartInput, TargetHpGate } from './spellUtils.js';
+import type { DamagePart } from './types.js';
 
 import { FORMULA_VARIABLE_LABELS, isCreatureCategory } from './consts.js';
-import { resolveDiceCountExpressions } from './diceCountExpressions.js';
+import {
+  renderReadableDiceExpressions,
+  resolveDiceCountExpressions,
+} from './diceCountExpressions.js';
 import {
   formatDiceFormula,
   formulaHasDice,
@@ -110,8 +112,11 @@ function formatPreviewFormula(formula: string): string {
     ? null
     : renderReadableFormula(formula, labelVariable);
 
+  // Кость с выражением (`(1 + steps(@classLevel, 3))к6`) — рядом правил,
+  // а не кодом со служебным `steps`
   return (
     readable
+    ?? renderReadableDiceExpressions(formula, labelVariable)
     ?? formatDiceFormula(formula).replace(VARIABLE_TOKEN_REGEX, labelVariable)
   );
 }

@@ -13,13 +13,21 @@
   import { computed } from 'vue';
 
   import ItemDescriptionRenderer from '@/shared_ui/components/ItemDescriptionRenderer.vue';
-  import UDraggableModal from '@/shared_ui/components/UDraggableModal.vue';
+  import { useWorldTimeStore } from '@/stores/worldTimeStore';
   import {
     buildActiveEffectDetails,
     describeActiveEffect,
     EFFECT_ORIGIN_LABELS,
   } from '@vtt/shared/system/dnd.js';
 
+  import { useWorldDistance } from '../../composables/worldDistance';
+  import {
+    DETAIL_KINDS,
+    DETAIL_SCROLL_CLASS,
+    DetailSection,
+    DetailWindow,
+  } from '../detail';
+  import { formatTagStacksName } from '../effect/utils/tagStacksLabel';
   import {
     ACTIVE_EFFECT_DEFAULTS,
     ACTIVE_EFFECT_DETAIL_LABELS,
@@ -38,14 +46,27 @@
     zIndex?: number;
   }>();
 
+  const { measure } = useWorldDistance();
+
   const emit = defineEmits<{
     'update:open': [value: boolean];
     'bring-to-front': [];
   }>();
 
-  /** Разбор настроек эффекта разделами: движок собирает, окно только показывает */
+  const worldTimeStore = useWorldTimeStore();
+
+  /**
+   * Разбор настроек эффекта разделами: движок собирает, окно только
+   * показывает. Остаток срока по игровым часам досчитывается каждую секунду
+   */
   const detailSections = computed(() =>
-    props.effect ? buildActiveEffectDetails(props.effect) : [],
+    props.effect
+      ? buildActiveEffectDetails(
+          props.effect,
+          worldTimeStore.worldTime,
+          measure.value,
+        )
+      : [],
   );
 
   /**
@@ -58,7 +79,14 @@
       return '';
     }
 
-    return props.effect.description === describeActiveEffect(props.effect)
+    // Описание могли собрать и в мире футов, и в мире метров — оба совпадения
+    // значат «собрано кнопкой», а не написано автором
+    const generated = [
+      describeActiveEffect(props.effect),
+      describeActiveEffect(props.effect, measure.value),
+    ];
+
+    return generated.includes(props.effect.description)
       ? ''
       : props.effect.description;
   });
@@ -66,6 +94,13 @@
   /** Откуда эффект взялся — подпись значка в шапке */
   const originLabel = computed(() =>
     props.effect ? EFFECT_ORIGIN_LABELS[props.effect.origin] : '',
+  );
+
+  /** Заголовок: имя эффекта, у отметки-счётчика — с числом ступеней */
+  const title = computed(() =>
+    props.effect
+      ? formatTagStacksName(props.effect)
+      : ACTIVE_EFFECT_DETAIL_LABELS.fallbackTitle,
   );
 
   /** Цвет значка эффекта: у отключённого он гаснет */
@@ -77,27 +112,20 @@
 </script>
 
 <template>
-  <UDraggableModal
+  <DetailWindow
     :open="open"
-    :title="effect?.name ?? ACTIVE_EFFECT_DETAIL_LABELS.fallbackTitle"
+    :title="title"
     :subtitle="ownerName || undefined"
+    :kind="DETAIL_KINDS.effect"
+    persist-key="ActiveEffectDetailModal"
     :initial-width="480"
     :min-width="320"
     :min-height="200"
-    :resizable="true"
     :z-index="zIndex"
     @update:open="emit('update:open', $event)"
     @bring-to-front="emit('bring-to-front')"
   >
-    <template #header-actions>
-      <UBadge
-        v-if="effect?.disabled"
-        :label="ACTIVE_EFFECT_DETAIL_LABELS.disabledBadge"
-        color="neutral"
-        variant="subtle"
-        size="sm"
-      />
-
+    <template #badges>
       <UBadge
         v-if="originLabel"
         :label="originLabel"
@@ -105,34 +133,40 @@
         variant="subtle"
         size="sm"
       />
+
+      <UBadge
+        v-if="effect?.disabled"
+        :label="ACTIVE_EFFECT_DETAIL_LABELS.disabledBadge"
+        color="neutral"
+        variant="subtle"
+        size="sm"
+      />
     </template>
 
-    <template #body>
+    <template
+      v-if="effect"
+      #image
+    >
+      <UIcon
+        :name="effect.icon || ACTIVE_EFFECT_DEFAULTS.fallbackIcon"
+        class="size-7"
+        :class="iconClass"
+      />
+    </template>
+
+    <template #default>
       <div
         v-if="effect"
         class="flex flex-col gap-4"
+        :class="DETAIL_SCROLL_CLASS"
       >
-        <!-- Шапка: значок эффекта рядом с авторским описанием -->
-        <div class="flex items-start gap-3">
-          <UIcon
-            :name="effect.icon || ACTIVE_EFFECT_DEFAULTS.fallbackIcon"
-            class="mt-0.5 size-7 shrink-0"
-            :class="iconClass"
-          />
-
-          <ItemDescriptionRenderer
-            v-if="authoredDescription"
-            :content="authoredDescription"
-            class="min-w-0 flex-1"
-          />
-        </div>
+        <ItemDescriptionRenderer
+          v-if="authoredDescription"
+          :content="authoredDescription"
+        />
 
         <!-- Разбор настроек: то, что эффект делает на самом деле -->
-        <div class="flex flex-col gap-2">
-          <h3 class="text-xs font-semibold tracking-wider text-muted uppercase">
-            {{ ACTIVE_EFFECT_DETAIL_LABELS.mechanicsTitle }}
-          </h3>
-
+        <DetailSection :title="ACTIVE_EFFECT_DETAIL_LABELS.mechanicsTitle">
           <div
             v-for="section in detailSections"
             :key="section.key"
@@ -166,8 +200,8 @@
           >
             {{ ACTIVE_EFFECT_DETAIL_LABELS.mechanicsEmpty }}
           </p>
-        </div>
+        </DetailSection>
       </div>
     </template>
-  </UDraggableModal>
+  </DetailWindow>
 </template>

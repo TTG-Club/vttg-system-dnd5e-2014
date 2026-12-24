@@ -6,7 +6,7 @@ import { loadEngineBundle } from './helpers/engineBundle.mjs';
 import { loadHandler } from './helpers/sourceHandler.mjs';
 
 const engine = await loadEngineBundle(
-  "export * from './src/engine/attackUtils.ts'; export * from './src/engine/attackChatBlocks.ts'; export * from './src/engine/effectPipeline.ts'; export * from './src/engine/consts.ts'; export * from './src/engine/formulaParser.ts'; export * from './src/engine/resolvedFormulaContext.ts'; export * from './src/engine/spellCastPlan.ts'; export * from './src/engine/hitPoints.ts'; export { isSaveAbility } from './src/engine/spellUtils.ts'; export { creatureActionHasSave, resolveCreatureActionAttackBonus } from './src/engine/creatureUtils.ts';",
+  "export * from './src/engine/attackUtils.ts'; export * from './src/engine/attackChatBlocks.ts'; export * from './src/engine/chatTargets.ts'; export * from './src/engine/effectPipeline.ts'; export * from './src/engine/consts.ts'; export * from './src/engine/formulaParser.ts'; export * from './src/engine/resolvedFormulaContext.ts'; export * from './src/engine/spellCastPlan.ts'; export * from './src/engine/hitPoints.ts'; export { getCreatureSpellProjectileCount, isSaveAbility } from './src/engine/spellUtils.ts'; export { creatureActionHasSave, resolveCreatureActionAttackBonus } from './src/engine/creatureUtils.ts'; export { isUnarmedStrikeWeapon } from './src/engine/unarmedStrike.ts';",
 );
 
 const macroPath = 'src/client/macros/dnd5eMacros.ts';
@@ -92,6 +92,17 @@ function createPorts(current) {
     isSaveAbility: engine.isSaveAbility,
     getAttackFlagCategory: engine.getAttackFlagCategory,
     resolveWeaponSaveDc: engine.resolveWeaponSaveDc,
+    resolveWeaponAttackAbility: () => 'strength',
+    recordEntityFreeStrike: () => {},
+    // Запретов у бьющего нет: перепроверка при броске пропускает удар (само
+    // правило — в сценариях удара, US43)
+    resolveDecidedStrikeBlock: () => null,
+    isEntityInCombat: () => true,
+    isUnarmedStrikeWeapon: engine.isUnarmedStrikeWeapon,
+    // Своего значка карточки чата у оружия нет — значок вида атаки
+    resolveWeaponChatIcon: () => undefined,
+    buildWeaponRollContext: engine.buildWeaponRollContext,
+    getWeaponDamageParts: (weapon) => weapon.damageParts ?? [],
     collectActiveEffects: () => [],
     resolveActorStats: () => ({ activeFlags: new Set() }),
     resolvedStats: { value: { activeFlags: new Set() } },
@@ -137,6 +148,7 @@ function createPorts(current) {
     // Общий разбор заклинания существа: существо из мира, вид каста — план
     readCreature: () => current.value,
     resolveSpellCastPlan: engine.resolveSpellCastPlan,
+    getCreatureSpellProjectileCount: engine.getCreatureSpellProjectileCount,
     isTargetAtFullHp: () => undefined,
     resolveEntityCreatureType: () => undefined,
     calculateCreatureSpellBlockNumbers: () => ({ attackBonus: 5, saveDC: 13 }),
@@ -239,7 +251,11 @@ for (const kind of ['melee', 'ranged']) {
     // Вопрос «Удар / Бросок» отвечен: дальше бросок идёт выбранным видом
     ports.runWeaponAttackChoices = (weapon, attackerId, proceed) => {
       asked.push(attackerId);
-      proceed({ ...weapon, rangeType: kind });
+
+      proceed(
+        { ...weapon, rangeType: kind },
+        { rollSwitches: [], inPlace: false },
+      );
     };
 
     const handler = await loadWeaponAttack(ports, createWeaponPort(current));
@@ -343,7 +359,7 @@ for (const entry of [[creatureActionPath, 'openCreatureActionRoll', false]]) {
       handler(
         ...(entry[2]
           ? [creature, action, false, undefined]
-          : [action, creature, false, undefined]),
+          : [action, creature]),
       );
 
       assert.deepEqual(
@@ -365,7 +381,7 @@ for (const entry of [[creatureActionPath, 'openCreatureActionRoll', false]]) {
       handler(
         ...(entry[2]
           ? [creature, saveAction, false, undefined]
-          : [saveAction, creature, false, undefined]),
+          : [saveAction, creature]),
       );
 
       assert.equal(ports.rollConfig.value.evaluateBonusRollFormulas, undefined);
@@ -386,11 +402,11 @@ for (const entry of [[creatureActionPath, 'openCreatureActionRoll', false]]) {
       damageParts: [{ formula: '1d8+3' }],
     };
 
-    handler(rend, creature, false, undefined);
+    handler(rend, creature);
 
     assert.equal(ports.rollConfig.value.attackModifier, 0);
 
-    handler({ ...rend, autoHit: true }, creature, false, undefined);
+    handler({ ...rend, autoHit: true }, creature);
 
     assert.equal(ports.rollConfig.value.attackModifier, undefined);
   });
@@ -461,7 +477,7 @@ for (const entry of [
   [
     creatureActionPath,
     'openCreatureActionRoll',
-    (action, creature) => [action, creature, false, undefined],
+    (action, creature) => [action, creature],
   ],
 ]) {
   it(`actual ${entry[1]} takes the roll mode of the shared attack helper`, async () => {
@@ -944,6 +960,7 @@ it('projectile attack bonuses follow each assigned target instead of the unrelat
       ...engine,
       targetStore: { getTargetActor: () => selected },
       findAlliesAdjacentToTarget: () => [],
+      hasEntityActedInCombat: () => undefined,
       isDndSceneEntity: () => true,
       isActorEntity: (entity) => entity.entityType === 'actor',
       isCreatureEntity: (entity) => entity.entityType === 'creature',
@@ -972,6 +989,7 @@ it('projectile attack bonuses follow each assigned target instead of the unrelat
       getCurrentWorldEntities: () => worldState.entities,
     }),
     isDndSceneEntity: () => true,
+    resolveCombatRound: () => undefined,
   };
 
   const buildEvaluator = await loadHandler(
@@ -1100,10 +1118,15 @@ it('the shared target context reads creature average HP through the combat HP he
       resolveEntityCreatureType: () => 'humanoid',
       resolveEntityExtraCreatureTypes: () => [],
       targetStore: { getTargetActor: () => null },
+      hasEntityActedInCombat: () => undefined,
     },
   );
 
-  const identity = { entityId: target.id, adjacentAllies: undefined };
+  const identity = {
+    entityId: target.id,
+    adjacentAllies: undefined,
+    hasActed: undefined,
+  };
 
   assert.deepEqual(
     { ...readContext(target) },
@@ -1114,6 +1137,7 @@ it('the shared target context reads creature average HP through the combat HP he
       creatureType: 'humanoid',
       extraCreatureTypes: [],
       markedBy: [],
+      grappledBy: [],
     },
   );
 
@@ -1128,6 +1152,7 @@ it('the shared target context reads creature average HP through the combat HP he
       creatureType: 'humanoid',
       extraCreatureTypes: [],
       markedBy: [],
+      grappledBy: [],
     },
   );
 
@@ -1150,6 +1175,7 @@ it('the shared target context asks for an adjacent ally only when the attacker i
       resolveEntityCreatureType: () => 'humanoid',
       resolveEntityExtraCreatureTypes: () => [],
       targetStore: { getTargetActor: () => target },
+      hasEntityActedInCombat: () => undefined,
       findAlliesAdjacentToTarget: (attackerId, targetId) => {
         asked.push([attackerId, targetId]);
 
@@ -1183,6 +1209,7 @@ it('attack roll bonuses add the target defences against this attack', async () =
       }),
       useResolvedStats: () => ({ combinedEffects: { value: [] } }),
       buildCarrierContext: (entity) => ({ entityId: entity.id }),
+      resolveCombatRound: () => undefined,
       buildEntityFormulaContext: () => ({}),
       useBonusDamageParts: () => ({
         buildTargetHpContext: (_entity, attackerId) => ({
@@ -1223,6 +1250,7 @@ it('actual creature action entry checks distance with the chosen attack kind', a
 
   const ports = {
     readCreature: () => creature,
+    findStartBlock: () => null,
     spendCreatureActionTurn: () => {},
     useTargetStore: () => ({ targetTokenId: 'target' }),
     useChatStore: () => ({ sendMessage: (text) => messages.push(text) }),
@@ -1235,7 +1263,11 @@ it('actual creature action entry checks distance with the chosen attack kind', a
     // Вопрос о виде отвечен «дальнобойная»
     runCreatureActionChoices: (action, creatureId, proceed) => {
       assert.equal(creatureId, 'goblin');
-      proceed({ ...action, rangeType: 'ranged' });
+
+      proceed(
+        { ...action, rangeType: 'ranged' },
+        { rollSwitches: [], inPlace: false },
+      );
     },
     checkCreatureActionRangeOnScene: (action) => {
       checked.push(action.rangeType);
@@ -1250,8 +1282,11 @@ it('actual creature action entry checks distance with the chosen attack kind', a
     runWithCreatureDamageChoice: (action, _creature, proceed) =>
       proceed(action, undefined, () => {}),
     launchCreatureAction: (_action, _creatureId, proceed) => proceed(undefined),
-    openCreatureActionRoll: (action, _creature, isDisadvantage) =>
-      rolled.push({ rangeType: action.rangeType, isDisadvantage }) > 0,
+    openCreatureActionRoll: (action, _creature, options) =>
+      rolled.push({
+        rangeType: action.rangeType,
+        isDisadvantage: options.isDisadvantage,
+      }) > 0,
   };
 
   // Лист существа и горячая панель зовут один вход действия

@@ -16,18 +16,23 @@
  * @module system/dnd/attackKind
  */
 
+import type { SceneDistanceScale } from './attackUtils.js';
 import type { CreatureAction } from './creatureTypes.js';
 import type { DnDGameItem } from './dndEntities.js';
 
-import { checkCreatureActionRange, checkRange } from './attackUtils.js';
+import {
+  checkCreatureActionRange,
+  checkRange,
+  RULES_DISTANCE_UNIT,
+} from './attackUtils.js';
 import { getDefaultWeaponAbility } from './calculations.js';
 import { THROWN_WEAPON_PROPERTY } from './consts.js';
 
 /** Вид атаки, которым идёт бросок */
 export type AttackKind = 'melee' | 'ranged';
 
-/** Все виды атаки в порядке вопроса: сначала рукопашная */
-const BOTH_ATTACK_KINDS: readonly AttackKind[] = ['melee', 'ranged'];
+/** Все виды атаки в порядке выбора: сначала рукопашная */
+export const ATTACK_KINDS: readonly AttackKind[] = ['melee', 'ranged'];
 
 /**
  * Можно ли бросить оружие дальнобойной атакой, оставаясь рукопашным:
@@ -56,7 +61,7 @@ export function listCreatureActionAttackKinds(
   action: CreatureAction,
 ): readonly AttackKind[] {
   if (action.rangeType === 'meleeOrRanged' && !action.areaOfEffect) {
-    return BOTH_ATTACK_KINDS;
+    return ATTACK_KINDS;
   }
 
   return action.rangeType === 'ranged' ? ['ranged'] : ['melee'];
@@ -73,7 +78,7 @@ export function listWeaponAttackKinds(
   weapon: DnDGameItem,
 ): readonly AttackKind[] {
   if (isThrowableMeleeWeapon(weapon)) {
-    return BOTH_ATTACK_KINDS;
+    return ATTACK_KINDS;
   }
 
   return weapon.rangeType === 'ranged' ? ['ranged'] : ['melee'];
@@ -110,12 +115,19 @@ export function withWeaponAttackKind(
   weapon: DnDGameItem,
   kind: AttackKind,
 ): DnDGameItem {
+  // Дальность самого оружия помнится только у БРОШЕННОГО рукопашного: по
+  // ней, а не по виду атаки, решается «дальнобойное оружие» у Скрытой атаки.
+  // Удар дальнобойным оружием вплотную (лук как дубинка) — атака
+  // рукопашная, и «дальнобойным оружием» Скрытую атаку он не даёт
   if (kind === 'melee' || weapon.rangeType === 'ranged') {
-    return { ...weapon, rangeType: kind };
+    return { ...weapon, rangeType: kind, sourceRangeType: undefined };
   }
+
+  const sourceRangeType = weapon.sourceRangeType ?? weapon.rangeType;
 
   return {
     ...weapon,
+    sourceRangeType,
     rangeType: 'ranged',
     attackAbility:
       weapon.attackAbility ?? getDefaultWeaponAbility(weapon.rangeType),
@@ -130,17 +142,20 @@ export function withWeaponAttackKind(
  *
  * @param action - действие существа
  * @param distance - расстояние до цели в единицах сцены
+ * @param scene - сетка либо единица сцены (по умолчанию футы)
  * @returns виды, из которых выбирать
  */
 export function listReachableCreatureActionAttackKinds(
   action: CreatureAction,
   distance: number,
+  scene: SceneDistanceScale = RULES_DISTANCE_UNIT,
 ): readonly AttackKind[] {
   return listCreatureActionAttackKinds(action).filter(
     (kind) =>
       checkCreatureActionRange(
         withCreatureActionAttackKind(action, kind),
         distance,
+        scene,
       ).allowed,
   );
 }
@@ -151,13 +166,16 @@ export function listReachableCreatureActionAttackKinds(
  *
  * @param weapon - оружие
  * @param distance - расстояние до цели в единицах сцены
+ * @param scene - сетка либо единица сцены (по умолчанию футы)
  * @returns виды, из которых выбирать
  */
 export function listReachableWeaponAttackKinds(
   weapon: DnDGameItem,
   distance: number,
+  scene: SceneDistanceScale = RULES_DISTANCE_UNIT,
 ): readonly AttackKind[] {
   return listWeaponAttackKinds(weapon).filter(
-    (kind) => checkRange(withWeaponAttackKind(weapon, kind), distance).allowed,
+    (kind) =>
+      checkRange(withWeaponAttackKind(weapon, kind), distance, scene).allowed,
   );
 }

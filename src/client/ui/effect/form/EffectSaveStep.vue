@@ -1,10 +1,11 @@
 <!--
-  Шаг «Спасбросок»: нужен ли спасбросок, какой и что даёт успех. Там, где
-  спасброска быть не может, шаг объясняет, как его получить.
+  Раздел «Спасбросок» одноимённой вкладки: нужен ли спасбросок, какой и что
+  даёт успех. Там, где спасброска быть не может, раздел объясняет, как его
+  получить.
 -->
 <script setup lang="ts">
-  import type { AbilityType } from '@vtt/shared';
   import type {
+    AbilityType,
     ActiveEffect,
     EffectFormLayout,
     EffectSave,
@@ -16,8 +17,11 @@
   import {
     ABILITY_OPTIONS,
     DEFAULT_EFFECT_SAVE_ABILITY,
+    DEFAULT_SAVE_FAIL_BY,
     isSkillType,
     layoutAcceptsSourceSaveDc,
+    MAX_SAVE_FAIL_BY,
+    MIN_SAVE_FAIL_BY,
     normalizeAltAbilities,
     readEffectSuccessOutcome,
     writeEffectSaveEnabled,
@@ -25,7 +29,7 @@
   } from '@vtt/shared/system/dnd.js';
 
   import { FORM_FIELD_LABELS } from '../../actor/constants';
-  import FieldHint from '../../actor/FieldHint.vue';
+  import { SettingsGroup, SettingsRow } from '../../entity-settings';
   import {
     EFFECT_ACTION_SAVE_SUCCESS_TITLES,
     EFFECT_SAVE_STEP_LABELS,
@@ -37,6 +41,7 @@
     buildSuccessOutcomeOptions,
     EFFECT_ESCAPE_SKILL_OPTIONS,
   } from '../effectFormOptions';
+  import EffectFormBlock from './EffectFormBlock.vue';
   import SaveDcField from './SaveDcField.vue';
 
   const props = defineProps<{
@@ -177,6 +182,28 @@
     },
   });
 
+  // Общий бросок — только у эффектов одной атаки или действия
+  const canShareSave = computed(() => props.layout.delivery === 'target');
+
+  const sharedSave = computed({
+    get: () => effect.value.applySave?.shared === true,
+    set: (enabled: boolean) =>
+      updateSave({ shared: enabled ? true : undefined }),
+  });
+
+  const hasFailThreshold = computed({
+    get: () => effect.value.applySave?.failBy !== undefined,
+    set: (enabled: boolean) =>
+      updateSave({ failBy: enabled ? DEFAULT_SAVE_FAIL_BY : undefined }),
+  });
+
+  // Очищенное поле числа — порога нет
+  const failBy = computed({
+    get: () => effect.value.applySave?.failBy,
+    set: (margin: number | null | undefined) =>
+      updateSave({ failBy: margin ?? undefined }),
+  });
+
   const successOutcome = computed({
     get: () => readEffectSuccessOutcome(effect.value),
     set: (outcome: EffectSuccessOutcome) => {
@@ -186,107 +213,82 @@
 </script>
 
 <template>
-  <template v-if="layout.showSave">
-    <USwitch
-      v-model="hasSave"
+  <SettingsGroup v-if="layout.showSave">
+    <SettingsRow
       :label="toggleLabel"
-      :description="toggleHint"
-    />
-
-    <div
-      v-if="effect.applySave"
-      class="flex flex-wrap items-end gap-3"
+      :hint="toggleHint"
     >
-      <UFormField
-        :label="FORM_FIELD_LABELS.ability"
-        class="w-48"
-      >
+      <USwitch v-model="hasSave" />
+    </SettingsRow>
+
+    <template v-if="effect.applySave">
+      <SettingsRow :label="FORM_FIELD_LABELS.ability">
         <USelect
           v-model="saveAbility"
           :items="ABILITY_OPTIONS"
           value-key="value"
-          size="sm"
-          class="w-full"
+          class="w-56"
           :portal="false"
         />
-      </UFormField>
+      </SettingsRow>
 
-      <UFormField class="w-56">
-        <template #label>
-          <span class="flex items-center gap-1">
-            {{ EFFECT_SAVE_STEP_LABELS.altAbilities }}
-
-            <FieldHint :text="EFFECT_SAVE_STEP_LABELS.altAbilitiesHint" />
-          </span>
-        </template>
-
-        <USelect
-          v-model="saveAltAbilities"
-          :items="ABILITY_OPTIONS"
-          value-key="value"
-          multiple
-          size="sm"
-          class="w-full"
-          :portal="false"
+      <SettingsRow :label="FORM_FIELD_LABELS.saveDc">
+        <SaveDcField
+          v-model="saveDc"
+          v-model:formula="saveDcFormula"
+          formula-allowed
+          :auto-allowed="acceptsSourceSaveDc"
+          :auto-label="EFFECT_SOURCE_DC_LABELS[layout.context]"
+          :auto-value="sourceSaveDc"
         />
-      </UFormField>
+      </SettingsRow>
 
-      <SaveDcField
-        v-model="saveDc"
-        v-model:formula="saveDcFormula"
-        formula-allowed
-        :label="FORM_FIELD_LABELS.saveDc"
-        :auto-allowed="acceptsSourceSaveDc"
-        :auto-label="EFFECT_SOURCE_DC_LABELS[layout.context]"
-        :auto-value="sourceSaveDc"
-      />
-
-      <UFormField
-        v-if="layout.useActivated"
-        class="w-64"
-      >
-        <template #label>
-          <span class="flex items-center gap-1">
-            {{ EFFECT_SAVE_STEP_LABELS.dcSkill }}
-
-            <FieldHint :text="EFFECT_SAVE_STEP_LABELS.dcSkillHint" />
-          </span>
-        </template>
-
-        <USelect
-          v-model="saveDcSkill"
-          :items="dcSkillItems"
-          value-key="value"
-          size="sm"
-          class="w-full"
-          :portal="false"
-        />
-      </UFormField>
-
-      <USwitch
-        v-model="allowWilling"
-        class="mb-2"
+      <SettingsRow
         :label="EFFECT_SAVE_STEP_LABELS.allowWilling"
-        :description="EFFECT_SAVE_STEP_LABELS.allowWillingHint"
-      />
-    </div>
-  </template>
+        :hint="EFFECT_SAVE_STEP_LABELS.allowWillingHint"
+      >
+        <USwitch v-model="allowWilling" />
+      </SettingsRow>
 
-  <p
-    v-else-if="layout.saveUnavailableReason"
-    class="text-xs text-muted"
-  >
-    {{ EFFECT_SAVE_UNAVAILABLE_HINTS[layout.saveUnavailableReason] }}
-  </p>
+      <SettingsRow
+        v-if="canShareSave"
+        :label="EFFECT_SAVE_STEP_LABELS.shared"
+        :hint="EFFECT_SAVE_STEP_LABELS.sharedHint"
+      >
+        <USwitch v-model="sharedSave" />
+      </SettingsRow>
 
-  <div
+      <SettingsRow
+        :label="EFFECT_SAVE_STEP_LABELS.failBy"
+        :hint="EFFECT_SAVE_STEP_LABELS.failByHint"
+      >
+        <USwitch v-model="hasFailThreshold" />
+      </SettingsRow>
+
+      <SettingsRow
+        v-if="hasFailThreshold"
+        :label="EFFECT_SAVE_STEP_LABELS.failByValue"
+      >
+        <UInputNumber
+          v-model="failBy"
+          :min="MIN_SAVE_FAIL_BY"
+          :max="MAX_SAVE_FAIL_BY"
+          class="w-28"
+        />
+      </SettingsRow>
+    </template>
+  </SettingsGroup>
+
+  <EffectFormBlock v-else-if="layout.saveUnavailableReason">
+    <p class="text-sm text-muted">
+      {{ EFFECT_SAVE_UNAVAILABLE_HINTS[layout.saveUnavailableReason] }}
+    </p>
+  </EffectFormBlock>
+
+  <EffectFormBlock
     v-if="showSuccessChoice"
-    class="flex flex-col gap-1.5"
+    :title="successTitle"
   >
-    <span class="text-xs font-medium text-muted">
-      {{ successTitle }}
-    </span>
-
     <URadioGroup
       v-model="successOutcome"
       :items="successOptions"
@@ -295,5 +297,35 @@
       size="sm"
       :ui="{ fieldset: 'grid grid-cols-1 gap-2 sm:grid-cols-2' }"
     />
-  </div>
+  </EffectFormBlock>
+
+  <SettingsGroup v-if="layout.showSave && effect.applySave">
+    <SettingsRow
+      :label="EFFECT_SAVE_STEP_LABELS.altAbilities"
+      :hint="EFFECT_SAVE_STEP_LABELS.altAbilitiesHint"
+    >
+      <USelect
+        v-model="saveAltAbilities"
+        :items="ABILITY_OPTIONS"
+        value-key="value"
+        multiple
+        class="w-64"
+        :portal="false"
+      />
+    </SettingsRow>
+
+    <SettingsRow
+      v-if="layout.useActivated"
+      :label="EFFECT_SAVE_STEP_LABELS.dcSkill"
+      :hint="EFFECT_SAVE_STEP_LABELS.dcSkillHint"
+    >
+      <USelect
+        v-model="saveDcSkill"
+        :items="dcSkillItems"
+        value-key="value"
+        class="w-64"
+        :portal="false"
+      />
+    </SettingsRow>
+  </SettingsGroup>
 </template>

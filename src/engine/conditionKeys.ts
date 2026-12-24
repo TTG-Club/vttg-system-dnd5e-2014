@@ -42,6 +42,35 @@ export const BLOODIED_CONDITION_KEY = 'bloodied';
  */
 export const BLOODIED_AUTO_APPLY = 'self.hp.value <= (self.hp.max / 2)';
 
+/**
+ * «В засаде» — итог действия «Засада» (Hide, PHB 2014): преимущество своим
+ * атакам и помеха атакам по носителю, как у «Невидимого», но фишка остаётся видна союзникам. Своё состояние, а не
+ * «Невидимый»: ядро прячет от всех игроков фишку с «Невидимым» (по имени и
+ * флагу `vision.invisible`), а спрятавшегося союзники видят.
+ */
+export const HIDDEN_CONDITION_KEY = 'hidden';
+
+/** Значок «В засаде»: состояние, кнопка полки, сообщение о засаде */
+export const HIDDEN_CONDITION_ICON = 'tabler:spy';
+
+/**
+ * «Застигнутый врасплох» (PHB 2014, «Внезапность»): первый ход боя
+ * пропадает — ни перемещения, ни действий, ни реакций до его конца.
+ */
+export const SURPRISED_CONDITION_KEY = 'surprised';
+
+/**
+ * «Лежащий ничком» (Prone): им кончаются падение и «Опрокидывание», лёжа
+ * существо ниже ростом.
+ */
+export const PRONE_CONDITION_KEY = 'prone';
+
+/**
+ * «Схвачен» (Grappled): его накладывает захват безоружного удара, по нему
+ * читаются «вырваться из захвата» и условие «цель схвачена мной».
+ */
+export const GRAPPLED_CONDITION_KEY = 'grappled';
+
 /** Полный список ключей состояний — единственный источник правды. */
 export const CONDITION_KEYS = [
   'blinded',
@@ -50,15 +79,17 @@ export const CONDITION_KEYS = [
   'deafened',
   'exhaustion',
   'frightened',
-  'grappled',
+  GRAPPLED_CONDITION_KEY,
+  HIDDEN_CONDITION_KEY,
   'incapacitated',
   'invisible',
   'paralyzed',
   'petrified',
   'poisoned',
-  'prone',
+  PRONE_CONDITION_KEY,
   'restrained',
   'stunned',
+  SURPRISED_CONDITION_KEY,
   'unconscious',
   // Метка смерти — вне перечня PHB, поэтому в конце списка, а не по алфавиту
   DEATH_CONDITION_KEY,

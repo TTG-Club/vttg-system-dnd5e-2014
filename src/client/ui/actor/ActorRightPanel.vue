@@ -1,6 +1,6 @@
 <script setup lang="ts">
-  import type { AbilityType } from '@vtt/shared';
   import type {
+    AbilityType,
     AttackRollMode,
     DnDActor,
     DnDCustomBonus,
@@ -21,10 +21,13 @@
     calculateAbilityModifier,
     getActorAbilityModifiers,
     getActorProficiencyBonus,
+    getCustomBonusDisplayLabel,
     getCustomBonusesValue,
+    getCustomBonusLevels,
     getCustomBonusValue,
     resolveAbilityCheckModifier,
     resolveAbilityCheckRollMode,
+    resolveHitPointsAfterBaseConstitutionChange,
   } from '@vtt/shared/system/dnd.js';
 
   import { buildRollBonusEvaluator } from '../../composables/rollBonusEvaluator';
@@ -88,6 +91,7 @@
       resolvedStats.value?.abilityBonusContext ?? {
         abilityMods: getActorAbilityModifiers(props.actor),
         proficiencyBonus: getActorProficiencyBonus(props.actor),
+        ...getCustomBonusLevels(props.actor),
       },
   );
 
@@ -198,7 +202,7 @@
 
       if (value !== 0) {
         sources.push({
-          name: bonus.label.trim() || CUSTOM_BONUS_LABELS.unnamed,
+          name: getCustomBonusDisplayLabel(bonus, CUSTOM_BONUS_LABELS.unnamed),
           value,
         });
       }
@@ -278,6 +282,16 @@
           ...props.actor.system.abilities,
           [ability]: clampedValue,
         },
+        // Базовое Телосложение уже входит в запас листа, поэтому его изменение
+        // должно сдвинуть и хиты — иначе пайплайн добавит лишь долю эффектов
+        ...(ability === 'constitution'
+          ? {
+              hitPoints: resolveHitPointsAfterBaseConstitutionChange(
+                props.actor,
+                clampedValue,
+              ),
+            }
+          : {}),
       },
     });
   }

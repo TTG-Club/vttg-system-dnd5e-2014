@@ -8,6 +8,7 @@
 
   import { computed, ref, toRef } from 'vue';
 
+  import TokenMediaPreview from '@/shared_ui/components/TokenMediaPreview.vue';
   import { useImageFallback } from '@/shared_ui/composables';
   import { useChatStore } from '@/stores/chatStore';
   import { getAssetUrl } from '@vtt/shared';
@@ -24,6 +25,7 @@
 
   import { useResolvedStats } from '../../composables/useResolvedStats';
   import { resolveSheetPopOutButton } from '../../composables/useSheetMinimize';
+  import { useWorldDistance } from '../../composables/worldDistance';
   import ActorHeaderSection from './ActorHeaderSection.vue';
   import {
     ACTOR_HEADER_LABELS,
@@ -31,10 +33,15 @@
     CREATURE_SIZE_LABELS,
     CREATURE_TYPE_LABELS,
     EDIT_MODE_TOGGLE_TITLE,
+    HEADER_BUTTON_SURFACE_CLASS,
+    HEADER_EDIT_MODE_ICON_CLASSES,
+    HEADER_EDIT_TOGGLE_CLASS,
+    HEADER_REST_BUTTON_CLASS,
     HEADER_ROUND_BUTTON_CLASS,
     MISSING_SHEET_SECTIONS,
     MODAL_BUTTON_LABELS,
     NAME_EDIT_LABELS,
+    REST_ICONS,
     REST_LABELS,
     SHEET_HEADER_CLASSES,
     SHEET_INLINE_EDITABLE_CLASS,
@@ -166,6 +173,7 @@
   // активными эффектами — ключи `sense.*` считает тот же пайплайн, что КД и
   // скорости. Разрешаем статы здесь же, как это делают боковые панели листа
   const { resolvedStats } = useResolvedStats(toRef(() => props.actor));
+  const { measure } = useWorldDistance();
 
   /**
    * Доступные типы зрения актёра: зрение токена, чувства черт и чувства
@@ -457,7 +465,7 @@
 
     const state = hasInspiration.value
       ? 'border-primary/60 bg-primary/15 text-primary'
-      : 'border-default/50 bg-elevated/30 text-muted';
+      : `${HEADER_BUTTON_SURFACE_CLASS} text-muted`;
 
     return `${interactive} ${state}`;
   });
@@ -475,7 +483,9 @@
 
   /** Цвет переключателя режима редактирования */
   const editModeClass = computed(() =>
-    props.isEditMode ? 'text-primary' : 'text-muted hover:text-highlighted',
+    props.isEditMode
+      ? HEADER_EDIT_MODE_ICON_CLASSES.active
+      : HEADER_EDIT_MODE_ICON_CLASSES.idle,
   );
 
   // Модалка повышения уровня
@@ -548,7 +558,7 @@
           class="relative h-full w-full bg-elevated"
           style="clip-path: circle(44% at 50% 50%); overflow: hidden"
         >
-          <img
+          <TokenMediaPreview
             v-if="showTokenImage"
             :src="
               getAssetUrl(actor.token?.imageUrl || actor.avatar, worldPort)
@@ -614,7 +624,7 @@
                 <span class="font-medium">{{ entry.label }}:</span>
 
                 <span class="ml-auto text-dimmed">
-                  {{ formatVisionRange(entry.range) }}
+                  {{ formatVisionRange(entry.range, measure) }}
                 </span>
 
                 <!-- Звёздочка-сноска: пояснение к таким чувствам под списком -->
@@ -737,8 +747,8 @@
         <button
           type="button"
           :disabled="!canEdit"
-          class="mx-auto flex w-full max-w-xl items-center gap-3 rounded-lg px-2 py-1 text-xs font-medium text-muted transition-colors @2xl:-mx-2 @2xl:max-w-[min(36rem,calc(100%-14rem))]"
-          :class="experienceRowClass"
+          class="mx-auto flex w-full max-w-xl items-center gap-3 rounded-lg px-2 text-xs font-medium text-muted transition-colors @2xl:-mx-2 @2xl:max-w-[min(36rem,calc(100%-14rem))]"
+          :class="[SHEET_HEADER_CLASSES.metaRow, experienceRowClass]"
           :title="experienceRowTitle"
           @click.left.exact.prevent="openLevelUp"
         >
@@ -806,12 +816,12 @@
             :text="REST_LABELS.short"
           >
             <UButton
-              icon="tabler:campfire"
+              :icon="REST_ICONS.short"
               color="neutral"
               variant="ghost"
               size="md"
               square
-              class="border border-default/50 bg-elevated/30 text-muted hover:bg-accented/50 hover:text-highlighted"
+              :class="HEADER_REST_BUTTON_CLASS"
               @click.left.exact.prevent="emit('short-rest')"
             />
           </UTooltip>
@@ -821,12 +831,12 @@
             :text="REST_LABELS.long"
           >
             <UButton
-              icon="tabler:moon"
+              :icon="REST_ICONS.long"
               color="neutral"
               variant="ghost"
               size="md"
               square
-              class="border border-default/50 bg-elevated/30 text-muted hover:bg-accented/50 hover:text-highlighted"
+              :class="HEADER_REST_BUTTON_CLASS"
               @click.left.exact.prevent="emit('long-rest')"
             />
           </UTooltip>
@@ -851,8 +861,7 @@
           <!-- Toggle Edit Mode (только для существующих персонажей) -->
           <button
             v-else-if="canEdit"
-            class="flex h-8 w-8 items-center justify-center rounded-full border border-default/50 bg-elevated/30 transition-colors hover:bg-accented/50"
-            :class="editModeClass"
+            :class="[HEADER_EDIT_TOGGLE_CLASS, editModeClass]"
             :title="EDIT_MODE_TOGGLE_TITLE"
             @click.left.exact.prevent="emit('toggle-edit-mode')"
           >

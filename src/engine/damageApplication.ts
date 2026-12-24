@@ -5,7 +5,7 @@
  *
  * Логика системо-зависима, поэтому живёт в системе D&D и вызывается Ядром
  * (нейтральный `targetStore`) через контракт `VttSystem`:
- * `applyDamageToEntity` / `applyEffectsToEntity` / `getEntityArmorClass` /
+ * `applyDamageToEntity` / `applyEffectsToEntity` / `getEntityDefense` (КД) /
  * `getEntityActiveFlags`. Стор отвечает лишь за выбор цели и WS-отправку.
  *
  * Здесь же живёт БОЕВОЕ СОСТОЯНИЕ — `pickCombatState` / `applyCombatState`:
@@ -14,8 +14,6 @@
  *
  * @module system/dnd/damageApplication
  */
-
-import type { DamagePart, DefensibleDamageType } from '@vtt/shared';
 
 import type { ActiveEffect, EffectOrigin } from './activeEffectTypes.js';
 import type { EffectChanges } from './combatEffectChanges.js';
@@ -31,6 +29,7 @@ import type {
   EffectTriggerUsageLedger,
   TriggerUsageChanges,
 } from './effectTriggerUsage.js';
+import type { DamagePart, DefensibleDamageType } from './types.js';
 
 import { generateId, isRecord } from '@vtt/shared';
 
@@ -59,7 +58,7 @@ import {
 import { cloneEntityData } from './dataClone.js';
 import { rollDamageFormula } from './diceFormula.js';
 import {
-  isImmuneToCondition,
+  isEffectBlockedByImmunity,
   mergeAppliedEffects,
 } from './effectAutomation.js';
 import {
@@ -266,16 +265,18 @@ export function applyTargetDamage(
   });
 
   if (!isHealing) {
-    const { critical, sourceId } = parseDamageHitDetails(details);
+    const { critical, sourceId, actionId } = parseDamageHitDetails(details);
 
     recordDamageHit(entity, {
       amount: hpBefore + tempBefore - hpChange.hpAfter - hpChange.tempAfter,
       // Урон по хитам без того, что сняли временные: на нуле хитов потеря
       // ноль, а спасброски от смерти считают удар
       dealt: finalAmount - (tempBefore - hpChange.tempAfter),
+      taken: Math.max(0, finalAmount),
       types: damageType ? [damageType] : [],
       critical,
       sourceId,
+      ...(actionId ? { actionId } : {}),
     });
   }
 
@@ -298,8 +299,10 @@ export function applyTargetDamage(
 
 /**
  * Накладывает эффекты на сущность (мутирует список эффектов копии): отсеивает
- * состояния, к которым цель иммунна, собирает полноценные condition-эффекты и
- * сливает с текущими (один и тот же статус ЗАМЕНЯЕТ прежний — 5e 2024). Вызывающий
+ * состояния, к которым цель иммунна, и эффекты, которые на таких состояниях
+ * держатся, собирает полноценные condition-эффекты и
+ * сливает с текущими (один и тот же статус не стакается: действует самый
+ * сильный, при равной силе — новый, 5e 2024). Вызывающий
  * заранее отфильтровал отключённые эффекты.
  *
  * @param entity - сущность-цель (обычно глубокая копия)
@@ -319,24 +322,22 @@ export function applyEffectsToEntity(
   // состояниям эффект не накладывается.
   const conditionImmunities = getEntityConditionImmunities(entity);
 
-  // Иммунные состояния отсеиваем. Иммунитет «только от существ этих типов»
+  // Отсеиваем то, чего не пускает иммунитет. Иммунитет «только от существ этих типов»
   // считается по тому, кто накладывает, — у каждого эффекта он свой
   const applicableEffects = effects.filter((effect) => {
-    const conditionKey = resolveEffectConditionKey(effect);
-
-    if (!conditionKey) {
-      return true;
-    }
-
     const immunities = effect.sourceCreatureType
       ? getEntityConditionImmunities(entity, [], effect.sourceCreatureType)
       : conditionImmunities;
 
-    return !isImmuneToCondition(immunities, conditionKey);
+    // Состояние старой записи опознаётся по имени: своего ключа у неё нет
+    return !isEffectBlockedByImmunity(
+      { ...effect, conditionKey: resolveEffectConditionKey(effect) },
+      immunities,
+    );
   });
 
-  // Один и тот же статус не стакается: повтор ЗАМЕНЯЕТ прежний (5e 2024);
-  // разные эффекты складываются.
+  // Один и тот же статус не стакается (5e 2024): действует самый сильный,
+  // при равной силе — новый; разные эффекты складываются.
   return mergeAppliedEffects(
     existing,
     applicableEffects.map((effect) => buildEffectForTarget(effect, origin)),

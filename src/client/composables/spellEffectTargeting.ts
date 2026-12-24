@@ -12,18 +12,18 @@ import { useWorldStore } from '@/stores/worldStore';
 import { generateId, isEntityOwner, isRecord } from '@vtt/shared';
 import {
   applyEffectsToEntity,
-  getSpellAttackType,
   getSpellEffectTargetCount,
   hasAvailableSpellSlot,
   isDndSceneEntity,
   isSpellReady,
   pickEffectVariants,
   readEffectVariantChoices,
-  spellHasDamage,
+  resolvePublicEntityName,
   targetEffectsNeedResolution,
 } from '@vtt/shared/system/dnd.js';
 
 import {
+  PROJECTILE_MODAL_KEY_PREFIX,
   PROJECTILE_PROMPT_MODAL,
   SPELL_EFFECT_TARGET_LABELS,
   SPELL_EFFECT_TARGET_MODE,
@@ -69,7 +69,10 @@ function serializeEffectCastDefinition(spell: Spell): string {
     saveEffect: spell.saveEffect,
     scaling: spell.scaling,
     cantripScalingTiers: spell.cantripScalingTiers,
-    activeEffects: spell.activeEffects,
+    // Нет эффектов и пустой список — одно и то же: выгрузка компендиума пустой
+    // список не пишет, а свежая запись сверяется суженной через `?? []`, и
+    // «Молебен лечения» без эффектов не совпадал бы с собой никогда
+    activeEffects: spell.activeEffects ?? [],
     uses: spell.uses
       ? { max: spell.uses.max, recovery: spell.uses.recovery }
       : undefined,
@@ -136,7 +139,8 @@ function applyTargetEffectsToEntities(
       activeEffects: applyEffectsToEntity(current, targetEffects, 'spell'),
     }));
 
-    names.push(entity.name);
+    // Строку о наложенном читают все: скрытое имя существа в неё не идёт
+    names.push(resolvePublicEntityName(entity));
   }
 
   postSpellEffectsMessage(spell.name, names, effects);
@@ -204,20 +208,50 @@ export interface SpellTargetEffectsSource {
 }
 
 /**
- * Определяет безуронный эффект на выбранных существ без атаки и спасброска.
+ * Проверка заклинателя перед расходом: чего не хватает касту, `null` — всё на
+ * месте. Своя у существа — ячеек и записи на листе у него нет.
+ */
+export type SpellEffectCasterCheck = () => SpellEffectTargetProblem | null;
+
+/** Что окно выбора снарядов показывает и чем продолжает каст */
+export interface ProjectileTargetsPrompt {
+  /** Уровень заклинателя: число снарядов заговора растёт порогами уровня */
+  casterLevel: number;
+  /** Круги, доступные для каста */
+  availableSpellLevels: number[];
+  /** Цели выбраны: продолжение каста с выбранным кругом */
+  onConfirm: (selectedLevel: number) => void;
+}
+
+/**
+ * Начинает выбор целей снарядов и открывает его окно — одно на каст
+ * персонажа и существа. Цели вне дистанции заклинания недоступны.
  *
  * @param spell - заклинание
- * @returns true — перед кастом нужно выбрать цели эффекта
+ * @param casterId - заклинатель
+ * @param projectileCount - число снарядов
+ * @param prompt - круги, уровень заклинателя и продолжение каста
  */
-export function needsSpellEffectTargets(spell: Spell): boolean {
-  return (
-    !spell.areaOfEffect
-    && !spell.projectiles
-    && !spellHasDamage(spell)
-    && !getSpellAttackType(spell)
-    && spell.saveType === 'none'
-    && getTargetSpellEffects(spell).length > 0
+export function requestProjectileTargets(
+  spell: Spell,
+  casterId: string,
+  projectileCount: number,
+  prompt: ProjectileTargetsPrompt,
+): void {
+  const projectileStore = useProjectileStore();
+
+  projectileStore.startTargeting(
+    spell.projectiles?.targetDistribution ?? null,
+    projectileCount,
+    (tokenId) => !isSpellTargetBlockedByRange(spell, casterId, tokenId),
   );
+
+  useModalManager().openModal(PROJECTILE_PROMPT_MODAL, {
+    _modalKey: `${PROJECTILE_MODAL_KEY_PREFIX}-${projectileStore.sessionId}`,
+    targetingSessionId: projectileStore.sessionId,
+    spell,
+    ...prompt,
+  });
 }
 
 /**
@@ -246,12 +280,15 @@ export function createProjectileCastValidator(
  * @param casterId - идентификатор заклинателя
  * @param availableSpellLevels - круги, доступные для каста
  * @param onConfirm - продолжение каста с выбранным кругом и зафиксированными целями
+ * @param checkCaster - своя проверка заклинателя (существо); без неё — лист
+ *   персонажа: запись заклинания, подготовка, заряды и ячейки
  */
 export function requestSpellEffectTargets(
   spell: Spell,
   casterId: string,
   availableSpellLevels: number[],
   onConfirm: (slotLevel: number, targets: SpellEffectTargets) => void,
+  checkCaster?: SpellEffectCasterCheck,
 ): void {
   const worldStore = useWorldStore();
   const { findCurrentWorldEntity } = useWorldEntities();
@@ -470,7 +507,7 @@ export function requestSpellEffectTargets(
         return 'changed';
       }
 
-      if (!hasCurrentSpellDefinition()) {
+      if (!checkCaster && !hasCurrentSpellDefinition()) {
         return 'spellChanged';
       }
 
@@ -478,10 +515,17 @@ export function requestSpellEffectTargets(
         return 'changed';
       }
 
-      const resourceProblem =
-        castLevel === undefined
-          ? null
-          : findResourceProblem(castLevel, consumeSlot, isPactSlot);
+      let resourceProblem: SpellEffectTargetProblem | null = null;
+
+      if (checkCaster) {
+        resourceProblem = checkCaster();
+      } else if (castLevel !== undefined) {
+        resourceProblem = findResourceProblem(
+          castLevel,
+          consumeSlot,
+          isPactSlot,
+        );
+      }
 
       if (resourceProblem) {
         return resourceProblem;
@@ -662,7 +706,11 @@ export function applySpellTargetEffects(
   );
 
   if (targetName) {
-    postSpellEffectsMessage(spell.name, [targetName], targetEffects);
+    postSpellEffectsMessage(
+      spell.name,
+      [resolvePublicEntityName(target)],
+      targetEffects,
+    );
   }
 }
 
@@ -702,6 +750,16 @@ export function settleNoRollSpellTargets(
     return;
   }
 
+  // Цели, выбранные окном («Удержание личности» ячейкой выше), бросают
+  // спасбросок каждая; без них — выбранная цель
+  const targetEntities = options.effectTargets
+    ? options.effectTargets.claimEntities()
+    : undefined;
+
+  if (targetEntities === null) {
+    return;
+  }
+
   useSpellResolution().resolveSpellDamage(
     {
       spell,
@@ -716,6 +774,7 @@ export function settleNoRollSpellTargets(
       resolvedDamageFormula: '',
       scene: useWorldStore().currentScene,
       cachedTemplate: options.template ?? null,
+      targetEntities,
     },
   );
 }

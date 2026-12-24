@@ -19,11 +19,15 @@
     MAX_EFFECT_LIGHT_FEET,
   } from '@vtt/shared/system/dnd.js';
 
-  import FieldHint from '../../actor/FieldHint.vue';
+  import { useWorldDistance } from '../../../composables/worldDistance';
+  import WorldDistanceInput from '../../actor/WorldDistanceInput.vue';
+  import { SettingsGroup, SettingsRow } from '../../entity-settings';
   import { DEFAULT_EFFECT_LIGHT, EFFECT_LIGHT_LABELS } from '../constants';
   import { EFFECT_LIGHT_ANIMATION_OPTIONS } from '../effectFormOptions';
 
   const effect = defineModel<ActiveEffect>('effect', { required: true });
+
+  const { localizeLabel } = useWorldDistance();
 
   /**
    * Правит свет эффекта.
@@ -85,56 +89,46 @@
 </script>
 
 <template>
-  <div class="flex flex-col gap-2">
-    <USwitch
-      v-model="enabled"
+  <SettingsGroup>
+    <SettingsRow
       :label="EFFECT_LIGHT_LABELS.toggle"
-      :description="EFFECT_LIGHT_LABELS.toggleHint"
-    />
-
-    <div
-      v-if="enabled"
-      class="flex flex-wrap items-end gap-2"
+      :hint="EFFECT_LIGHT_LABELS.toggleHint"
     >
-      <UFormField
-        :label="EFFECT_LIGHT_LABELS.bright"
-        class="w-28"
-      >
-        <UInputNumber
+      <USwitch v-model="enabled" />
+    </SettingsRow>
+
+    <template v-if="enabled">
+      <SettingsRow :label="localizeLabel(EFFECT_LIGHT_LABELS.bright)">
+        <WorldDistanceInput
           v-model="bright"
           :min="0"
           :max="MAX_EFFECT_LIGHT_FEET"
           :step="5"
-          size="sm"
-          class="w-full"
+          class="w-36"
         />
-      </UFormField>
+      </SettingsRow>
 
-      <UFormField class="w-32">
-        <template #label>
-          <span class="flex items-center gap-1">
-            {{ EFFECT_LIGHT_LABELS.dim }}
-
-            <FieldHint :text="EFFECT_LIGHT_LABELS.dimHint" />
-          </span>
-        </template>
-
-        <UInputNumber
+      <SettingsRow
+        :label="localizeLabel(EFFECT_LIGHT_LABELS.dim)"
+        :hint="EFFECT_LIGHT_LABELS.dimHint"
+      >
+        <WorldDistanceInput
           v-model="dim"
           :min="0"
           :max="MAX_EFFECT_LIGHT_FEET"
           :step="5"
-          size="sm"
-          class="w-full"
+          class="w-36"
         />
-      </UFormField>
+      </SettingsRow>
 
-      <UFormField :label="EFFECT_LIGHT_LABELS.color">
+      <SettingsRow
+        :label="EFFECT_LIGHT_LABELS.color"
+        :hint="EFFECT_LIGHT_LABELS.sceneHint"
+      >
         <UPopover :portal="false">
           <UButton
             color="neutral"
             variant="outline"
-            size="sm"
             :label="color"
           >
             <template #leading>
@@ -153,28 +147,17 @@
             />
           </template>
         </UPopover>
-      </UFormField>
+      </SettingsRow>
 
-      <UFormField
-        :label="EFFECT_LIGHT_LABELS.animation"
-        class="w-40"
-      >
+      <SettingsRow :label="EFFECT_LIGHT_LABELS.animation">
         <USelect
           v-model="animation"
           :items="EFFECT_LIGHT_ANIMATION_OPTIONS"
           value-key="value"
-          size="sm"
-          class="w-full"
+          class="w-48"
           :portal="false"
         />
-      </UFormField>
-    </div>
-
-    <p
-      v-if="enabled"
-      class="text-xs text-muted"
-    >
-      {{ EFFECT_LIGHT_LABELS.sceneHint }}
-    </p>
-  </div>
+      </SettingsRow>
+    </template>
+  </SettingsGroup>
 </template>

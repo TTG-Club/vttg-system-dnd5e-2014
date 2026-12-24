@@ -1,9 +1,10 @@
 <script setup lang="ts">
-  import type { Feature, TypedWebSocketClient } from '@vtt/shared';
+  import type { TypedWebSocketClient } from '@vtt/shared';
   import type {
     ActiveEffect,
     DnDActor,
     DnDGameItem,
+    Feature,
   } from '@vtt/shared/system/dnd.js';
 
   import type { FeatureOriginKey } from '../constants';
@@ -28,6 +29,7 @@
     FEATURE_TOGGLE_MACRO_ICON,
   } from '../../../macros/constants';
   import { useSystemDataStore } from '../../../stores/systemDataStore';
+  import { DETAIL_KINDS } from '../../detail/constants';
   import {
     ACTOR_FEATURES_TAB_LABELS,
     FEATURE_GROUP_KEYS,
@@ -595,12 +597,7 @@
 
     const badges = [];
 
-    if (feature.featureType === 'species') {
-      badges.push({
-        text: FEATURE_ORIGIN_LABELS.species,
-        color: 'primary',
-      });
-    } else if (feature.level) {
+    if (feature.featureType !== 'species' && feature.level) {
       badges.push({
         text: `${feature.level}${ACTOR_FEATURES_TAB_LABELS.levelBadgeSuffix}`,
         color: 'primary',
@@ -615,9 +612,12 @@
 
     openModal('ActorDescriptionModal', {
       _modalKey: feature.id,
-      title: feature.nameEn
-        ? `${feature.name} (${feature.nameEn})`
-        : feature.name,
+      kind:
+        feature.featureType === 'species'
+          ? DETAIL_KINDS.speciesTrait
+          : DETAIL_KINDS.feature,
+      title: feature.name,
+      subtitle: feature.nameEn || undefined,
       description,
       sourceLabel: undefined,
       isSRD: false,

@@ -4,19 +4,26 @@
   import { computed } from 'vue';
 
   import ItemDescriptionRenderer from '@/shared_ui/components/ItemDescriptionRenderer.vue';
-  import { DISTANCE_UNIT_SHORT } from '@vtt/shared';
   import {
     CASTING_TIME_LABELS,
     CLASS_KEY_LABELS,
     DURATION_UNIT_LABELS,
     getSpellDamageParts,
     getSpellProjectiles,
+    RULES_DISTANCE_UNIT,
     SAVE_EFFECT_OPTIONS,
     SAVE_TYPE_LABELS,
     SPELL_SCHOOL_LABELS,
     TARGET_TYPE_LABELS,
   } from '@vtt/shared/system/dnd.js';
 
+  import { useWorldDistance } from '../../composables/worldDistance';
+  import {
+    DETAIL_KINDS,
+    DetailSection,
+    DetailStat,
+    DetailStats,
+  } from '../detail';
   import {
     FORM_FIELD_LABELS,
     SPELL_DETAIL_LABELS,
@@ -43,9 +50,24 @@
     'bring-to-front': [];
   }>();
 
+  /** Сроки, у которых число не показывают: «Мгновенная», «Особая» */
+  const VALUELESS_DURATION_UNITS: ReadonlySet<string> = new Set([
+    'instantaneous',
+    'special',
+    'until-dispelled',
+  ]);
+
+  const { formatRecord } = useWorldDistance();
+
   /** JSON-payload заклинания для кнопки «Поделиться в чат» */
   const chatPayload = computed(() =>
     props.spell ? JSON.stringify(props.spell) : '',
+  );
+
+  /** Дистанция «на себя»: ноль в футах правил */
+  const isSelfRange = computed(
+    () =>
+      props.spell?.range === 0 && props.spell.rangeUnit === RULES_DISTANCE_UNIT,
   );
 
   /** Части урона/лечения заклинания (для общего DamagePartsSummary) */
@@ -148,17 +170,137 @@
         ?.label ?? props.spell.saveEffect
     );
   });
+
+  /** Строка под названием: «Fireball · 3-й круг, Воплощение (ритуал)» */
+  const subtitle = computed(() => {
+    const spell = props.spell;
+
+    if (!spell) {
+      return undefined;
+    }
+
+    const school = SPELL_SCHOOL_LABELS[spell.school] ?? spell.school;
+
+    const levelAndSchool =
+      spell.level === 0
+        ? `${school}, ${SPELL_DETAIL_LABELS.cantripSuffix}`
+        : `${spell.level}${SPELL_LEVEL_SUFFIX}, ${school}`;
+
+    const ritual = spell.ritual ? SPELL_DETAIL_LABELS.ritualSuffix : '';
+
+    return [spell.nameEn, `${levelAndSchool}${ritual}`]
+      .filter(Boolean)
+      .join(SPELL_DETAIL_LABELS.subtitleSeparator);
+  });
+
+  /** Время сотворения: «1 действие», «10 минут» */
+  const castingTimeLabel = computed(() => {
+    const spell = props.spell;
+
+    if (!spell) {
+      return '';
+    }
+
+    const unit =
+      CASTING_TIME_LABELS[spell.castingTimeUnit] ?? spell.castingTimeUnit;
+
+    return spell.castingTimeValue > 1
+      ? `${spell.castingTimeValue} ${unit}`
+      : unit;
+  });
+
+  /** Дистанция: своя подпись, «Касание», «На себя» либо расстояние */
+  const rangeLabel = computed(() => {
+    const spell = props.spell;
+
+    if (!spell) {
+      return '';
+    }
+
+    if (spell.rangeSpecial) {
+      return spell.rangeSpecial;
+    }
+
+    if (spell.deliveryType === 'touch') {
+      return SPELL_DETAIL_LABELS.rangeTouch;
+    }
+
+    return isSelfRange.value
+      ? SPELL_DETAIL_LABELS.rangeSelf
+      : formatRecord(spell.range, spell.rangeUnit);
+  });
+
+  /** Срок действия без концентрации: «до 1 минута», «Мгновенная» */
+  const durationLabel = computed(() => {
+    const spell = props.spell;
+
+    if (!spell) {
+      return '';
+    }
+
+    const unit = DURATION_UNIT_LABELS[spell.durationUnit] ?? spell.durationUnit;
+
+    return VALUELESS_DURATION_UNITS.has(spell.durationUnit)
+      ? unit
+      : `${SPELL_DETAIL_LABELS.durationUpToPrefix} ${spell.durationValue} ${unit}`;
+  });
+
+  /** Цель либо область заклинания; пусто — ни того, ни другого нет */
+  const targetLabel = computed(() => {
+    const spell = props.spell;
+
+    if (!spell) {
+      return '';
+    }
+
+    if (spell.areaOfEffect) {
+      const size = formatRecord(
+        spell.areaOfEffect.size,
+        spell.areaOfEffect.unit,
+      );
+
+      const resizable = spell.areaOfEffect.resizable
+        ? ` ${SPELL_DETAIL_LABELS.areaResizable}`
+        : '';
+
+      return `${SPELL_DETAIL_LABELS.areaPrefix}${size}${SPELL_DETAIL_LABELS.areaSuffix}${resizable}`;
+    }
+
+    if (spell.targetType === 'none') {
+      return '';
+    }
+
+    const target = TARGET_TYPE_LABELS[spell.targetType] ?? spell.targetType;
+
+    return spell.targetCount && spell.targetCount > 1
+      ? `${target} (${spell.targetCount})`
+      : target;
+  });
+
+  /** Вид атаки заклинанием; пусто — броска попадания нет */
+  const attackTypeLabel = computed(() => {
+    switch (props.spell?.deliveryType) {
+      case 'melee':
+        return SPELL_DETAIL_LABELS.attackMelee;
+      case 'ranged':
+        return SPELL_DETAIL_LABELS.attackRanged;
+      default:
+        return '';
+    }
+  });
 </script>
 
 <template>
   <ItemDetailModalShell
     :open="open"
+    :kind="DETAIL_KINDS.spell"
+    persist-key="SpellDetailModal"
+    :image="spell?.image"
     :title="spell?.name ?? SPELL_DETAIL_LABELS.fallbackTitle"
-    :subtitle="spell?.nameEn || undefined"
+    :subtitle="subtitle"
     :source-key="spell?.sourceKey"
     :source="spell?.source"
     :is-srd="spell?.isSRD"
-    :automation="spell?.automation"
     card-type="spell"
     :chat-payload="chatPayload"
     :z-index="zIndex"
@@ -175,228 +317,76 @@
         <!-- Вкладка «Основное» — характеристики и описание -->
         <template #general>
           <div class="flex flex-col gap-4">
-            <!-- Subtitle: Level & School -->
-            <div class="text-sm text-muted italic">
-              <span v-if="spell.level === 0">
-                {{ SPELL_SCHOOL_LABELS[spell.school] ?? spell.school }},
-                {{ SPELL_DETAIL_LABELS.cantripSuffix }}
-              </span>
-
-              <span v-else>
-                {{ spell.level }}{{ SPELL_LEVEL_SUFFIX }},
-                {{ SPELL_SCHOOL_LABELS[spell.school] ?? spell.school }}
-              </span>
-
-              <span v-if="spell.ritual">{{
-                SPELL_DETAIL_LABELS.ritualSuffix
-              }}</span>
-            </div>
-
             <!-- Основные характеристики -->
-            <div class="rounded-lg border border-default/50 bg-elevated/30 p-3">
-              <div class="grid grid-cols-2 gap-3 text-sm">
-                <!-- Время -->
-                <div>
-                  <span class="text-xs text-dimmed">
-                    {{ SPELL_DETAIL_LABELS.castingTime }}
-                  </span>
+            <DetailStats>
+              <DetailStat
+                :label="SPELL_DETAIL_LABELS.castingTime"
+                :value="castingTimeLabel"
+                :hint="spell.reactionTrigger"
+              />
 
-                  <p class="text-highlighted">
-                    <span v-if="spell.castingTimeValue > 1"
-                      >{{ spell.castingTimeValue }}
-                    </span>
-                    {{
-                      CASTING_TIME_LABELS[spell.castingTimeUnit]
-                      ?? spell.castingTimeUnit
-                    }}
-                    <span
-                      v-if="spell.reactionTrigger"
-                      class="block text-xs text-muted"
-                      >({{ spell.reactionTrigger }})</span
-                    >
-                  </p>
-                </div>
+              <DetailStat
+                :label="FORM_FIELD_LABELS.range"
+                :value="rangeLabel"
+              />
 
-                <!-- Дистанция -->
-                <div>
-                  <span class="text-xs text-dimmed">
-                    {{ FORM_FIELD_LABELS.range }}
-                  </span>
+              <DetailStat :label="SPELL_DETAIL_LABELS.duration">
+                <span
+                  v-if="spell.concentration"
+                  class="text-warning"
+                  >{{ SPELL_DETAIL_LABELS.concentrationPrefix }}
+                </span>
+                {{ durationLabel }}
+              </DetailStat>
 
-                  <p class="text-highlighted">
-                    <template v-if="spell.rangeSpecial">
-                      {{ spell.rangeSpecial }}
-                    </template>
+              <DetailStat
+                v-if="targetLabel"
+                :label="SPELL_DETAIL_LABELS.targetOrArea"
+                :value="targetLabel"
+              />
 
-                    <template v-else-if="spell.deliveryType === 'touch'">
-                      {{ SPELL_DETAIL_LABELS.rangeTouch }}
-                    </template>
+              <DamagePartsSummary :parts="spellDamageParts" />
 
-                    <template
-                      v-else-if="spell.range === 0 && spell.rangeUnit === 'ft'"
-                    >
-                      {{ SPELL_DETAIL_LABELS.rangeSelf }}
-                    </template>
+              <DetailStat
+                v-if="attackTypeLabel"
+                :label="SPELL_DETAIL_LABELS.deliveryType"
+                :value="attackTypeLabel"
+              />
 
-                    <template v-else>
-                      {{ spell.range }}
-                      {{
-                        DISTANCE_UNIT_SHORT[spell.rangeUnit] ?? spell.rangeUnit
-                      }}
-                    </template>
-                  </p>
-                </div>
+              <DetailStat
+                v-if="projectilesLabel"
+                :label="SPELL_DETAIL_LABELS.projectiles"
+                :value="projectilesLabel"
+              />
 
-                <!-- Компоненты -->
-                <div class="col-span-2">
-                  <span class="text-xs text-dimmed">
-                    {{ SPELL_DETAIL_LABELS.components }}
-                  </span>
+              <DetailStat
+                v-if="spell.saveType !== 'none'"
+                :label="FORM_FIELD_LABELS.savingThrow"
+                :value="SAVE_TYPE_LABELS[spell.saveType]"
+                :hint="saveEffectLabel"
+              />
 
-                  <p class="text-highlighted">{{ componentsLabel }}</p>
-                </div>
-
-                <!-- Длительность -->
-                <div class="col-span-2">
-                  <span class="text-xs text-dimmed">
-                    {{ SPELL_DETAIL_LABELS.duration }}
-                  </span>
-
-                  <p class="text-highlighted">
-                    <span
-                      v-if="spell.concentration"
-                      class="font-semibold text-warning"
-                    >
-                      {{ SPELL_DETAIL_LABELS.concentrationPrefix }}
-                    </span>
-
-                    <template
-                      v-if="
-                        ![
-                          'instantaneous',
-                          'special',
-                          'until-dispelled',
-                        ].includes(spell.durationUnit)
-                      "
-                    >
-                      {{ SPELL_DETAIL_LABELS.durationUpToPrefix }}
-                      {{ spell.durationValue }}
-                    </template>
-                    {{
-                      DURATION_UNIT_LABELS[spell.durationUnit]
-                      ?? spell.durationUnit
-                    }}
-                  </p>
-                </div>
-
-                <!-- Цель / Область -->
-                <div class="col-span-2 mt-1 border-t border-default/50 pt-2">
-                  <span class="text-xs text-dimmed">
-                    {{ SPELL_DETAIL_LABELS.targetOrArea }}
-                  </span>
-
-                  <p class="text-highlighted">
-                    <template v-if="spell.areaOfEffect">
-                      {{ SPELL_DETAIL_LABELS.areaPrefix
-                      }}{{ spell.areaOfEffect.size
-                      }}{{ DISTANCE_UNIT_SHORT[spell.areaOfEffect.unit]
-                      }}{{ SPELL_DETAIL_LABELS.areaSuffix
-                      }}<span
-                        v-if="spell.areaOfEffect.resizable"
-                        class="ml-1 text-xs text-dimmed"
-                      >
-                        {{ SPELL_DETAIL_LABELS.areaResizable }}
-                      </span>
-                    </template>
-
-                    <template v-else-if="spell.targetType !== 'none'">
-                      {{
-                        TARGET_TYPE_LABELS[spell.targetType]
-                        ?? spell.targetType
-                      }}<span v-if="spell.targetCount && spell.targetCount > 1">
-                        ({{ spell.targetCount }})</span
-                      >
-                    </template>
-                  </p>
-                </div>
-
-                <!-- Урон / Спасбросок / Атака / Снаряды -->
-                <template
-                  v-if="
-                    spellDamageParts.length > 0
-                    || spell.saveType !== 'none'
-                    || ['melee', 'ranged'].includes(spell.deliveryType)
-                    || projectilesLabel
-                  "
-                >
-                  <div
-                    class="col-span-2 mt-1 flex flex-wrap gap-x-6 gap-y-2 border-t border-default/50 pt-2"
-                  >
-                    <div
-                      v-if="['melee', 'ranged'].includes(spell.deliveryType)"
-                    >
-                      <span class="block text-xs text-dimmed">
-                        {{ SPELL_DETAIL_LABELS.deliveryType }}
-                      </span>
-
-                      <p class="text-highlighted">
-                        {{
-                          spell.deliveryType === 'melee'
-                            ? SPELL_DETAIL_LABELS.attackMelee
-                            : SPELL_DETAIL_LABELS.attackRanged
-                        }}
-                      </p>
-                    </div>
-
-                    <div v-if="projectilesLabel">
-                      <span class="block text-xs text-dimmed">
-                        {{ SPELL_DETAIL_LABELS.projectiles }}
-                      </span>
-
-                      <p class="text-highlighted">
-                        {{ projectilesLabel }}
-                      </p>
-                    </div>
-
-                    <div v-if="spell.saveType !== 'none'">
-                      <span class="block text-xs text-dimmed">
-                        {{ FORM_FIELD_LABELS.savingThrow }}
-                      </span>
-
-                      <p
-                        class="mt-0.5 text-xs font-semibold tracking-wider text-highlighted uppercase"
-                      >
-                        {{ SAVE_TYPE_LABELS[spell.saveType]
-                        }}<span
-                          v-if="spell.saveEffect"
-                          class="ml-1 font-normal tracking-normal text-muted normal-case"
-                          >({{ saveEffectLabel }})</span
-                        >
-                      </p>
-                    </div>
-
-                    <DamagePartsSummary :parts="spellDamageParts" />
-                  </div>
-                </template>
-              </div>
-            </div>
+              <DetailStat
+                v-if="componentsLabel"
+                :label="SPELL_DETAIL_LABELS.components"
+                :value="componentsLabel"
+                wide
+              />
+            </DetailStats>
 
             <!-- Описание -->
-            <div v-if="spell.description">
+            <DetailSection
+              v-if="spell.description"
+              :title="FORM_FIELD_LABELS.description"
+            >
               <ItemDescriptionRenderer :content="spell.description" />
-            </div>
+            </DetailSection>
 
             <!-- Описание на высших кругах -->
-            <div
+            <DetailSection
               v-if="spell.higherLevelDescription || spell.scaling"
-              class="border-t border-default/50 pt-3"
+              :title="SPELL_DETAIL_LABELS.higherLevels"
             >
-              <span
-                class="mb-1.5 block text-xs font-semibold tracking-wider text-dimmed uppercase"
-              >
-                {{ SPELL_DETAIL_LABELS.higherLevels }}
-              </span>
-
               <ItemDescriptionRenderer
                 v-if="spell.higherLevelDescription"
                 :content="spell.higherLevelDescription"
@@ -429,26 +419,24 @@
                   ({{ spell.scaling.description }})
                 </span>
               </p>
-            </div>
+            </DetailSection>
 
             <!-- Классы-владельцы -->
-            <div
+            <DetailSection
               v-if="spell.classKeys && spell.classKeys.length > 0"
-              class="flex flex-wrap items-center gap-1.5 border-t border-default/50 pt-3"
+              :title="SPELL_DETAIL_LABELS.classesTitle"
             >
-              <span class="text-xs text-dimmed">
-                {{ SPELL_DETAIL_LABELS.classesPrefix }}
-              </span>
-
-              <UBadge
-                v-for="classKey in spell.classKeys"
-                :key="classKey"
-                :label="CLASS_KEY_LABELS[classKey] ?? classKey"
-                color="primary"
-                variant="subtle"
-                size="xs"
-              />
-            </div>
+              <div class="flex flex-wrap gap-1.5">
+                <UBadge
+                  v-for="classKey in spell.classKeys"
+                  :key="classKey"
+                  :label="CLASS_KEY_LABELS[classKey] ?? classKey"
+                  color="primary"
+                  variant="subtle"
+                  size="md"
+                />
+              </div>
+            </DetailSection>
           </div>
         </template>
 

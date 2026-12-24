@@ -6,22 +6,30 @@
 
   import { computed, reactive } from 'vue';
 
+  import TokenMediaPreview from '@/shared_ui/components/TokenMediaPreview.vue';
   import { useImageFallback } from '@/shared_ui/composables';
   import {
     getTokenTransformStyle,
     handleImageError,
   } from '@/shared_ui/utils/domUtils';
   import { getAssetUrl } from '@vtt/shared';
-  import { CR_OPTIONS, getAlignmentLabel } from '@vtt/shared/system/dnd.js';
+  import {
+    CR_OPTIONS,
+    formatCreatureSizeLabel,
+    getAlignmentLabel,
+  } from '@vtt/shared/system/dnd.js';
 
   import { resolveSheetPopOutButton } from '../../composables/useSheetMinimize';
   import {
-    CREATURE_SIZE_LABELS,
     CREATURE_TYPE_LABELS,
     EDIT_MODE_TOGGLE_TITLE,
+    HEADER_EDIT_MODE_ICON_CLASSES,
+    HEADER_EDIT_TOGGLE_CLASS,
+    HEADER_REST_BUTTON_CLASS,
     HEADER_ROUND_BUTTON_CLASS,
     MODAL_BUTTON_LABELS,
     NAME_EDIT_LABELS,
+    REST_ICONS,
     REST_LABELS,
     SHEET_HEADER_CLASSES,
     SHEET_INLINE_EDITABLE_CLASS,
@@ -101,6 +109,13 @@
 
   /** Правится ли шапка: только при снятом замке и правах на лист */
   const isHeaderEditable = computed(() => props.isEditMode && props.canEdit);
+
+  /** Цвет значка кнопки режима правки: акцентный, пока замок снят */
+  const editModeClass = computed(() =>
+    props.isEditMode
+      ? HEADER_EDIT_MODE_ICON_CLASSES.active
+      : HEADER_EDIT_MODE_ICON_CLASSES.idle,
+  );
 
   /** Тег правимого значения: в режиме правки — кнопка, открывающая своё окно */
   const editableTag = computed(() =>
@@ -187,7 +202,8 @@
   }
 
   const sizeLabel = computed(() => {
-    return CREATURE_SIZE_LABELS[props.creature.system.size];
+    // Пока размер не выбран — оба: «Маленький или Средний»
+    return formatCreatureSizeLabel(props.creature);
   });
 
   const typeLabel = computed(() => {
@@ -222,7 +238,7 @@
           class="relative h-full w-full bg-elevated"
           style="clip-path: circle(44% at 50% 50%); overflow: hidden"
         >
-          <img
+          <TokenMediaPreview
             v-if="showTokenImage"
             :src="getAssetUrl(creature.token?.imageUrl, worldPort) || undefined"
             :alt="creature.name"
@@ -299,7 +315,8 @@
 
         <!-- Уровень опасности: в правке открывает своё окно -->
         <div
-          class="flex items-center justify-center gap-2 pt-1 text-xs font-medium text-muted @2xl:justify-start"
+          class="flex items-center justify-center gap-2 text-xs font-medium text-muted @2xl:justify-start"
+          :class="SHEET_HEADER_CLASSES.metaRow"
         >
           <div class="whitespace-nowrap">
             {{ CREATURE_HEADER_LABELS.challengeRating }}
@@ -328,24 +345,24 @@
         >
           <UTooltip :text="REST_LABELS.short">
             <UButton
-              icon="tabler:campfire"
+              :icon="REST_ICONS.short"
               color="neutral"
               variant="ghost"
               size="md"
               square
-              class="border border-default/50 bg-elevated/30 text-muted hover:bg-accented/50 hover:text-highlighted"
+              :class="HEADER_REST_BUTTON_CLASS"
               @click.left.exact.prevent="emit('short-rest')"
             />
           </UTooltip>
 
           <UTooltip :text="REST_LABELS.long">
             <UButton
-              icon="tabler:moon"
+              :icon="REST_ICONS.long"
               color="neutral"
               variant="ghost"
               size="md"
               square
-              class="border border-default/50 bg-elevated/30 text-muted hover:bg-accented/50 hover:text-highlighted"
+              :class="HEADER_REST_BUTTON_CLASS"
               @click.left.exact.prevent="emit('long-rest')"
             />
           </UTooltip>
@@ -370,10 +387,7 @@
           <!-- Toggle Edit Mode -->
           <button
             v-else-if="canEdit"
-            class="flex h-8 w-8 items-center justify-center rounded-full border border-default/50 bg-elevated/30 transition-colors hover:bg-accented/50"
-            :class="
-              isEditMode ? 'text-primary' : 'text-muted hover:text-highlighted'
-            "
+            :class="[HEADER_EDIT_TOGGLE_CLASS, editModeClass]"
             :title="EDIT_MODE_TOGGLE_TITLE"
             @click.left.exact.prevent="emit('toggle-edit-mode')"
           >

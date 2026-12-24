@@ -8,6 +8,7 @@
  */
 
 import type {
+  ActionLimit,
   AttackKind,
   CreatureAction,
   CreatureActionSectionKey,
@@ -18,12 +19,19 @@ import type {
   SpellUsesRecovery,
 } from '@vtt/shared/system/dnd.js';
 
+import type { SheetColumnsConfig } from '../../composables/useSheetColumnWidths';
+
 import {
   isCreatureSpellPoolMode,
   isCreatureSpellRestMode,
+  pluralizePrice,
+  SPELL_ICON,
 } from '@vtt/shared/system/dnd.js';
 
-import { SHEET_ROW_TOOLTIP_LINE_BREAK } from '../actor/constants';
+import {
+  SHEET_ROW_TOOLTIP_LINE_BREAK,
+  SHEET_SUMMARY_COLUMN_MIN_WIDTH_REM,
+} from '../actor/constants';
 
 /**
  * Подпись основы бонуса мастерства существа: у него нет уровней, и по правилам
@@ -44,6 +52,54 @@ export const CREATURE_ACTION_BLOCKED_TITLE = 'Сейчас не совершит
  */
 export const CREATURE_ACTION_MISSING_REASON =
   'Существа нет в текущем мире — действие не совершить.';
+
+/** Подписи ограничений действия: перезарядка и «раз в N ходов» */
+export const CREATURE_ACTION_LIMIT_LABELS = {
+  /** Причина отказа у потраченной бросковой перезарядки; дальше — «(5–6)» */
+  rechargingPrefix: 'Перезаряжается ',
+  rechargingSuffix: ': в начале хода бросьте к6',
+  /** Причина отказа у перезарядки отдыхом */
+  restRecharge: 'Потрачено — вернётся после отдыха',
+  /** Причина отказа у «раз в N ходов»; дальше — «3 хода» */
+  cooldownWaitPrefix: 'Снова доступно через ',
+  /** Формы слова «ход» по числу: один, два, пять */
+  turnForms: ['ход', 'хода', 'ходов'],
+  /** Пункт меню записи: снять отметку вручную */
+  restore: 'Восстановить',
+  /** Начало подписи «раз в N ходов»; дальше — число (значок) или «3 хода» */
+  cooldownPrefix: 'Раз в ',
+  /** Поле формы записи и группы заклинаний, пункт режима группы */
+  cooldownField: 'Раз в N ходов',
+  cooldownHint:
+    'Снова доступно через N ходов существа после применения, без броска. Не из книг — для своих существ. С перезарядкой не сочетается.',
+  /** Пустое поле «раз в N ходов» в форме записи: ограничения нет */
+  cooldownEmpty: 'Нет',
+  /** Кнопка сброса поля «раз в N ходов» в форме записи */
+  cooldownClear: 'Без ограничения',
+  /** Конец подсказки значка «раз в N ходов» */
+  cooldownBadgeHintSuffix:
+    ': после применения снова доступно через столько ходов',
+} as const;
+
+/**
+ * Число ходов словами: «3 хода», «5 ходов».
+ *
+ * @param turns - число ходов
+ * @returns число со склонённым словом
+ */
+export function formatTurnCount(turns: number): string {
+  return `${turns} ${pluralizePrice(turns, CREATURE_ACTION_LIMIT_LABELS.turnForms)}`;
+}
+
+/**
+ * «Раз в N ходов» словами: «Раз в 3 хода» — подпись группы и подсказка значка.
+ *
+ * @param turns - число ходов
+ * @returns подпись
+ */
+function formatCooldownPeriod(turns: number): string {
+  return `${CREATURE_ACTION_LIMIT_LABELS.cooldownPrefix}${formatTurnCount(turns)}`;
+}
 
 /** Раздел вкладки «Действия»: свой список внутри одной сущности */
 export type { CreatureActionSectionKey };
@@ -101,13 +157,13 @@ export const CREATURE_RANGE_TYPE_LABELS: Record<
   meleeOrRanged: 'Рукопашная или дальнобойная',
 };
 
-/** Варианты вопроса перед атакой «рукопашная или дальнобойная» */
+/** Кнопки вида атаки «рукопашная или дальнобойная» в окне броска */
 export const CREATURE_ATTACK_KIND_LABELS: Record<AttackKind, string> = {
   melee: 'Рукопашная',
   ranged: 'Дальнобойная',
 };
 
-/** Выбранный вид атаки действием существа в строке чата */
+/** Выбранный вид атаки действием существа в подписи броска в чате */
 export const CREATURE_ATTACK_KIND_CHAT_LABELS: Record<AttackKind, string> = {
   melee: 'рукопашная атака',
   ranged: 'дальнобойная атака',
@@ -158,6 +214,45 @@ export const CREATURE_RECHARGE_HINTS: Record<CreatureRecharge, string> = {
   lr: 'Восстанавливается после продолжительного отдыха',
 };
 
+/** Подписи броска перезарядки по запросу в начале хода */
+export const CREATURE_RECHARGE_ROLL_LABELS = {
+  button: 'Бросить к6',
+} as const;
+
+/** Значок ограничения записи: короткая подпись и расшифровка */
+export interface ActionLimitBadge {
+  label: string;
+  hint: string;
+}
+
+/**
+ * Значок перезарядки или «раз в N ходов» — одна подпись на строку действия,
+ * строку особенности, карточку записи и группу заклинаний.
+ *
+ * @param limit - ограничение записи либо группы (`resolveActionLimit`,
+ *   `resolveSpellGroupLimit`)
+ * @returns значок либо `null`, если ограничения нет
+ */
+export function describeActionLimitBadge(
+  limit: ActionLimit | undefined,
+): ActionLimitBadge | null {
+  if (!limit) {
+    return null;
+  }
+
+  if (limit.kind === 'recharge') {
+    return {
+      label: CREATURE_RECHARGE_LABELS[limit.recharge],
+      hint: CREATURE_RECHARGE_HINTS[limit.recharge],
+    };
+  }
+
+  return {
+    label: `${CREATURE_ACTION_LIMIT_LABELS.cooldownPrefix}${limit.turns}`,
+    hint: `${formatCooldownPeriod(limit.turns)}${CREATURE_ACTION_LIMIT_LABELS.cooldownBadgeHintSuffix}`,
+  };
+}
+
 /**
  * Значок существа — лапка, та же, что у раздела «Существа» в ядре. Один на все
  * места, где существо показано значком: заглушка токена без картинки, строка
@@ -178,7 +273,7 @@ export const CREATURE_ROW_ICONS: Record<
   save: 'tabler:shield-half',
   area: 'tabler:flame',
   plain: 'tabler:bolt',
-  spell: 'tabler:wand',
+  spell: SPELL_ICON,
 };
 
 /** Короткие подписи плиток параметров в строке действия */
@@ -292,6 +387,7 @@ export const CREATURE_SPELL_USAGE_MODE_OPTIONS: {
   { label: 'N за отдых, каждое', value: 'perRestEach' },
   { label: 'N за отдых, на весь список', value: 'perRestPool' },
   { label: 'Перезарядка', value: 'recharge' },
+  { label: CREATURE_ACTION_LIMIT_LABELS.cooldownField, value: 'cooldown' },
   { label: 'Постоянно активно', value: 'constant' },
 ];
 
@@ -341,6 +437,12 @@ export function getCreatureSpellGroupLabel(group: CreatureSpellGroup): string {
     return group.recharge
       ? `${CREATURE_SPELL_GROUP_LABEL_PARTS.recharge} ${CREATURE_RECHARGE_LABELS[group.recharge]}`
       : CREATURE_SPELL_GROUP_LABEL_PARTS.recharge;
+  }
+
+  if (group.mode === 'cooldown') {
+    return group.cooldownTurns
+      ? formatCooldownPeriod(group.cooldownTurns)
+      : CREATURE_ACTION_LIMIT_LABELS.cooldownField;
   }
 
   if (group.count === undefined) {
@@ -459,6 +561,8 @@ export const CREATURE_SPELL_BLOCK_FORM_LABELS = {
 
 /** Подписи окна настройки группы */
 export const CREATURE_SPELL_GROUP_FORM_LABELS = {
+  /** Подпись над названием окна: своего имени у группы нет */
+  owner: 'Заклинания существа',
   title: 'Группа заклинаний',
   hint:
     'Ограничение задаёт и заряды заклинаний группы, и то, чем они '
@@ -552,10 +656,12 @@ export const CREATURE_CHALLENGE_LABELS = {
 export const CREATURE_ACTION_DETAIL_LABELS = {
   /** Заголовок окна, когда записи в окне ещё нет */
   fallbackTitle: 'Действие',
-  areaPrefix: 'Область:',
-  rangePrefix: 'Дальность:',
-  reachPrefix: 'Досягаемость:',
-  rechargePrefix: 'Перезарядка:',
+  area: 'Область',
+  range: 'Дальность',
+  reach: 'Досягаемость',
+  recharge: 'Перезарядка',
+  /** Плитка «раз в N ходов» — у записи без броска перезарядки */
+  limit: 'Ограничение',
   /** Вид броска записи «рукопашная или дальнобойная» */
   attackMeleeOrRanged: 'Рукопашная или дальнобойная атака',
 } as const;
@@ -708,19 +814,21 @@ export const CREATURE_SHEET_LABELS = {
 export const CREATURE_SHEET_LOG_PREFIX =
   '[CreatureSheet] Не удалось привести существо к форме D&D:';
 
+/** Подпись в шапке формы черты и действия существа */
+export const CREATURE_ACTION_FORM_TITLES = {
+  trait: { create: 'Новая черта', edit: 'Редактировать черту' },
+  action: { create: 'Новое действие', edit: 'Редактировать действие' },
+} as const;
+
 /**
  * Подписи окна правки записи существа — действия или особенности. Общие с
  * окнами листа персонажа (название, описание, спасбросок, область, дальность)
  * берутся из `../actor/constants`.
  */
 export const CREATURE_ACTION_FORM_LABELS = {
-  /** Заголовок окна правки: дальше дописывается название записи */
-  editTitlePrefix: 'Редактирование: ',
-  /** Заголовок окна создания новой особенности */
-  createTraitTitle: 'Новая черта',
-  /** Заголовок окна создания нового действия */
-  createActionTitle: 'Новое действие',
   tabCombat: 'Боевые параметры',
+  /** Блок вида атаки, её бонуса и автопопадания */
+  attackTitle: 'Атака',
   namePlaceholder: 'Название действия или черты',
   descriptionPlaceholder: 'Описание...',
   recharge: 'Перезарядка',
@@ -770,7 +878,9 @@ export const CREATURE_DAMAGE_ALTERNATIVE_LABELS = {
     'Урон, который целиком заменяет основной. Состояние в формуле варианта '
     + '(вкладки «Статусы цели» и «Статусы атакующего») делает его условием: '
     + '«2к8@self.status.bloodied + 2» берётся сам, когда атакующий окровавлен. '
-    + 'Без состояний вариант выбирается при броске или случайно.',
+    + '«@roll.advantage» в формуле — вариант «если у атаки преимущество»: окно '
+    + 'атаки выбирает его само по режиму броска. '
+    + 'Без условий вариант выбирается при броске или случайно.',
   add: 'Добавить «или»',
   /** Слово над каждым вариантом */
   or: 'или',
@@ -782,8 +892,8 @@ export const CREATURE_DAMAGE_ALTERNATIVE_LABELS = {
   remove: 'Убрать вариант',
   /** «По формуле», а состояния в формуле ещё нет */
   formulaWithoutStatus:
-    'Добавьте состояние во вкладке «Статусы цели» или «Статусы атакующего» — '
-    + 'без него вариант не сработает.',
+    'Добавьте состояние во вкладке «Статусы цели» или «Статусы атакующего» '
+    + 'либо «@roll.advantage» — без условия вариант не сработает.',
   /** Состояние цели у действия с областью: одной цели там нет */
   areaTargetWarning:
     'У действия с областью цель не одна — вариант с состоянием цели не '
@@ -824,24 +934,29 @@ export const CREATURE_DAMAGE_CHOICE_LABELS = {
  */
 export const CREATURE_NO_ALIGNMENT = 'Без мировоззрения';
 
+/** Подписи вопроса о размере существа со статблоком «Средний или Маленький» */
+export const CREATURE_SIZE_CHOICE_LABELS = {
+  question: 'Какого размера это существо?',
+} as const;
+
 /**
  * Подписи окна настроек, свои у листа существа. Всё остальное окно общее с
  * листом персонажа и берётся из `TOKEN_SETTINGS_LABELS`.
  */
 export const CREATURE_SETTINGS_LABELS = {
   title: 'Настройки существа',
+  entityId: 'ID существа',
   visibleToAllHint:
     'Игроки смогут видеть это существо, но не смогут управлять им '
     + '(управление — только у владельца и ГМа).',
-  /** Что показать игроку: владельца он не менял, менялся только токен */
-  savedForPlayer: 'Токен и настройки существа обновлены',
 } as const;
 
 /**
  * Раскладка листа существа. `content` — поле содержимого: на широком листе оно
  * же и прокручивается, на узком поля меньше — ширина там на счету. `columns` —
  * колонки листа: сводка слева на широком, один столбец на узком. `summary` —
- * обёртка сводки: левая колонка широкого листа или опора для её колонок.
+ * обёртка сводки: левая колонка широкого листа (ширину ей задаёт
+ * `CREATURE_SHEET_COLUMNS`) или опора для её колонок.
  *
  * `summaryBlocks` — сами блоки сводки. На узком листе они идут столбцом, а с
  * `@xl` — двумя колонками «кладкой»: блоки разной высоты, и сетка оставляла бы
@@ -852,8 +967,8 @@ export const CREATURE_SETTINGS_LABELS = {
 export const CREATURE_SHEET_LAYOUT_CLASSES = {
   wide: {
     content: 'custom-scrollbar flex-1 overflow-y-auto p-4',
-    columns: 'flex gap-6',
-    summary: 'w-62.5 shrink-0',
+    columns: 'relative flex gap-6',
+    summary: 'shrink-0',
     summaryBlocks: 'flex flex-col gap-3',
   },
   compact: {
@@ -864,6 +979,19 @@ export const CREATURE_SHEET_LAYOUT_CLASSES = {
       'flex flex-col gap-3 @xl:block @xl:columns-2 @xl:gap-3 @xl:*:mb-3 @xl:*:break-inside-avoid',
   },
 } as const;
+
+/**
+ * Подвижная колонка широкого листа существа — сводка слева. Доля по умолчанию
+ * даёт нынешние 250 px в окне по умолчанию (940 px), а минимум — те же 250 px:
+ * сузить сводку нельзя, только расширить.
+ */
+export const CREATURE_SHEET_COLUMNS: SheetColumnsConfig = {
+  storageKey: 'dnd5e:creature-sheet-columns',
+  columns: [
+    { minWidthRem: SHEET_SUMMARY_COLUMN_MIN_WIDTH_REM, defaultShare: 0.283 },
+  ],
+  restMinWidthRem: 24,
+};
 
 /** Вкладка, на которой широкий лист существа открывается впервые */
 export const CREATURE_SHEET_DEFAULT_TAB_ID = 'actions';

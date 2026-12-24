@@ -16,8 +16,6 @@
  * собирать её обязан владелец правил, а не каждое окно по-своему.
  */
 
-import type { AbilityType } from '@vtt/shared';
-
 import type {
   CreatureHitDie,
   CreatureHitPoints,
@@ -25,7 +23,7 @@ import type {
 } from './creatureTypes.js';
 import type { DnDCustomBonusContext } from './customBonuses.js';
 import type { DnDCreature } from './dndEntities.js';
-import type { CreatureSize } from './types.js';
+import type { AbilityType, CreatureSize } from './types.js';
 
 import { z } from 'zod';
 
@@ -39,6 +37,7 @@ import {
   getCustomBonusesValue,
   parseAbilityBonuses,
   parseCustomBonuses,
+  withCustomBonusScope,
 } from './customBonuses.js';
 import { findFirstDiceTerm } from './diceFormula.js';
 
@@ -248,7 +247,10 @@ export function getCreatureHitDiceBonusContext(
   const getRecordModifier = (ability: AbilityType): number =>
     calculateAbilityModifier(
       creature.system.abilities[ability]
-        + getCustomBonusesValue(baseContext, abilityBonuses[ability] ?? []),
+        + getCustomBonusesValue(
+          withCustomBonusScope(baseContext, 'abilityScore'),
+          abilityBonuses[ability] ?? [],
+        ),
     );
 
   return {
@@ -292,7 +294,10 @@ export function getCreatureHitPointsCustomBonus(
   context: DnDCustomBonusContext,
   bonuses: unknown,
 ): number {
-  return getCustomBonusesValue(context, parseCustomBonuses(bonuses));
+  return getCustomBonusesValue(
+    withCustomBonusScope(context, 'creatureHitPoints'),
+    parseCustomBonuses(bonuses),
+  );
 }
 
 /**

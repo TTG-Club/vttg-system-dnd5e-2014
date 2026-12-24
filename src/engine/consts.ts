@@ -5,30 +5,50 @@
  * При переключении на другую систему — замени этот файл.
  */
 
-import type {
-  AbilityType,
-  ActorMovement,
-  MovementType,
-  SkillType,
-  TokenDispositionSetting,
-  ToolCategory,
-  WeaponProperty,
-} from '@vtt/shared';
+import type { BaseGameItem, TokenDispositionSetting } from '@vtt/shared';
 
 import type { ConditionKey, ConditionRef } from './conditionKeys.js';
 import type {
   DnDActor,
   DnDEquipmentCategory,
   SpellUsesRecovery,
+  ToolCategory,
+  WeaponCategory,
+  WeaponProperty,
 } from './dndEntities.js';
-import type { CreatureSize } from './types.js';
+import type {
+  AbilityType,
+  ActorMovement,
+  CreatureSize,
+  MovementType,
+  SkillType,
+} from './types.js';
 
 import { DEFAULT_CARRYING_CAPACITY } from './carryingCapacity.js';
-import { BLOODIED_AUTO_APPLY, DEATH_CONDITION_KEY } from './conditionKeys.js';
+import {
+  BLOODIED_AUTO_APPLY,
+  DEATH_CONDITION_KEY,
+  HIDDEN_CONDITION_ICON,
+  HIDDEN_CONDITION_KEY,
+  SURPRISED_CONDITION_KEY,
+} from './conditionKeys.js';
 import { DEFAULT_PREPARED_LIMIT } from './preparedSpells.js';
 
 /** Общий предел бонусных костей одной d20-проверки; соответствует пределу группы клиентского роллера. */
 export const MAX_ROLL_BONUS_DICE = 1_000;
+
+/**
+ * Сколько игровых секунд длится раунд боя D&D 5e. Им же система отвечает ядру
+ * (`VttSystem.secondsPerRound`): каждый новый раунд двигает игровые часы мира.
+ */
+export const DND_SECONDS_PER_ROUND = 6;
+
+/** Формы слова «раунд» для склонения по числу: один, два, пять */
+export const ROUND_PLURAL_FORMS: [string, string, string] = [
+  'раунд',
+  'раунда',
+  'раундов',
+];
 
 /** Ограничивает грани бонусной кости и сохраняет безопасную целую сумму при максимальном числе костей. */
 export const MAX_ROLL_BONUS_DIE_SIDES = 1_000_000;
@@ -98,6 +118,18 @@ export const BASE_UNARMORED_AC = 10;
 /** Базовое слагаемое Сл спасброска от заклинаний (8 + мастерство + мод.) */
 export const SPELL_SAVE_DC_BASE = 8;
 
+/** Слагаемое высоты прыжка с разбегом (D&D 2024: 3 + модификатор Силы), фт */
+export const HIGH_JUMP_BASE_FEET = 3;
+
+/** Разбег, без которого прыжок считается прыжком с места (D&D 2024), фт */
+export const JUMP_RUN_UP_FEET = 10;
+
+/**
+ * Какую долю длины прыжка может быть высотой препятствие, чтобы его
+ * перепрыгнуть (D&D 2024, «Прыжок в длину»: не выше четверти)
+ */
+export const JUMP_OBSTACLE_RATIO = 0.25;
+
 // ============================================================
 // Характеристики (Abilities)
 // ============================================================
@@ -161,6 +193,8 @@ export const ABILITY_OPTIONS: ReadonlyArray<{
 export const FORMULA_VARIABLE_LABELS: Readonly<Record<string, string>> = {
   '@hitDice.left': 'непотраченные кости хитов',
   '@hp.temp': 'текущие временные хиты',
+  '@hp.value': 'текущие хиты',
+  '@hp.max': 'максимум хитов',
   '@mod.spell': 'мод. закл. характеристики',
   '@mod.str': 'мод. Силы',
   '@mod.dex': 'мод. Ловкости',
@@ -184,6 +218,7 @@ export const FORMULA_VARIABLE_LABELS: Readonly<Record<string, string>> = {
   '@speed.burrow': 'скорость копания',
   '@damage': 'урон события',
   '@spellDc': 'Сл заклинаний',
+  '@unarmedDc': 'Сл захвата и толчка',
   '@castLevel': 'круг ячейки',
   '@roll': 'сохранённый бросок',
   // Потраченное ценой ресурсом (`effectPay.ts`)
@@ -309,14 +344,24 @@ export const SKILLS_LIST: Array<{
 // ============================================================
 
 /**
- * Единица длины — футы. Расстояния в системе меряются только в них, поэтому
- * подпись одна на всех: карточку вида, строку вида в компендиуме, блок зрения
- * листа существа и подписи, которые собирает сам движок (рост вида, зрение).
+ * Короткая подпись футов без точки: «30 фт». Ею подписывают расстояния тексты,
+ * которые собирает движок (описания эффектов и срабатываний, аура, область)
+ * и подписи полей форм («Радиус, фт»). Из неё же собраны
+ * {@link FEET_UNIT_LABEL} и разбор «фт» в готовой подписи
+ * (`localizeFeetLabel`).
+ */
+export const FEET_SHORT_LABEL = 'фт';
+
+/**
+ * Подпись футов с точкой сокращения: «30 фт.». Ею подписаны карточки и
+ * справочные строки: карточка вида, строка вида в компендиуме, блок зрения
+ * листа существа, скорость листа и подписи, которые движок собирает для них
+ * (рост вида, зрение, итоги черт).
  *
  * Живёт в движке, а не в подписях клиента: клиент импортирует из движка, а
  * наоборот нельзя — слои так не ходят.
  */
-export const FEET_UNIT_LABEL = 'фт.';
+export const FEET_UNIT_LABEL = `${FEET_SHORT_LABEL}.`;
 
 /** Приоритет типов движения (от высшего к низшему) */
 export const MOVEMENT_PRIORITY: MovementType[] = [
@@ -498,6 +543,10 @@ export const TOOLS_LABELS: Record<string, string> = {
 // больше нет: друидический и язык воров стоят среди редких, а драконий перешёл
 // в стандартные. Язык хранится на листе названием, группа нужна только окну
 // выбора — поэтому перестановка между группами владений не трогает.
+//
+// Строки ниже — значения для хранения: ими языки записаны в мирах и в выгрузке
+// компендиума, переименовать их нельзя — галочки и откат владений перестанут
+// находить свою запись. Название для показа даёт `getLanguageLabel`.
 
 /** Стандартные языки */
 export const STANDARD_LANGUAGES = [
@@ -529,6 +578,32 @@ export const RARE_LANGUAGES = [
 /** Все языки справочника: стандартные, затем редкие */
 export const LANGUAGE_TYPES = [...STANDARD_LANGUAGES, ...RARE_LANGUAGES];
 
+/**
+ * Названия языков из справочника сайта TTG Club там, где они расходятся со
+ * значением для хранения
+ */
+const LANGUAGE_SITE_LABELS: ReadonlyMap<string, string> = new Map([
+  ['Дварфийский', 'Дварфский'],
+  ['Гигантский', 'Великаний'],
+  ['Гномский', 'Гномий'],
+  ['Полуросликовский', 'Полуросликов'],
+  ['Оркский', 'Орочий'],
+  ['Абиссальный', 'Бездны'],
+  ['Первоязык', 'Первичный'],
+  ['Язык воров', 'Воровской жаргон'],
+]);
+
+/**
+ * Название языка для показа — как в справочнике сайта. Свой язык, которого в
+ * справочнике нет, показывается как записан.
+ *
+ * @param language - язык в том виде, в каком он хранится
+ * @returns название для показа
+ */
+export function getLanguageLabel(language: string): string {
+  return LANGUAGE_SITE_LABELS.get(language) ?? language;
+}
+
 // ============================================================
 // Опыт и уровни
 // ============================================================
@@ -541,6 +616,18 @@ export const ABILITY_SCORE_MIN = 1;
 
 /** Максимальное значение характеристики */
 export const ABILITY_SCORE_MAX = 30;
+
+/**
+ * Предел характеристики при повышении от предыстории и «Увеличения
+ * характеристик»: выше 20 они её не поднимают (PHB 2024)
+ */
+export const ABILITY_SCORE_INCREASE_LIMIT = 20;
+
+/** Наибольшая прибавка к одной характеристике за одно повышение: +2 */
+export const MAX_ABILITY_INCREASE_PER_SCORE = 2;
+
+/** Характеристика, значение которой не записано: среднее, модификатор 0 */
+export const DEFAULT_ABILITY_SCORE = 10;
 
 /** Таблица опыта для уровней 1-20 */
 export const EXPERIENCE_TABLE = [
@@ -605,6 +692,9 @@ export const RARITY_LABELS: Record<string, string> = Object.fromEntries(
  * снаряжение, которое категория отличает значком и пунктом меню создания.
  */
 export const POTION_EQUIPMENT_CATEGORY: DnDEquipmentCategory = 'potion';
+
+/** Категория снаряжения «Еда»: в инвентаре она лежит среди расходников */
+export const FOOD_EQUIPMENT_CATEGORY: DnDEquipmentCategory = 'food';
 
 /** Иконка экипировки по умолчанию (Iconify, формат `tabler:*`) */
 export const DEFAULT_EQUIPMENT_ICON = 'tabler:shirt';
@@ -683,9 +773,17 @@ export function getEquipmentCategoryIcon(
 export const DEFAULT_ACTOR_TOKEN_DISPOSITION: TokenDispositionSetting =
   'friendly';
 
+/**
+ * Тип актёра «персонаж» (VTTG 0.9.921+): под ним зарегистрирован лист
+ * персонажа, и по нему ядро этот лист открывает. Других типов актёров у
+ * системы пока нет; актёр без типа считается персонажем.
+ */
+export const CHARACTER_ACTOR_TYPE = 'character';
+
 /** Значения по умолчанию для нового актора D&D 5e */
 export const DEFAULT_ACTOR: Omit<DnDActor, 'id'> = {
   entityType: 'actor',
+  actorType: CHARACTER_ACTOR_TYPE,
   ownerId: undefined,
   name: 'Новый персонаж',
   description: '',
@@ -882,6 +980,14 @@ export const CONDITIONS: readonly ConditionEntry[] = [
       'Скорость равна 0 и не может увеличиться. Состояние оканчивается, если схвативший недееспособен или существо уносит из его досягаемости.',
   },
   {
+    key: HIDDEN_CONDITION_KEY,
+    nameRu: 'В засаде',
+    nameEn: 'Hidden',
+    icon: HIDDEN_CONDITION_ICON,
+    description:
+      'Итог действия «Засада»: ваши атаки — с преимуществом, атаки против вас — с помехой. Кончается, когда вы атакуете, накладываете заклинание с вербальным компонентом, издаёте звук громче шёпота или враг находит вас проверкой Мудрости (Внимательность) против Сл поиска.',
+  },
+  {
     key: 'incapacitated',
     nameRu: 'Недееспособный',
     nameEn: 'Incapacitated',
@@ -949,6 +1055,14 @@ export const CONDITIONS: readonly ConditionEntry[] = [
     customImage: '/assets/status/stunned.svg',
     description:
       'Недееспособен, не может перемещаться, говорит запинаясь. Автопровал спасбросков СИЛ и ЛОВ. Атаки по вам с преимуществом.',
+  },
+  {
+    key: SURPRISED_CONDITION_KEY,
+    nameRu: 'Застигнутый врасплох',
+    nameEn: 'Surprised',
+    icon: 'tabler:mood-surprised',
+    description:
+      'Начало боя для вас — неожиданность: в первый ход нельзя перемещаться и совершать действия, а реакции недоступны до конца этого хода. Снимается в конце вашего первого хода.',
   },
   {
     key: 'unconscious',
@@ -1071,6 +1185,36 @@ export function currencyShortLabel(
   );
 }
 
+/**
+ * Стоимость предмета строкой: строка — как есть, объект — «число монета»
+ * («15 зм»). Монета без вида — золотые; код монеты читается без учёта
+ * регистра, чужая монета остаётся своим кодом.
+ *
+ * @param cost - стоимость предмета: строка или `{ value, currency }`
+ * @returns подпись стоимости; нет стоимости — пустая строка
+ */
+export function formatItemCost(cost: BaseGameItem['cost']): string {
+  if (!cost) {
+    return '';
+  }
+
+  if (typeof cost === 'string') {
+    return cost;
+  }
+
+  if (!cost.currency) {
+    return `${cost.value} ${currencyShortLabel()}`;
+  }
+
+  const currency = cost.currency.toLowerCase();
+
+  const label = isCurrencyType(currency)
+    ? currencyShortLabel(currency)
+    : cost.currency;
+
+  return `${cost.value} ${label}`;
+}
+
 /** Минимальное количество монет одного вида в кошельке */
 export const CURRENCY_AMOUNT_MIN = 0;
 
@@ -1134,8 +1278,6 @@ export function parseCost(
 // ============================================================
 
 export type { HealthCondition, HpDisplayMode } from '@vtt/shared';
-
-export { getHealthCondition, HEALTH_CONDITIONS } from '@vtt/shared';
 
 // ============================================================
 // Существа — Типы (Creature Categories)
@@ -1449,7 +1591,6 @@ export const DEFAULT_CREATURE: Omit<
   token: {
     frameUrl: 'assets/token-frames/0.png',
     showName: false,
-    hpDisplayMode: 'text',
     disposition: 'hostile',
   },
   activeEffects: [],
@@ -1579,3 +1720,37 @@ export const HIT_DICE_FORMULA_LETTER = 'к';
  * бросить) и проверяют условие «метательным оружием».
  */
 export const THROWN_WEAPON_PROPERTY: WeaponProperty = 'thrown';
+
+/**
+ * Свойство оружия «Универсальное»: по нему решается хват — одной рукой или
+ * двумя — и кость урона.
+ */
+export const VERSATILE_WEAPON_PROPERTY: WeaponProperty = 'versatile';
+
+/** Свойство «Двуручное»: оружие занимает обе руки, во вторую его не взять */
+export const TWO_HANDED_WEAPON_PROPERTY: WeaponProperty = 'two-handed';
+
+/** Свойство оружия «Фехтовальное»: по нему работает условие Скрытой атаки */
+export const FINESSE_WEAPON_PROPERTY: WeaponProperty = 'finesse';
+
+/**
+ * Разделитель в ключе владения оружием «по свойству»: `martial:finesse` —
+ * воинское оружие со свойством «Фехтовальное». Слева категория оружия, справа
+ * ключ свойства из `weapon-properties.json`.
+ */
+export const WEAPON_PROFICIENCY_PROPERTY_SEPARATOR = ':';
+
+/**
+ * Категория в подписи владения «по свойству» (`martial:finesse` →
+ * «Воинское: фехтовальное»)
+ */
+export const WEAPON_PROPERTY_PROFICIENCY_CATEGORY_LABELS: Record<
+  WeaponCategory,
+  string
+> = {
+  simple: 'Простое',
+  martial: 'Воинское',
+};
+
+/** Разделитель категории и свойства в подписи владения «по свойству» */
+export const WEAPON_PROPERTY_PROFICIENCY_LABEL_SEPARATOR = ': ';

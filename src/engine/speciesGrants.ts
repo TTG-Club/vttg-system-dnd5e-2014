@@ -1,5 +1,3 @@
-import type { AbilityType, MovementType } from '@vtt/shared';
-
 import type { DnDActor } from './dndEntities.js';
 import type { FeatData } from './featTypes.js';
 import type { GrantedSpellSource } from './grantedSpells.js';
@@ -8,7 +6,7 @@ import type {
   SpeciesDefinition,
   SpeciesFeature,
 } from './speciesTypes.js';
-import type { ActorCounterState } from './types.js';
+import type { AbilityType, ActorCounterState, MovementType } from './types.js';
 
 import { ABILITY_OPTIONS, isAbilityType } from './consts.js';
 import { counterIdentity } from './counterIds.js';
@@ -236,6 +234,29 @@ export interface SpeciesFeatDataSource {
 }
 
 /**
+ * Блок даров вида с учётом подвида: прибавки характеристик уступают место
+ * прибавкам подвида, если те записаны полными
+ * ({@link SpeciesDefinition.fullAbilityIncreases}). Остальные дары остаются.
+ *
+ * @param featData - блок даров вида
+ * @param subspecies - выбранная запись-подвид; пусто — не выбрана
+ * @returns блок даров, который вид даёт вместе с этим подвидом
+ */
+function resolveParentFeatData(
+  featData: FeatData,
+  subspecies?: SpeciesDefinition | null,
+): FeatData {
+  if (
+    !subspecies?.fullAbilityIncreases
+    || !subspecies.featData?.abilityScoreIncrease
+  ) {
+    return featData;
+  }
+
+  return { ...featData, abilityScoreIncrease: undefined };
+}
+
+/**
  * Собирает источники блоков даров `featData` вида: сама запись, запись-подвид и
  * активные на текущем уровне особенности (включая особенности подвида и
  * выбранных легаси-вариантов). Информационные особенности даров не дают.
@@ -261,7 +282,7 @@ export function collectSpeciesFeatDataSources(
     sources.push({
       sourceKey: definition.key,
       sourceName: definition.name,
-      featData: definition.featData,
+      featData: resolveParentFeatData(definition.featData, subspecies),
     });
   }
 
@@ -469,6 +490,9 @@ export function collectSpeciesGrantedSpellSources(
         packId: ref.packId,
         // Врождённые заклинания вида доступны без подготовки по правилу источника.
         alwaysPrepared: ref.alwaysPrepared ?? true,
+        ...(ref.freeCastCounter
+          ? { freeCastCounter: ref.freeCastCounter }
+          : {}),
       });
     }
   };

@@ -41,6 +41,7 @@ import {
 import { POTION_EQUIPMENT_CATEGORY } from './consts.js';
 import { cloneEntityData } from './dataClone.js';
 import { hasItemUsesPrice } from './effectPayTypes.js';
+import { listCarriedEffectEntries } from './effectPipeline.js';
 import {
   buildTriggerSources,
   EFFECT_TRIGGER_SOURCE_KINDS,
@@ -864,8 +865,18 @@ export function listLoadableAmmunition(
 }
 
 /**
- * Предмет — боеприпас этого оружия по типу: тип боеприпаса тот же, и сам
- * предмет боеприпасами не стреляет. Так подбираются стрелы из компендиума,
+ * Предмет — боеприпас: у него записан тип, и сам он боеприпасами не стреляет
+ * (у лука тип означает, чем стреляют из него).
+ *
+ * @param item - предмет инвентаря
+ * @returns `true` у стрел, болтов, пуль
+ */
+export function isAmmunitionItem(item: DnDGameItem): boolean {
+  return item.ammunitionType !== undefined && !weaponUsesAmmunition(item);
+}
+
+/**
+ * Предмет — боеприпас этого оружия по типу. Так подбираются стрелы из компендиума,
  * пока оружие не заряжено: магические стрелы приходят записью-оружием, поэтому
  * тип записи не решает.
  *
@@ -879,8 +890,7 @@ function matchesAmmunitionType(
 ): boolean {
   return (
     item.id !== weapon.id
-    && !weaponUsesAmmunition(item)
-    && item.ammunitionType !== undefined
+    && isAmmunitionItem(item)
     && item.ammunitionType === weapon.ammunitionType
   );
 }
@@ -1171,6 +1181,28 @@ export function payActivation(
 }
 
 /**
+ * Счётчики после возврата оплаты: применение отменили («Отменить урон» вернул
+ * ресурс «Раздирания разума»). Не выше максимума счётчика.
+ *
+ * @param counters - счётчики листа
+ * @param activation - применение или включение
+ * @returns новые счётчики
+ */
+export function refundActivation(
+  counters: readonly ActorCounterState[],
+  activation: EffectActivation | undefined,
+): ActorCounterState[] {
+  const key = activation?.counter;
+  const amount = activation?.amount ?? DEFAULT_ACTIVATION_AMOUNT;
+
+  return counters.map((counter) =>
+    key && counter.counterKey === key
+      ? { ...counter, current: Math.min(counter.max, counter.current + amount) }
+      : counter,
+  );
+}
+
+/**
  * Выполняет на копии сущности срабатывания одного её эффекта без второй
  * стороны: «при включении» и «При действии».
  *
@@ -1246,6 +1278,57 @@ export function activateEffectOnEntity(
     activated,
     effectId,
     (effect) => listEffectEventTriggers(effect, 'activate'),
+    { ...options, combatRound },
+  );
+
+  return activated;
+}
+
+/**
+ * Сущность после включения эффекта предмета: срабатывания «При включении»
+ * выполнены тем же путём, что и у включаемого эффекта листа
+ * ({@link activateEffectOnEntity}), только источник — работающий предмет:
+ * снять себя такой эффект не может, лимиты считаются по предмету. Эффект
+ * берётся из действующих эффектов носителя — у предмета, который не надет или
+ * не настроен, срабатывать нечему, как и любому его эффекту.
+ *
+ * @param entity - носитель с уже включённым эффектом предмета
+ *   (`switchItemToggle`; не мутируется)
+ * @param itemId - предмет
+ * @param effectId - включённый эффект предмета
+ * @param combatRound - номер идущего раунда: расписание «на раунде N»
+ * @param options - выбор цены срабатываний и сбор сводки для чата
+ * @returns копия сущности: хиты и эффекты — для боевого канала, предметы и
+ *   ресурсы — для сохранения листа
+ */
+export function activateItemEffectOnEntity(
+  entity: DnDSceneEntity,
+  itemId: string,
+  effectId: string,
+  combatRound?: number,
+  options: Omit<SelfTriggerOptions, 'combatRound'> = {},
+): DnDSceneEntity {
+  const activated = cloneEntityData(entity);
+
+  const switched = listCarriedEffectEntries(activated).find(
+    (entry) =>
+      entry.sourceKind === 'item'
+      && entry.effect.carriedItemId === itemId
+      && entry.effect.id === effectId,
+  );
+
+  if (!switched) {
+    return activated;
+  }
+
+  settleSelfTriggerSources(
+    activated,
+    buildTriggerSources(
+      [switched.effect],
+      EFFECT_TRIGGER_SOURCE_KINDS.item,
+      (effect) => listEffectEventTriggers(effect, 'activate'),
+      activated,
+    ),
     { ...options, combatRound },
   );
 

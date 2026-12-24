@@ -46,6 +46,7 @@ async function loadEscape({
     escapeAsksDc: engine.escapeAsksDc,
     escapeNeedsOwnTurn: engine.escapeNeedsOwnTurn,
     isEntityOwnTurn: (entityId) => !offTurn.includes(entityId),
+    isEntityInCombat: () => true,
     describeEscapeChecks: engine.describeEscapeChecks,
     DEFAULT_ESCAPE_LABEL: engine.DEFAULT_ESCAPE_LABEL,
     askedEscapeDcs: new Map(),
@@ -113,7 +114,11 @@ async function loadEscape({
     EFFECT_ESCAPE_MODAL_KEY_PREFIX: 'effect-escape:',
   };
 
-  ports.chooseOne = await loadHandler(helperPath, 'chooseOne', ports);
+  ports.chooseOne = await loadHandler(
+    'src/client/composables/questionChoice.ts',
+    'chooseOne',
+    ports,
+  );
 
   ports.warnEscapeUnavailable = await loadHandler(
     helperPath,

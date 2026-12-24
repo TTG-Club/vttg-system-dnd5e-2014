@@ -25,22 +25,57 @@ import {
   ABILITY_CHECK_KEY,
   ATTACK_ABILITY_CONDITION_PREFIX,
   CARRIER_ARMOR_CONDITION_PREFIX,
+  CARRIER_TOOL_CONDITION_PREFIX,
   CARRIER_TYPE_CONDITION_PREFIX,
+  COMBAT_ROUND_CONDITION_PREFIX,
+  CONDITION_AND_SEPARATOR,
+  DAMAGE_DICE_MIN_DIE_KEY,
+  DAMAGE_DICE_REROLL_KEY,
   EFFECT_CONDITION_SECTIONS,
   EFFECT_CONDITION_SUGGESTIONS,
   EFFECT_TARGET_SUGGESTIONS,
+  EMPOWERED_STRIKES_DAMAGE_TYPES,
+  FLURRY_OF_BLOWS_STRIKES_FORMULA,
   isEffectTargetKey,
+  JUMP_COST_KEY,
+  MARTIAL_ARTS_DICE_FORMULA,
+  MARTIAL_ARTS_WEAPON_CONDITION,
+  MONK_MARTIAL_LIGHT_WEAPON_CONDITION,
+  MONK_SIMPLE_WEAPON_CONDITION,
+  NO_ARMOR_NO_SHIELD_CONDITION,
+  POISONERS_KIT_TOOL,
   RAGE_DAMAGE_BONUS_FORMULA,
   SHILLELAGH_DAMAGE_TYPE,
   SHILLELAGH_WEAPON_CONDITION,
+  SNEAK_ATTACK_APPLIED_CONDITION,
+  SNEAK_ATTACK_CONDITION,
+  SNEAK_ATTACK_CREATURE_CONDITION,
+  SNEAK_ATTACK_CUNNING_STRIKE_COUNT_KEY,
+  SNEAK_ATTACK_CUNNING_STRIKE_KEY,
+  SNEAK_ATTACK_DAMAGE_KEY,
+  SNEAK_ATTACK_DICE_FORMULA,
+  SNEAK_ATTACK_DICE_KEY,
+  SNEAK_ATTACK_MIN_DIE_KEY,
+  SNEAK_ATTACK_RIDER_KEY,
+  SNEAK_ATTACK_SAVE_DOUBLE_KEY,
   SPELL_DAMAGE_TYPE_KEY,
+  STRENGTH_OR_DEXTERITY_VALUE,
   TARGET_TYPE_CONDITION_PREFIX,
+  TAVERN_BRAWLER_DICE,
   THROWN_WEAPON_CONDITION,
+  UNARMED_ATTACK_CONDITION,
+  UNARMED_FIGHTING_DICE,
+  UNARMED_FIGHTING_FREE_HANDS_CONDITION,
+  UNARMED_FREE_STRIKES_KEY,
+  UNARMED_STRIKE_WEAPON_CONDITION,
   WEAPON_ATTACK_ABILITY_KEY,
   WEAPON_DAMAGE_DICE_KEY,
   WEAPON_DAMAGE_TYPE_KEY,
   WEAPON_SPELL_ABILITY_VALUE,
 } from './activeEffectTypes.js';
+
+/** Подписи двух строк оружия монаха в меню: простое и воинское лёгкое */
+const MONK_WEAPON_PRESET_LABELS = ['простое', 'воинское лёгкое'] as const;
 
 /** Раздел меню модификаторов. */
 export type EffectModifierGroup =
@@ -190,7 +225,8 @@ function groupOfKey(key: string): EffectModifierGroup {
     return 'weapon';
   }
 
-  if (key.startsWith('movement.')) {
+  // Прыжок ищут рядом со скоростями: он тоже тратит ход
+  if (key.startsWith('movement.') || key.startsWith('jump.')) {
     return 'movement';
   }
 
@@ -229,6 +265,12 @@ function defaultModeOfKey(key: string): EffectChangeMode {
 
   if (key.startsWith('movement.') && key !== 'movement.walk') {
     return 'upgrade';
+  }
+
+  // Цена прыжка — само значение («прыжок стоит 10 фт хода»), с нуля его не
+  // прибавить: своей цены по правилам нет
+  if (key === JUMP_COST_KEY) {
+    return 'override';
   }
 
   // Кость, характеристику и тип урона оружия не прибавить — только заменить;
@@ -372,6 +414,74 @@ const READY_PRESETS: readonly EffectModifierPreset[] = [
     mode: 'add',
     value: '2к6@target.type.undead',
   },
+  // Скрытая атака 2024: 1к6 на 1-м уровне плута и ещё 1к6 каждые два уровня
+  {
+    key: SNEAK_ATTACK_DAMAGE_KEY,
+    label: 'Скрытая атака: 1к6 → 10к6 по уровню плута',
+    mode: 'add',
+    value: SNEAK_ATTACK_DICE_FORMULA,
+    condition: SNEAK_ATTACK_CONDITION,
+  },
+  {
+    key: SNEAK_ATTACK_DAMAGE_KEY,
+    label: 'Скрытая атака существа: кости, без условия про оружие',
+    mode: 'add',
+    value: '2к6',
+    condition: SNEAK_ATTACK_CREATURE_CONDITION,
+  },
+  {
+    key: SNEAK_ATTACK_DICE_KEY,
+    label: 'Скрытая атака: +1к6 к её костям',
+    mode: 'add',
+    value: '1',
+  },
+  {
+    key: 'damage.weapon',
+    label: 'Урон предмета: +1к6, если идёт Скрытая атака',
+    mode: 'add',
+    value: '1к6',
+    condition: SNEAK_ATTACK_APPLIED_CONDITION,
+  },
+  // Хитрый удар: строка на кнопке приёма — цена в костях Скрытой атаки
+  {
+    key: SNEAK_ATTACK_CUNNING_STRIKE_KEY,
+    label: 'Хитрый удар: приём ценой 1к6',
+    mode: 'add',
+    value: '1',
+  },
+  {
+    key: SNEAK_ATTACK_CUNNING_STRIKE_KEY,
+    label: 'Хитрый удар: «Отравить» — с набором отравителя',
+    mode: 'add',
+    value: '1',
+    condition: `${CARRIER_TOOL_CONDITION_PREFIX}"${POISONERS_KIT_TOOL}"`,
+  },
+  {
+    key: SNEAK_ATTACK_CUNNING_STRIKE_COUNT_KEY,
+    label: 'Улучшенный хитрый удар: +1 приём за удар',
+    mode: 'add',
+    value: '1',
+  },
+  {
+    key: SNEAK_ATTACK_RIDER_KEY,
+    label: 'Скрытая атака: эффект по выбору при её уроне',
+    mode: 'add',
+    value: '0',
+  },
+  {
+    key: SNEAK_ATTACK_MIN_DIE_KEY,
+    label: 'Скрытая атака: 1 и 2 на костях считаются за 3',
+    mode: 'add',
+    value: '3',
+  },
+  {
+    key: SNEAK_ATTACK_SAVE_DOUBLE_KEY,
+    label:
+      'Смертельный удар: спасбросок Телосложения в первом раунде, провал — урон ×2',
+    mode: 'add',
+    value: 'constitution',
+    condition: `${COMBAT_ROUND_CONDITION_PREFIX}1`,
+  },
   // «Дубинка»: кость растёт по уровню заклинателя — к8, к10, к12, 2к6
   {
     key: WEAPON_DAMAGE_DICE_KEY,
@@ -394,6 +504,97 @@ const READY_PRESETS: readonly EffectModifierPreset[] = [
     mode: 'override',
     value: SHILLELAGH_DAMAGE_TYPE,
     condition: SHILLELAGH_WEAPON_CONDITION,
+  },
+  // Безоружный удар: кость «Повысить до» — из нескольких источников
+  // («Боевые искусства» и «Драчун в таверне») берётся большая
+  {
+    key: WEAPON_DAMAGE_DICE_KEY,
+    label: 'Безоружный удар: кость Боевых искусств к6 → к12 по уровню монаха',
+    mode: 'upgrade',
+    value: MARTIAL_ARTS_DICE_FORMULA,
+    condition: MARTIAL_ARTS_WEAPON_CONDITION,
+  },
+  {
+    key: WEAPON_DAMAGE_DICE_KEY,
+    label: 'Безоружный удар: кость не меньше к4 (Драчун в таверне)',
+    mode: 'upgrade',
+    value: TAVERN_BRAWLER_DICE,
+    condition: UNARMED_STRIKE_WEAPON_CONDITION,
+  },
+  {
+    key: WEAPON_ATTACK_ABILITY_KEY,
+    label: 'Безоружный удар: лучшая из Силы и Ловкости',
+    mode: 'override',
+    value: STRENGTH_OR_DEXTERITY_VALUE,
+    condition: MARTIAL_ARTS_WEAPON_CONDITION,
+  },
+  {
+    key: WEAPON_DAMAGE_TYPE_KEY,
+    label:
+      'Безоружный удар: силовой урон или свой — на выбор (Усиленные удары)',
+    mode: 'override',
+    value: EMPOWERED_STRIKES_DAMAGE_TYPES,
+    condition: UNARMED_STRIKE_WEAPON_CONDITION,
+  },
+  // Оружие монаха 2024: простое рукопашное и воинское лёгкое получают кость
+  // и характеристику Боевых искусств — две строки на ключ, «или» замене не
+  // подходит
+  ...[
+    MONK_SIMPLE_WEAPON_CONDITION,
+    MONK_MARTIAL_LIGHT_WEAPON_CONDITION,
+  ].flatMap((weaponCondition, index): EffectModifierPreset[] => [
+    {
+      key: WEAPON_DAMAGE_DICE_KEY,
+      label: `Оружие монаха (${MONK_WEAPON_PRESET_LABELS[index]}): кость Боевых искусств`,
+      mode: 'upgrade',
+      value: MARTIAL_ARTS_DICE_FORMULA,
+      condition: `${weaponCondition} ${CONDITION_AND_SEPARATOR} ${NO_ARMOR_NO_SHIELD_CONDITION}`,
+    },
+    {
+      key: WEAPON_ATTACK_ABILITY_KEY,
+      label: `Оружие монаха (${MONK_WEAPON_PRESET_LABELS[index]}): лучшая из Силы и Ловкости`,
+      mode: 'override',
+      value: STRENGTH_OR_DEXTERITY_VALUE,
+      condition: `${weaponCondition} ${CONDITION_AND_SEPARATOR} ${NO_ARMOR_NO_SHIELD_CONDITION}`,
+    },
+  ]),
+  // Стиль «Безоружный бой»: к6, а без оружия и щита в руках — к8
+  {
+    key: WEAPON_DAMAGE_DICE_KEY,
+    label: 'Безоружный бой: кость к6',
+    mode: 'upgrade',
+    value: UNARMED_FIGHTING_DICE.armed,
+    condition: UNARMED_STRIKE_WEAPON_CONDITION,
+  },
+  {
+    key: WEAPON_DAMAGE_DICE_KEY,
+    label: 'Безоружный бой: кость к8, если в руках нет оружия и щита',
+    mode: 'upgrade',
+    value: UNARMED_FIGHTING_DICE.freeHands,
+    condition: UNARMED_FIGHTING_FREE_HANDS_CONDITION,
+  },
+  // Кости урона оружия: переброс и наименьшее значение
+  {
+    key: DAMAGE_DICE_REROLL_KEY,
+    label:
+      'Безоружный удар: переброс единиц на костях урона (Драчун в таверне)',
+    mode: 'add',
+    value: '1',
+    condition: UNARMED_ATTACK_CONDITION,
+  },
+  {
+    key: DAMAGE_DICE_MIN_DIE_KEY,
+    label: 'Кости урона оружия: 1 и 2 считаются за 3',
+    mode: 'add',
+    value: '3',
+  },
+  // Запас бесплатных ударов: строка эффекта, который кнопка «Шквала ударов»
+  // кладёт на носителя до конца хода
+  {
+    key: UNARMED_FREE_STRIKES_KEY,
+    label: 'Шквал ударов: 2 бесплатных удара, 3 с 10-го уровня монаха',
+    mode: 'add',
+    value: FLURRY_OF_BLOWS_STRIKES_FORMULA,
   },
 ];
 

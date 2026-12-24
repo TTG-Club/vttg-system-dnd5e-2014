@@ -8,14 +8,7 @@
  * оно работает с `BaseActor.system: Record<string, unknown>`.
  */
 
-import type {
-  AbilityType,
-  ActorArmorClass,
-  ActorMovement,
-  MovementType,
-  ProficiencyLevel,
-  SkillType,
-} from '@vtt/shared';
+import type { DistanceUnit } from '@vtt/shared';
 
 import type {
   ActorClassEntry,
@@ -25,6 +18,9 @@ import type {
 } from './classTypes.js';
 import type { DeathSavesState } from './deathSaves.js';
 import type { EffectTriggerUsageLedger } from './effectTriggerUsage.js';
+import type { AbilityType, SkillType } from './rulesConcepts.js';
+
+export type { AbilityType, SkillType } from './rulesConcepts.js';
 
 /**
  * Текущее состояние счётчика классового ресурса на акторе
@@ -111,6 +107,29 @@ export interface DnDCurrency {
 }
 
 /**
+ * Личность персонажа — вкладка «Личность» листа. Правил за ней нет: это то,
+ * что игрок пишет о персонаже сам, поэтому все поля — свободные строки.
+ */
+export interface DnDActorPersonality {
+  /** Ключ мировоззрения (`lawful-good`, …); '' — не выбрано */
+  alignment: string;
+  /** Возраст; '' — не указан */
+  age: string;
+  /** Рост; '' — не указан */
+  height: string;
+  /** Вес; '' — не указан */
+  weight: string;
+  /** Цвет глаз; '' — не указан */
+  eyes: string;
+  /** Цвет волос; '' — не указан */
+  hair: string;
+  /** Кожа; '' — не указана */
+  skin: string;
+  /** Подробное описание (разметка журнала); '' — пусто */
+  description: string;
+}
+
+/**
  * Настройка предела переносимого веса (грузоподъёмности).
  *
  * Расчёт по правилам лист даёт переопределить целиком (своё значение), сдвинуть
@@ -177,16 +196,19 @@ export interface DnDPreparedLimit {
 }
 
 /**
- * Вид своего бонуса: модификатор характеристики, бонус мастерства либо своё
- * число.
+ * Вид своего бонуса: модификатор характеристики, бонус мастерства, своё
+ * число либо формула. Формулой лежат и готовые источники «Навык», «Хиты»,
+ * «Уровень персонажа», «Уровень класса»: это формулы из одного токена
+ * (`@skill.athletics`, `@hp.max`, `@level`, `@classLevel.fighter`) — их
+ * считает тот же вычислитель, что и формулу, введённую руками.
  */
-export type DnDCustomBonusKind = 'ability' | 'flat' | 'proficiency';
+export type DnDCustomBonusKind = 'ability' | 'flat' | 'formula' | 'proficiency';
 
 /**
  * Своя прибавка сверх правил (предмет, умение, домашнее правило). Запись держит
- * оба источника разом — характеристику и число: в счёт идёт тот, что выбран
- * видом, а второй ждёт переключения, и введённое не теряется, пока игрок
- * примеряет бонус. У бонуса от мастерства своего поля нет — он целиком берётся
+ * все источники разом — характеристику, число и формулу: в счёт идёт тот,
+ * что выбран видом, а остальные ждут переключения, и введённое не теряется,
+ * пока игрок примеряет бонус. У бонуса от мастерства своего поля нет — он целиком берётся
  * из бонуса мастерства листа.
  */
 export interface DnDCustomBonus {
@@ -201,6 +223,12 @@ export interface DnDCustomBonus {
 
   /** Своё число (для вида `flat`) */
   value: number;
+
+  /**
+   * Формула (для вида `formula`): `@skill.athletics`, `@level / 2`. Как и
+   * остальные поля, ждёт возврата к своему виду, пока выбран другой.
+   */
+  formula?: string;
 
   /** Пометка источника («Плащ защиты»); пустая строка — без пометки */
   label: string;
@@ -287,6 +315,19 @@ export interface DnDSpellcastingSettings {
 
   /** Бонус к атаке заклинанием */
   attack: DnDSpellcastingValueSettings;
+}
+
+/**
+ * Настройка безоружного удара сущности: свои бонусы к атаке и к урону поверх
+ * правил (Сила и бонус мастерства). Поля нет у сущностей старых миров и у
+ * тех, кому удар не настраивали, — тогда удар считается по правилам.
+ */
+export interface DnDUnarmedStrikeSettings {
+  /** Свои бонусы к броску атаки ударом */
+  attackBonuses: DnDCustomBonus[];
+
+  /** Свои бонусы к урону удара */
+  damageBonuses: DnDCustomBonus[];
 }
 
 /**
@@ -468,6 +509,13 @@ export interface DnDActorSystem {
   carryingCapacity?: DnDCarryingCapacity;
 
   /**
+   * Личность персонажа: мировоззрение, приметы и подробное описание. Поля нет
+   * у актёров старых миров — тогда всё пусто. Читать через
+   * `readActorPersonality`.
+   */
+  personality?: DnDActorPersonality;
+
+  /**
    * Настройка предела подготовленных заклинаний. Поля нет у актёров старых
    * миров — без него всё считается по таблице класса.
    */
@@ -505,8 +553,20 @@ export interface DnDActorSystem {
    */
   spellcastingSettings?: DnDSpellcastingSettings;
 
+  /**
+   * Свои бонусы безоружного удара. Поля нет — удар считается по правилам.
+   * Читается разбором (`parseUnarmedStrikeSettings`): запись приходит из мира
+   */
+  unarmedStrikeSettings?: DnDUnarmedStrikeSettings;
+
   /** Счётчики лимита «не чаще N раз» у срабатываний эффектов */
   effectUsage?: EffectTriggerUsageLedger;
+
+  /**
+   * Скрытая атака добавляется в окне атаки сама (переключатель включён при
+   * открытии). `false` — игрок включает её руками. Поля нет — добавляется сама
+   */
+  sneakAttackAutoAdd?: boolean;
 
   /** Ручные кости хитов (для NPC и кастомных актёров без классов) */
   manualHitDice?: ManualHitDieGroup[];
@@ -520,6 +580,108 @@ export interface DnDActorSystem {
  */
 export type CreatureSize =
   'tiny' | 'small' | 'medium' | 'large' | 'huge' | 'gargantuan';
+
+// ── Понятия правил D&D: владение, урон, передвижение, КД ───────────────────
+// Объявления самой системы: в ядре приложения понятий D&D нет, оно знает
+// только нейтральные формы сущностей. Ключи характеристик и навыков лежат в
+// `rulesConcepts.ts` и отсюда реэкспортируются.
+
+/** Уровень владения навыком (D&D 5e) */
+export type ProficiencyLevel = 'none' | 'half' | 'proficient' | 'expertise';
+
+/** Тип урона D&D 5e; `choice` — стихию выбирает игрок при броске */
+export type DamageType =
+  | 'slashing'
+  | 'piercing'
+  | 'bludgeoning'
+  | 'fire'
+  | 'cold'
+  | 'lightning'
+  | 'thunder'
+  | 'poison'
+  | 'acid'
+  | 'necrotic'
+  | 'radiant'
+  | 'force'
+  | 'psychic'
+  | 'choice';
+
+/**
+ * Типы урона, к которым применимы защиты (сопротивление, иммунитет,
+ * уязвимость). Исключает служебный `choice` (выбор стихии игроком).
+ */
+export type DefensibleDamageType = Exclude<DamageType, 'choice'>;
+
+/**
+ * Цель применения части урона/лечения.
+ *
+ * Варианты:
+ * - `selected` — текущая выбранная цель (по умолчанию; обычно для урона)
+ * - `self` — заклинатель/владелец (для лечения себя)
+ * - `choose` — отдельная цель, указывается до броска
+ */
+export type DamagePartTarget = 'selected' | 'self' | 'choose';
+
+/**
+ * Одна часть урона/лечения. Общий тип для заклинаний, оружия и действий
+ * существ — единая система урона.
+ *
+ * Носитель может содержать несколько частей (напр. урон огнём + урон холодом
+ * + лечение). Тип урона (`@dmg`), лечение (`@heal`/`@heal.temp`) и условные
+ * кости по состоянию цели (`@target.full`/`@target.notFull`) пишутся прямо в
+ * формуле через токены (см. `formulaParser`/`splitFormulaByDamageType`).
+ */
+export interface DamagePart {
+  /**
+   * Формула урона/лечения (напр. "8к6+@mod.spell", "2к6@target.full",
+   * "2к4@heal+@mod.spell" — лечение, "2к4@heal.temp" — временные ХП).
+   * Вид части (урон/лечение/временные ХП) задаётся только токенами
+   * `@heal`/`@heal.temp` в формуле.
+   */
+  formula: string;
+  /** Тип урона (для лечения не используется) */
+  type?: DamageType;
+  /** Цель части (по умолчанию `selected`) */
+  target?: DamagePartTarget;
+  /**
+   * Применять часть только если по носителю был фактически нанесён урон (>0).
+   * Покрывает «лечусь, только если задел врага» для атак и спасбросков.
+   * По умолчанию `false` — часть применяется независимо.
+   */
+  requiresDamage?: boolean;
+  /**
+   * Альтернативная формула части при удержании оружия двумя руками (versatile).
+   * Только для оружия со свойством `versatile`; заклинания/существа поле
+   * игнорируют. Если задана и оружие удерживается двумя руками — заменяет
+   * `formula`.
+   */
+  versatileFormula?: string;
+}
+
+/** Типы движения персонажа (порядок = приоритет отображения, сверху — выше) */
+export type MovementType = 'burrow' | 'climb' | 'fly' | 'swim' | 'walk';
+
+/** Передвижение персонажа — несколько типов с приоритетом */
+export interface ActorMovement {
+  walk: number;
+  swim: number;
+  fly: number;
+  climb: number;
+  burrow: number;
+  hover: boolean;
+  units: DistanceUnit;
+}
+
+/** Тип расчёта КД */
+export type ArmorCalculation = 'default' | 'natural' | 'flat' | 'custom';
+
+/** Класс доспеха персонажа с формулой расчёта */
+export interface ActorArmorClass {
+  value: number;
+  calculation: ArmorCalculation;
+  formula: string;
+  flat: number | null;
+}
 
 /** Значения характеристик D&D 5e */
 export interface DnDAbilityScores {

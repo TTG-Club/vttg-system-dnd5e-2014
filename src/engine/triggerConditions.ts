@@ -10,8 +10,6 @@
  * молчит, а не бьёт всегда.
  */
 
-import type { AbilityType } from '@vtt/shared';
-
 import type { ActiveEffect } from './activeEffectTypes.js';
 import type { AttackFlagCategory } from './attackUtils.js';
 import type { DnDSceneEntity } from './dndEntities.js';
@@ -22,14 +20,22 @@ import type {
 } from './effectTriggerTypes.js';
 import type { SceneOffset } from './forcedMovement.js';
 import type { SceneSight } from './sceneSight.js';
+import type { AbilityType } from './types.js';
 
 import {
   ATTACK_ABILITY_CONDITION_PREFIX,
   CARRIER_TYPE_CONDITION_PREFIX,
   CARRIER_TYPE_NOT_CONDITION_PREFIX,
-  CONDITION_AND_SEPARATOR,
+  conditionHolds,
+  FLURRY_STRIKE_CONDITION,
+  GRAPPLED_BY_SELF_CONDITION,
+  hasConditionAlternatives,
   hasEntityCondition,
+  joinConditionGroups,
   listLiveEffects,
+  SELF_TURN_CONDITION,
+  SNEAK_ATTACK_APPLIED_CONDITION,
+  splitConditionGroups,
   splitConditionParts,
   TARGET_TYPE_CONDITION_PREFIX,
   TARGET_TYPE_NOT_CONDITION_PREFIX,
@@ -57,6 +63,7 @@ import { isDamageType } from './damageConstants.js';
 import {
   buildCarrierContext,
   evaluateConditionPart,
+  listEntityGrapplers,
   listEntityMarkSources,
   MARKED_BY_SELF_CONDITION,
   resolveActorStats,
@@ -70,6 +77,7 @@ import {
   MOVEMENT_TRIGGER_EVENTS,
   OTHER_PARTY_TRIGGER_EVENTS,
   OWN_DEED_TRIGGER_EVENTS,
+  SPELL_CAST_TRIGGER_EVENTS,
 } from './effectTriggerTypes.js';
 import {
   isEntityBloodied,
@@ -93,6 +101,24 @@ export interface TriggerDamageData {
   types: readonly string[];
   /** Критическое попадание */
   critical: boolean;
+  /**
+   * Весь урон удара после защит — до временных хитов и нуля хитов. Его читает
+   * `@damage`: «Стойкость нежити» считает Сл от удара целиком, а не от хитов,
+   * которые у цели оставались. Нет поля — равен `amount`
+   */
+  taken?: number;
+}
+
+/**
+ * Урон события для `@damage`: весь удар, а не только потерянные хиты.
+ *
+ * @param damage - урон события
+ * @returns урон удара либо `undefined`, если у события урона нет
+ */
+export function resolveEventDamageTaken(
+  damage: TriggerDamageData | undefined,
+): number | undefined {
+  return damage ? (damage.taken ?? damage.amount) : undefined;
 }
 
 /** Чем бьют: вид атаки, от которого зависят части условия */
@@ -126,17 +152,24 @@ const EMPTY_ATTACK_KINDS: readonly string[] = [];
 /**
  * Виды атаки по её типу из нейтрального контекста ядра.
  *
- * Ядро различает рукопашную, дальнобойную и заклинание. «Оружием» и
- * «безоружная» отсюда не выводятся — их принесёт событие «атака попала»
- * (`docs/EFFECT_SCENARIOS.md`, раздел «Пробелы»).
+ * Ядро различает рукопашную, дальнобойную и заклинание. Безоружный удар
+ * называет клиент (`openWeaponAttackRoll`): он не оружие, и вместо «оружием»
+ * идёт «безоружная». Атака существа по-прежнему считается атакой оружием.
  *
  * @param attackType - тип атаки из контекста ядра
+ * @param options - что ещё известно об атаке
+ * @param options.unarmed - это безоружный удар
  * @returns виды атаки для условия
  */
 export function toTriggerAttackKinds(
   attackType: AttackFlagCategory,
+  options: { unarmed?: boolean } = {},
 ): TriggerAttackKind[] {
-  return attackType === 'spell' ? ['spell'] : [attackType, 'weapon'];
+  if (attackType === 'spell') {
+    return ['spell'];
+  }
+
+  return [attackType, options.unarmed ? 'unarmed' : 'weapon'];
 }
 
 /** Атака, от которой сработало событие */
@@ -150,6 +183,15 @@ export interface TriggerAttackData {
   kinds: readonly TriggerAttackKind[];
   /** Характеристика, которой считается атака */
   ability?: AbilityType;
+  /**
+   * Кости Скрытой атаки вошли в урон этой атаки (попавшей). Не задано — нет
+   */
+  sneakAttack?: boolean;
+  /**
+   * Удар из запаса бесплатных безоружных ударов («Шквал ударов»). Не задано —
+   * удар обычный
+   */
+  flurry?: boolean;
   /**
    * Цель, по которой эта атака попала критически. Урон срабатывания, идущий
    * ей, удваивает кости, как урон самой атаки; остальным получателям — нет
@@ -190,11 +232,25 @@ export interface TriggerEventData {
    */
   combatRound?: number;
   /**
+   * Чей сейчас ход: id участника боя, `null` — боя нет. Его знает ядро
+   * (`getActiveTurnActorId`) или трекер инициативы клиента. Нет поля —
+   * неизвестно, и часть «идёт ход носителя» НЕ выполняется.
+   */
+  turnActorId?: string | null;
+  /**
    * Видимость и свет сцены: кто кого видит и кто на свету. Их знает только
    * ядро (`getSightBetween`, VTTG 0.9.700+), и не на всяком пути. Нет поля —
    * неизвестно, и части условия о видимости и свете НЕ выполняются.
    */
   sight?: SceneSight;
+  /** Заклинание, которое накладывает носитель, — у события «накладывает заклинание» */
+  spell?: {
+    /**
+     * У заклинания есть вербальный компонент, и заклинатель его не опускает
+     * (статблок существа может колдовать без него)
+     */
+    verbal: boolean;
+  };
   /** Перемещение носителя — у события «прошёл N футов» */
   movement?: {
     /** Фишку переставили правила (толчок, притягивание), а не носитель */
@@ -221,6 +277,7 @@ export const TRIGGER_CONDITION_KINDS = [
   'otherCreatureType',
   'otherCreatureTypeNot',
   'otherMarkedBySelf',
+  'otherGrappledBySelf',
   'selfHpAtMost',
   'selfHpAtLeast',
   'selfSizeAtMost',
@@ -244,6 +301,8 @@ export const TRIGGER_CONDITION_KINDS = [
   'attackAbility',
   'attackLanded',
   'attackMissed',
+  'attackSneakAttack',
+  'attackFlurry',
   'combatRoundIs',
   'combatRoundAtLeast',
   'movementOwn',
@@ -263,6 +322,8 @@ export const TRIGGER_CONDITION_KINDS = [
   'selfInLight',
   'otherInDarkness',
   'otherInLight',
+  'spellVerbal',
+  'selfTurn',
 ] as const;
 
 /**
@@ -277,6 +338,7 @@ export const TRIGGER_CONDITION_KINDS = [
  * - `otherCreatureType` / `otherCreatureTypeNot` — тип другой стороны из
  *   списка / не из списка;
  * - `otherMarkedBySelf` — другая сторона помечена носителем;
+ * - `otherGrappledBySelf` — другая сторона схвачена носителем;
  * - `selfHpAtMost` / `selfHpAtLeast` — хитов у носителя не больше / не меньше N;
  * - `selfSizeAtMost` / `selfSizeAtLeast` — размер носителя не больше / не меньше;
  * - `selfCondition` / `selfConditionNot` — на носителе есть / нет состояния;
@@ -295,6 +357,7 @@ export const TRIGGER_CONDITION_KINDS = [
  * - `sourceWithin` — наложивший эффект в пределах N футов;
  * - `attackKind` — вид атаки события;
  * - `attackAbility` — атака считается этой характеристикой;
+ * - `attackFlurry` — удар из запаса бесплатных ударов («Шквал ударов»);
  * - `combatRoundIs` / `combatRoundAtLeast` — идёт раунд боя N / раунд не
  *   раньше N (расписание «на втором раунде», «с третьего раунда»);
  * - `movementOwn` / `movementForced` — носитель шёл сам / его переставили
@@ -317,7 +380,12 @@ export const TRIGGER_CONDITION_KINDS = [
  *   или тусклом);
  * - `otherInDarkness` / `otherInLight` — другая сторона в темноте / на свету;
  * - `otherIsSourceSide` — другая сторона — наложивший эффект или его союзник
- *   («пока вы или ваши союзники не нанесёте ей урон»).
+ *   («пока вы или ваши союзники не нанесёте ей урон»);
+ * - `spellVerbal` — заклинание события с вербальным компонентом (засада
+ *   кончается заклинанием с вербальным компонентом);
+ * - `selfTurn` — идёт ход носителя: в бою — его ход, вне боя — всегда
+ *   («только в свой ход» — «удар и захват» Борца не срабатывает на
+ *   провоцированную атаку).
  */
 export type TriggerConditionKind = (typeof TRIGGER_CONDITION_KINDS)[number];
 
@@ -373,6 +441,7 @@ const KIND_EVENTS: Record<
   otherCreatureType: OTHER_CONDITION_EVENTS,
   otherCreatureTypeNot: OTHER_CONDITION_EVENTS,
   otherMarkedBySelf: ['attackRoll'],
+  otherGrappledBySelf: OTHER_CONDITION_EVENTS,
   selfHpAtMost: undefined,
   selfHpAtLeast: undefined,
   selfSizeAtMost: undefined,
@@ -396,6 +465,10 @@ const KIND_EVENTS: Record<
   attackAbility: ATTACK_DATA_TRIGGER_EVENTS,
   attackLanded: ATTACK_DATA_TRIGGER_EVENTS,
   attackMissed: ATTACK_DATA_TRIGGER_EVENTS,
+  // Скрытая атака известна только броску атаки: при наложении её нет
+  attackSneakAttack: ['attackRoll'],
+  // Удар из запаса известен только броску атаки
+  attackFlurry: ['attackRoll'],
   combatRoundIs: COMBAT_ROUND_TRIGGER_EVENTS,
   combatRoundAtLeast: COMBAT_ROUND_TRIGGER_EVENTS,
   movementOwn: MOVEMENT_TRIGGER_EVENTS,
@@ -415,6 +488,8 @@ const KIND_EVENTS: Record<
   selfInLight: undefined,
   otherInDarkness: OTHER_CONDITION_EVENTS,
   otherInLight: OTHER_CONDITION_EVENTS,
+  spellVerbal: SPELL_CAST_TRIGGER_EVENTS,
+  selfTurn: undefined,
 };
 
 /** Приставка части «тип урона события из списка» */
@@ -570,6 +645,7 @@ const FIXED_PARTS: Partial<Record<TriggerConditionKind, string>> = {
   rollAdvantage: 'roll.hasAdvantage === true',
   rollDisadvantage: 'roll.hasDisadvantage === true',
   otherMarkedBySelf: MARKED_BY_SELF_CONDITION,
+  otherGrappledBySelf: GRAPPLED_BY_SELF_CONDITION,
   selfTempHpZero: 'self.hp.temp === 0',
   selfGrounded: 'self.grounded === true',
   otherIsSource: 'target.isSource === true',
@@ -577,6 +653,8 @@ const FIXED_PARTS: Partial<Record<TriggerConditionKind, string>> = {
   otherBloodied: 'target.hp.value <= (target.hp.max / 2)',
   attackLanded: 'attack.landed === true',
   attackMissed: 'attack.landed === false',
+  attackSneakAttack: SNEAK_ATTACK_APPLIED_CONDITION,
+  attackFlurry: FLURRY_STRIKE_CONDITION,
   movementOwn: 'move.forced === false',
   movementForced: 'move.forced === true',
   selfSeesOther: 'self.canSee === true',
@@ -587,6 +665,8 @@ const FIXED_PARTS: Partial<Record<TriggerConditionKind, string>> = {
   selfInLight: 'self.light !== "dark"',
   otherInDarkness: 'target.light === "dark"',
   otherInLight: 'target.light !== "dark"',
+  spellVerbal: 'spell.verbal === true',
+  selfTurn: SELF_TURN_CONDITION,
 };
 
 /** Целое неотрицательное число строкой */
@@ -878,12 +958,20 @@ export function parseTriggerConditionPart(
  * Части условия срабатывания: разобранные и строки, которых словарь не знает
  * (их окно показывает как есть, чтобы не терять).
  *
+ * Условие с «или» окно по частям не разбирает: оно приходит одной строкой как
+ * есть, а {@link writeTriggerCondition} при добавлении к нему частей
+ * раскрывает скобки сам — «(a или b) и c» становится «a и c или b и c».
+ *
  * @param condition - условие срабатывания
  * @returns части по порядку
  */
 export function readTriggerConditionParts(
   condition: string | undefined,
 ): Array<TriggerConditionPart | string> {
+  if (condition && hasConditionAlternatives(condition)) {
+    return [condition.trim()];
+  }
+
   return splitConditionParts(condition ?? '').map(
     (text) => parseTriggerConditionPart(text) ?? text,
   );
@@ -898,15 +986,25 @@ export function readTriggerConditionParts(
 export function writeTriggerCondition(
   parts: ReadonlyArray<TriggerConditionPart | string>,
 ): string | undefined {
-  const texts = parts
+  // Части соединяются «и»; часть с «или» умножает группы: скобок в условии
+  // нет, и «(a или b) и c» пишется как «a и c или b и c»
+  const groups = parts
     .map((part) =>
       typeof part === 'string' ? part : buildTriggerConditionPart(part),
     )
-    .filter((text) => text.length > 0);
+    .map(splitConditionGroups)
+    .filter((alternatives) => alternatives.length > 0)
+    .reduce<string[][]>(
+      (combined, alternatives) =>
+        combined.flatMap((group) =>
+          alternatives.map((alternative) => [...group, ...alternative]),
+        ),
+      [[]],
+    );
 
-  return texts.length > 0
-    ? texts.join(` ${CONDITION_AND_SEPARATOR} `)
-    : undefined;
+  const condition = joinConditionGroups(groups);
+
+  return condition.length > 0 ? condition : undefined;
 }
 
 /**
@@ -936,6 +1034,15 @@ const SOURCE_BOUND_KINDS: ReadonlySet<TriggerConditionKind> = new Set([
 ]);
 
 /**
+ * Части условия, чьи данные знает только инициатор события (чей сейчас ход):
+ * у правила «вешать автоматически» события нет, и такая часть не выполнилась
+ * бы никогда.
+ */
+const INITIATOR_FACT_KINDS: ReadonlySet<TriggerConditionKind> = new Set([
+  'selfTurn',
+]);
+
+/**
  * Виды условий о СОСТОЯНИИ сущности — без события и без источника: хиты,
  * отметки, состояния, размер, тип. Из них собирается правило «вешать
  * автоматически» у состояния (`autoConditions.ts`).
@@ -944,7 +1051,10 @@ const SOURCE_BOUND_KINDS: ReadonlySet<TriggerConditionKind> = new Set([
  */
 export function listStateConditionKinds(): TriggerConditionKind[] {
   return TRIGGER_CONDITION_KINDS.filter(
-    (kind) => KIND_EVENTS[kind] === undefined && !SOURCE_BOUND_KINDS.has(kind),
+    (kind) =>
+      KIND_EVENTS[kind] === undefined
+      && !SOURCE_BOUND_KINDS.has(kind)
+      && !INITIATOR_FACT_KINDS.has(kind),
   );
 }
 
@@ -974,6 +1084,7 @@ function buildTriggerRollContext(
             creatureType: resolveEntityCreatureType(other),
             extraCreatureTypes: resolveEntityExtraCreatureTypes(other),
             markedBy: listEntityMarkSources(other),
+            grappledBy: listEntityGrapplers(other),
           },
         }
       : {}),
@@ -1147,6 +1258,13 @@ function isConditionPartMet(
       return eventData.attack?.landed === true;
     case 'attackMissed':
       return eventData.attack?.landed === false;
+    // Кости Скрытой атаки вошли в урон попавшей атаки — для «Раздирания
+    // разума», «Воплей из могилы» и прочих «когда наносите урон Скрытой атакой»
+    case 'attackSneakAttack':
+      return eventData.attack?.sneakAttack === true;
+    // Удар из запаса «Шквала ударов» — для приёмов «Открытой ладони»
+    case 'attackFlurry':
+      return eventData.attack?.flurry === true;
     // Раунд знает только ядро: без него расписание НЕ выполняется — «на втором
     // раунде» не должно сработать там, где номера раунда нет
     case 'combatRoundIs':
@@ -1178,6 +1296,13 @@ function isConditionPartMet(
       return eventData.movement?.forced === false;
     case 'movementForced':
       return eventData.movement?.forced === true;
+    case 'spellVerbal':
+      return eventData.spell?.verbal === true;
+    // Чей ход, знает инициатор. Боя нет — ход у всех; неизвестно — молчим
+    case 'selfTurn':
+      return (
+        eventData.turnActorId === null || eventData.turnActorId === entity.id
+      );
     default:
       return evaluateConditionPart(
         text.trim(),
@@ -1256,6 +1381,21 @@ export function withCombatRound(
   return combatRound === undefined ? eventData : { ...eventData, combatRound };
 }
 
+/**
+ * Данные события с тем, чей сейчас ход: его знает инициатор (ядро или трекер
+ * инициативы клиента), а не сам построитель данных события.
+ *
+ * @param eventData - данные события
+ * @param turnActorId - чей ход; `null` — боя нет; `undefined` — неизвестно
+ * @returns данные события с ходом либо те же данные
+ */
+export function withActiveTurn(
+  eventData: TriggerEventData,
+  turnActorId: string | null | undefined,
+): TriggerEventData {
+  return turnActorId === undefined ? eventData : { ...eventData, turnActorId };
+}
+
 /** Что известно о наложении эффекта для его условия */
 export interface EffectLandingContext {
   /** Кто накладывает */
@@ -1297,7 +1437,7 @@ export function passesLandingCondition(
 
 /**
  * Выполняется ли условие срабатывания. Нет условия — выполняется всегда;
- * части соединены «и».
+ * части соединены «и», группы — «или».
  *
  * @param entity - субъект срабатывания
  * @param trigger - срабатывание
@@ -1313,10 +1453,35 @@ export function isTriggerConditionMet(
     return true;
   }
 
-  const parts = splitConditionParts(trigger.condition);
-
-  return (
-    parts.length > 0
-    && parts.every((part) => isConditionPartMet(entity, part, eventData))
+  return conditionHolds(trigger.condition, (part) =>
+    isConditionPartMet(entity, part, eventData),
   );
+}
+
+/**
+ * Ключи отметок, чьё число читает условие (`self.tagCount["ключ"] >= N`).
+ * Такое условие нельзя проверять, пока отметку этого же события ещё не
+ * поставили: ответ на спасбросок отложен, и порог видел бы старое число.
+ *
+ * @param condition - условие срабатывания
+ * @returns ключи отметок без повторов
+ */
+export function listConditionCountedTags(
+  condition: string | undefined,
+): string[] {
+  if (condition === undefined) {
+    return [];
+  }
+
+  const tags = splitConditionGroups(condition)
+    .flat()
+    .flatMap((text) => {
+      const part = parseTriggerConditionPart(text);
+
+      return part?.kind === 'selfTagCountAtLeast' && part.value !== undefined
+        ? [part.value]
+        : [];
+    });
+
+  return [...new Set(tags)];
 }

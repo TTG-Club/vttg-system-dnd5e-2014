@@ -30,7 +30,7 @@ export type SpeciesGrant =
 export interface SkillProficiencyGrant {
   type: 'skillProficiency';
   count: number;
-  from: import('@vtt/shared').SkillType[];
+  from: import('./types.js').SkillType[];
 }
 
 export interface WeaponProficiencyGrant {
@@ -53,7 +53,7 @@ export interface ToolProficiencyGrant {
 
 export interface SavingThrowProficiencyGrant {
   type: 'savingThrowProficiency';
-  abilities: import('@vtt/shared').AbilityType[];
+  abilities: import('./types.js').AbilityType[];
 }
 
 export interface LanguageGrant {
@@ -67,7 +67,7 @@ export interface LanguageGrant {
  * иммунитет или уязвимость (гибко, в отличие от прежнего «только сопротивление»).
  */
 export interface DamageDefenseEntry {
-  damageType: import('@vtt/shared').DefensibleDamageType;
+  damageType: import('./types.js').DefensibleDamageType;
   kind: import('./damageConstants.js').DamageDefenseKind;
 }
 
@@ -153,13 +153,41 @@ export interface GrantedSpellRef {
    * У группы выдачи, а не только у записи целиком: один набор заклинаний записи
    * может считаться от одной характеристики, другой — от другой.
    */
-  spellcastingAbility?: import('@vtt/shared').AbilityType;
+  spellcastingAbility?: import('./types.js').AbilityType;
+  /**
+   * Характеристики, из которых игрок выбирает одну при взятии записи:
+   * «Интеллект, Мудрость или Харизма (на ваш выбор)». Заполнено, только когда
+   * вариантов два и больше, — одна лежит в {@link spellcastingAbility}. Имя поля
+   * общее с выгрузкой компендиума сайта.
+   */
+  spellcastingAbilityOptions?: Array<import('./types.js').AbilityType>;
   /**
    * ЭТИ заклинания не нужно готовить; пусто — отметка берётся у записи. Заклинания
    * домена всегда подготовлены, а выданное тем же умением сверх них подготовку
    * занимает.
    */
   alwaysPrepared?: boolean;
+  /**
+   * Заклинание открывается, только когда у персонажа есть ячейка его круга или
+   * выше (общая таблица мультикласса либо ячейки договора колдуна); заговор —
+   * всегда. Пусто — без этой проверки.
+   *
+   * Нужно чертам «Адепт <школы>»: заклинание третьего круга паладин 5 уровня
+   * ещё не наложит, и выдавать его рано. Проверка складывается с
+   * {@link requiredLevel}. Имя поля — как у списков классов
+   * (`FeatGrantedClassSpells.fromSlots`): договор с выгрузкой компендиума сайта
+   * общий. Читается только у выдачи черты.
+   */
+  fromSlots?: boolean;
+  /**
+   * ЭТИ заклинания можно наложить без ячейки за счёт ресурса листа — ключ
+   * счётчика записи (`counters[].key` черты, вида, предыстории или класса).
+   * Сколько раз и когда возвращается, задаёт сам счётчик (максимум и отдых);
+   * поле только связывает. Наложение без ячейки идёт базовым кругом и тратит
+   * единицу счётчика («Удар паладина»: «Божественная кара» раз в долгий
+   * отдых). Пусто — только ячейками, как обычно.
+   */
+  freeCastCounter?: string;
 }
 
 /**
@@ -261,7 +289,7 @@ export interface SpeciesDefinition {
   automation?: boolean;
 
   creatureType: CreatureType;
-  size: import('@vtt/shared').CreatureSize[];
+  size: import('./types.js').CreatureSize[];
 
   /**
    * Рост в футах по каждому размеру из {@link SpeciesDefinition.size} — так же,
@@ -270,7 +298,7 @@ export interface SpeciesDefinition {
    * вида. Ключи — только те размеры, у которых рост указан.
    */
   heights?: Partial<
-    Record<import('@vtt/shared').CreatureSize, SpeciesHeightRange>
+    Record<import('./types.js').CreatureSize, SpeciesHeightRange>
   >;
 
   speed: {
@@ -306,6 +334,14 @@ export interface SpeciesDefinition {
    */
   featData?: import('./featTypes.js').FeatData;
 
+  /**
+   * Прибавки характеристик подвида записаны полными, вместе с родительскими:
+   * прибавки родителя к ним не добавляются. Так отдаёт подрасы сайт 2014, метку
+   * ставит скачивание компендиума. Пусто — подвид даёт добавку СВЕРХ родителя,
+   * как в книге. У записи без `parentKey` не значит ничего.
+   */
+  fullAbilityIncreases?: boolean;
+
   features: SpeciesFeature[];
 
   /**
@@ -324,7 +360,7 @@ export interface ActorSpeciesEntry {
   /** Компендиум, из которого взят вид; см. {@link ActorClassEntry.packId} */
   packId?: string;
   creatureType: CreatureType;
-  size: import('@vtt/shared').CreatureSize;
+  size: import('./types.js').CreatureSize;
   /**
    * Ключ выбранной записи-подвида (новая модель: подвид — самостоятельная
    * запись с {@link SpeciesDefinition.parentKey}). Пусто — подвид не выбран либо

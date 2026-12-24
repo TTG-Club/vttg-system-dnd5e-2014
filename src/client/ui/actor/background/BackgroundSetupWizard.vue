@@ -1,9 +1,10 @@
 <script setup lang="ts">
-  import type { Feature, TypedWebSocketClient } from '@vtt/shared';
+  import type { TypedWebSocketClient } from '@vtt/shared';
   import type {
     BackgroundDefinition,
     ClassSpellListRequest,
     DnDActor,
+    Feature,
     GrantedSpellSource,
     RefCandidate,
   } from '@vtt/shared/system/dnd.js';
@@ -88,6 +89,7 @@
     selectedFeatId,
     selectedFeatChoices,
     grantedFeatData,
+    choiceActor,
     askedFeatChoices,
     namedClassKeys,
     featChoiceSpells,
@@ -521,7 +523,8 @@
               :feats-data="featsData"
             />
 
-            <!-- Шаг 1.2: Выборы внутри выданной черты («Умелый» просит навыки) -->
+            <!-- Шаг 1.5: Выборы внутри выданной черты («Умелый» просит навыки) — после
+              инструментов: пул «Одарённого» видит инструмент предыстории -->
             <div
               v-else-if="currentStepInfo.stepGroup === 'featChoices'"
               class="space-y-3"
@@ -533,14 +536,14 @@
               <FeatChoicesFields
                 v-model="selectedFeatChoices"
                 :choices="askedFeatChoices"
-                :actor="actor"
+                :actor="choiceActor"
                 :proficiency-bonus="proficiencyBonus"
                 :spells="featChoiceSpells"
                 :named-class-keys="namedClassKeys"
               />
             </div>
 
-            <!-- Шаг 1.5: Инструменты (условно) -->
+            <!-- Шаг 1.2: Инструменты (условно) -->
             <WizardStepTools
               v-else-if="currentStepInfo.stepGroup === 'tools'"
               v-model:choice-selections="toolSelections"

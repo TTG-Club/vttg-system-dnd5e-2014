@@ -2,21 +2,27 @@
   import type { ChatCardType, SourceDefinition } from '@vtt/shared';
   import type { ActiveEffect } from '@vtt/shared/system/dnd.js';
 
+  import type { DetailKind } from '../detail';
+
   import { computed } from 'vue';
 
   import ItemDescriptionRenderer from '@/shared_ui/components/ItemDescriptionRenderer.vue';
-  import SendToChatButton from '@/shared_ui/components/SendToChatButton.vue';
-  import UDraggableModal from '@/shared_ui/components/UDraggableModal.vue';
 
+  import {
+    DETAIL_COLUMN_CLASS,
+    DETAIL_SCROLL_CLASS,
+    DETAIL_TABS_UI,
+    DetailWindow,
+  } from '../detail';
+  import SystemTabs from '../tabs/SystemTabs.vue';
+  import { ShareToChatHeaderButton, WindowHeaderButton } from '../window';
   import {
     ACTOR_DESCRIPTION_MODAL_LABELS,
     COPY_TO_ITEMS_LABEL,
     FORM_FIELD_LABELS,
     FORM_TAB_LABELS,
   } from './constants';
-  import EffectsBySubscriptionBadge from './EffectsBySubscriptionBadge.vue';
   import ItemEffectsView from './ItemEffectsView.vue';
-  import SourceBadge from './SourceBadge.vue';
 
   /** Бейдж внутри поля */
   export interface DescriptionBadge {
@@ -45,6 +51,8 @@
     open: boolean;
     title: string;
     subtitle?: string;
+    /** Вид записи: значок и подпись над названием («Черта», «Глоссарий») */
+    kind?: DetailKind;
     zIndex: number;
     /** Массив полей-строк с данными */
     fields?: DescriptionField[];
@@ -74,11 +82,6 @@
     source?: SourceDefinition;
     /** Принадлежит ли к SRD — показывает бейдж в header */
     isSRD?: boolean;
-    /**
-     * Поле `automation` записи: `false` — эффекты доступны только по подписке.
-     * Имя не `automation`: его уже носит текст вкладки «Автоматизация».
-     */
-    recordAutomation?: boolean;
     /** Данные для кнопки отправки в чат */
     shareCard?: {
       cardType: ChatCardType;
@@ -98,6 +101,7 @@
 
   const props = withDefaults(defineProps<Props>(), {
     subtitle: undefined,
+    kind: undefined,
     fields: () => [],
     description: '',
     automation: undefined,
@@ -106,7 +110,6 @@
     sourceKey: undefined,
     source: undefined,
     isSRD: false,
-    recordAutomation: undefined,
     shareCard: undefined,
     showCopyButton: false,
     alert: undefined,
@@ -148,69 +151,56 @@
 
   /** Тело делится вкладками: кроме описания есть что показать */
   const hasTabs = computed(() => descriptionTabs.value.length > 1);
+
+  /**
+   * Книга для бейджа источника. Явная подпись перекрывает резолв по ключу:
+   * часть вызывающих (умения класса, особенности вида) передаёт не книгу, а
+   * происхождение записи — расшифровывать такую строку нечем и незачем.
+   */
+  const bookSource = computed(() =>
+    props.sourceLabel
+      ? {}
+      : { sourceKey: props.sourceKey, source: props.source },
+  );
 </script>
 
 <template>
-  <UDraggableModal
+  <DetailWindow
     v-model:open="isOpen"
-    :draggable="true"
-    :resizable="true"
-    :blocking="false"
-    :initial-width="800"
-    :initial-height="400"
-    :min-width="400"
+    :initial-width="640"
+    :min-width="340"
     :min-height="200"
     :title="title"
     :subtitle="subtitle"
+    :kind="kind"
+    persist-key="ActorDescriptionModal"
+    :source-key="bookSource.sourceKey"
+    :source="bookSource.source"
+    :is-srd="isSRD"
     :z-index="zIndex"
     @bring-to-front="emit('bring-to-front')"
   >
-    <template #header-actions>
-      <!--
-        Явная подпись перекрывает резолв по ключу: часть вызывающих (умения
-        класса, особенности вида) передаёт не книгу, а происхождение записи —
-        расшифровывать такую строку нечем и незачем.
-      -->
+    <template
+      v-if="sourceLabel"
+      #badges
+    >
       <UBadge
-        v-if="sourceLabel"
+        :label="sourceLabel"
         color="neutral"
         variant="subtle"
         size="sm"
-      >
-        {{ sourceLabel }}
-      </UBadge>
+      />
+    </template>
 
-      <SourceBadge
-        v-else
-        :source-key="sourceKey"
-        :source="source"
+    <template #actions>
+      <WindowHeaderButton
+        v-if="showCopyButton"
+        icon="tabler:copy"
+        :label="COPY_TO_ITEMS_LABEL"
+        @click="emit('copy')"
       />
 
-      <UBadge
-        v-if="isSRD"
-        color="primary"
-        variant="subtle"
-        size="sm"
-      >
-        SRD
-      </UBadge>
-
-      <EffectsBySubscriptionBadge :automation="recordAutomation" />
-
-      <UTooltip
-        v-if="showCopyButton"
-        :text="COPY_TO_ITEMS_LABEL"
-      >
-        <UButton
-          icon="tabler:copy"
-          size="xs"
-          color="primary"
-          variant="soft"
-          @click.left.exact.prevent="emit('copy')"
-        />
-      </UTooltip>
-
-      <SendToChatButton
+      <ShareToChatHeaderButton
         v-if="shareCard"
         :card-type="shareCard.cardType"
         :title="shareCard.title"
@@ -218,8 +208,11 @@
       />
     </template>
 
-    <template #body>
-      <div class="space-y-3">
+    <template #default>
+      <div
+        v-if="fields.length > 0"
+        class="mb-3 flex shrink-0 flex-col gap-2"
+      >
         <div
           v-for="(field, index) in fields"
           :key="index"
@@ -247,51 +240,16 @@
 
           <span v-if="field.suffix">{{ field.suffix }}</span>
         </div>
+      </div>
 
-        <!-- Вкладки: «Описание» и то, что передали сверх него. -->
-        <UTabs
-          v-if="hasTabs"
-          :items="descriptionTabs"
-          variant="pill"
-          :ui="{ list: 'mb-3' }"
-        >
-          <template #description>
-            <ItemDescriptionRenderer
-              v-if="description"
-              :content="description"
-            />
-
-            <UAlert
-              v-if="alert"
-              :title="alert.title"
-              :description="alert.description"
-              :color="alert.color ?? 'warning'"
-              :icon="alert.icon"
-              variant="soft"
-              class="mt-4"
-            />
-          </template>
-
-          <template
-            v-if="automation"
-            #automation
-          >
-            <ItemDescriptionRenderer :content="automation" />
-          </template>
-
-          <template
-            v-if="effects"
-            #effects
-          >
-            <ItemEffectsView
-              :effects="effects"
-              :owner-name="title"
-            />
-          </template>
-        </UTabs>
-
-        <!-- Одно описание — обычный вид (описание + инфо-блок). -->
-        <template v-else>
+      <!-- Вкладки: «Описание» и то, что передали сверх него -->
+      <SystemTabs
+        v-if="hasTabs"
+        :items="descriptionTabs"
+        :class="DETAIL_COLUMN_CLASS"
+        :ui="DETAIL_TABS_UI"
+      >
+        <template #description>
           <ItemDescriptionRenderer
             v-if="description"
             :content="description"
@@ -307,7 +265,45 @@
             class="mt-4"
           />
         </template>
+
+        <template
+          v-if="automation"
+          #automation
+        >
+          <ItemDescriptionRenderer :content="automation" />
+        </template>
+
+        <template
+          v-if="effects"
+          #effects
+        >
+          <ItemEffectsView
+            :effects="effects"
+            :owner-name="title"
+          />
+        </template>
+      </SystemTabs>
+
+      <!-- Одно описание — без вкладок -->
+      <div
+        v-else
+        :class="DETAIL_SCROLL_CLASS"
+      >
+        <ItemDescriptionRenderer
+          v-if="description"
+          :content="description"
+        />
+
+        <UAlert
+          v-if="alert"
+          :title="alert.title"
+          :description="alert.description"
+          :color="alert.color ?? 'warning'"
+          :icon="alert.icon"
+          variant="soft"
+          class="mt-4"
+        />
       </div>
     </template>
-  </UDraggableModal>
+  </DetailWindow>
 </template>

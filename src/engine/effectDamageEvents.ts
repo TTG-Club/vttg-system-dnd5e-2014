@@ -16,6 +16,7 @@
 import type { ServerRollRequester } from '@vtt/shared';
 
 import type { ActiveEffect } from './activeEffectTypes.js';
+import type { SceneDistanceScale } from './attackUtils.js';
 import type { DamageHit } from './damageHits.js';
 import type {
   DeferredEffectApply,
@@ -32,7 +33,10 @@ import type {
 } from './effectTriggerTypes.js';
 import type { SceneOffset } from './forcedMovement.js';
 import type { SceneSight } from './sceneSight.js';
-import type { TriggerEventData } from './triggerConditions.js';
+import type {
+  TriggerAttackKind,
+  TriggerEventData,
+} from './triggerConditions.js';
 import type {
   EffectSaveSpec,
   EntryEffectOptions,
@@ -42,12 +46,15 @@ import type {
   TurnHealingOutcome,
   TurnSaveOutcome,
 } from './turnEffects.js';
+import type { AbilityType } from './types.js';
 
 import { withTokenDisposition } from '@vtt/shared';
 
 import { isEffectDormant, listLiveEffects } from './activeEffectTypes.js';
+import { countSceneRangeSteps } from './attackUtils.js';
 import { getRelativeDisposition } from './auraMath.js';
 import {
+  appendOutcomeSummary,
   formatEffectNotes,
   ignoreRejectedRollRequest,
   requestTriggerAsk,
@@ -85,6 +92,7 @@ import {
   MAX_TRIGGER_PATH_REPEATS,
   SOURCE_TRIGGER_RECIPIENT,
   triggerAsksPermission,
+  triggerHasVariants,
 } from './effectTriggerTypes.js';
 import { findSceneToken } from './forcedMovement.js';
 import {
@@ -95,6 +103,8 @@ import { resolveEntityCurrentHp } from './hitPoints.js';
 import { listChoiceCandidates } from './triggerChoice.js';
 import {
   isTriggerConditionMet,
+  resolveEventDamageTaken,
+  withActiveTurn,
   withCombatRound,
   withSceneSight,
 } from './triggerConditions.js';
@@ -330,11 +340,7 @@ function withContinuation(
   }
 
   return {
-    changed: outcome.changed || continued.changed,
-    damageOutcomes: [...outcome.damageOutcomes, ...continued.damageOutcomes],
-    healingOutcomes: [...outcome.healingOutcomes, ...continued.healingOutcomes],
-    saveOutcomes: [...outcome.saveOutcomes, ...continued.saveOutcomes],
-    notes: [...outcome.notes, ...continued.notes],
+    ...appendOutcomeSummary(outcome, continued),
     deferred: [...(outcome.deferred ?? []), ...continued.deferred],
   };
 }
@@ -401,6 +407,30 @@ function requestDamageEventSave(
 
 /** Чем закончилось одно срабатывание события */
 type TriggerEventRun = 'skipped' | 'settled' | 'deferred';
+
+/**
+ * Срабатывание своего эффекта субъекта с ним самим как наложившим. Свой
+ * эффект (умение, черта, предмет) никто не накладывал, и наложенное им на
+ * другую сторону оставалось «ничьим»: состояние без источника, толчок без
+ * опоры. Эффект, наложенный кем-то, возвращается как есть.
+ *
+ * @param subject - субъект: на нём эффект
+ * @param source - срабатывание с источником
+ * @returns срабатывание с наложившим
+ */
+function withSubjectAsApplier(
+  subject: DnDSceneEntity,
+  source: EffectTriggerSource,
+): EffectTriggerSource {
+  if (source.effect.sourceActorId !== undefined) {
+    return source;
+  }
+
+  return {
+    ...source,
+    effect: { ...source.effect, sourceActorId: subject.id },
+  };
+}
 
 /**
  * Получатели действий срабатывания события.
@@ -601,7 +631,10 @@ function runTriggerEventSource(
   // Союзник ли другая сторона наложившему — знает сцена
   const eventData = withSourceRelation(
     withSceneSight(
-      withCombatRound(rawEventData, options.combatRound),
+      withActiveTurn(
+        withCombatRound(rawEventData, options.combatRound),
+        options.activeTurnActorId,
+      ),
       options.sight,
     ),
     rawSource.effect.sourceActorId,
@@ -610,14 +643,21 @@ function runTriggerEventSource(
 
   // Данные события привязываются до развилки «спросить человека или нет»:
   // после согласия срабатывание выполняется тем же, чем выполнилось бы сразу
-  const eventSource = bindEventDamageType(subject, rawSource, eventData);
+  const boundSource = bindEventDamageType(subject, rawSource, eventData);
 
+  // Получатели — по эффекту как он есть: «наложившему» у своего эффекта
+  // субъекта нет никого, и срабатывание молчит
   const recipients = resolveTriggerRecipients(
     subject,
-    eventSource,
+    boundSource,
     eventData,
     options,
   );
+
+  // Наложенное другим своим эффектом помнит наложившим самого субъекта:
+  // «Схвачен» от «Борца» держит монах — «цель схвачена мной» и «вырваться»
+  // знают, против кого
+  const eventSource = withSubjectAsApplier(subject, boundSource);
 
   // Эффект, снятый раньше в этой же серии, больше не срабатывает
   const removed =
@@ -636,6 +676,11 @@ function runTriggerEventSource(
   const choosesRecipients =
     eventSource.trigger.recipient === CHOICE_TRIGGER_RECIPIENT
     && choice !== undefined;
+
+  // Вариант выбирает только человек: спросить некого — выполнять нечего
+  if (triggerHasVariants(eventSource.trigger) && !requestRoll) {
+    return 'skipped';
+  }
 
   // Срабатывание, которое спросит человека, лимит тратит уже по согласию
   const asks =
@@ -659,7 +704,7 @@ function runTriggerEventSource(
     ambientEffects: options.ambientEffects ?? [],
     activeTurnActorId: options.activeTurnActorId,
     endCast: options.endCast,
-    eventDamage: eventData.damage?.amount,
+    eventDamage: resolveEventDamageTaken(eventData.damage),
     eventData,
     criticalTargetId: eventData.attack?.criticalTargetId,
     surroundings: options.surroundings,
@@ -812,7 +857,7 @@ function settleTriggerForRecipient(
     ambientEffects,
     activeTurnActorId: options.activeTurnActorId,
     endCast: options.endCast,
-    eventDamage: eventData.damage?.amount,
+    eventDamage: resolveEventDamageTaken(eventData.damage),
     criticalTargetId: eventData.attack?.criticalTargetId,
     surroundings: options.surroundings,
     moveToken: options.moveToken,
@@ -1026,6 +1071,7 @@ function mergeLandingHits(hits: readonly DamageHit[]): DamageHit | undefined {
 
   return {
     amount: landed.reduce((total, hit) => total + hit.amount, 0),
+    taken: landed.reduce((total, hit) => total + (hit.taken ?? hit.amount), 0),
     types: [...new Set(landed.flatMap((hit) => hit.types))],
     critical: landed.some((hit) => hit.critical),
     sourceId: lastHit.sourceId,
@@ -1095,6 +1141,17 @@ export interface AttackRollEventOptions extends TriggerEventOptions {
   landed?: boolean;
   /** Попадание критическое: урон срабатывания цели атаки удваивает кости */
   critical?: boolean;
+  /** Кости Скрытой атаки вошли в урон этой (попавшей) атаки */
+  sneakAttack?: boolean;
+  /**
+   * Вид атаки: рукопашная или дальнобойная, оружием или безоружная. Нет —
+   * вид неизвестен, и части условия о виде НЕ выполняются
+   */
+  kinds?: readonly TriggerAttackKind[];
+  /** Характеристика, которой считается атака */
+  ability?: AbilityType;
+  /** Удар из запаса бесплатных ударов («Шквал ударов») */
+  flurry?: boolean;
 }
 
 /**
@@ -1154,18 +1211,32 @@ export function settleAttackRollTriggers(
       ? attackTarget?.id
       : undefined;
 
+  const kinds = options.kinds ?? [];
+
+  // Об атаке известно хоть что-то: попала ли, чем бьют, какой
+  // характеристикой. Ничего — данных атаки у события нет вовсе
+  const attackKnown =
+    options.landed !== undefined
+    || kinds.length > 0
+    || options.ability !== undefined;
+
   const eventData: TriggerEventData = {
     other: options.other,
     roll: options.roll,
-    ...(options.landed === undefined
-      ? {}
-      : {
+    ...(attackKnown
+      ? {
           attack: {
-            kinds: [],
-            landed: options.landed,
+            kinds,
+            ...(options.landed === undefined ? {} : { landed: options.landed }),
+            ...(options.ability ? { ability: options.ability } : {}),
             ...(criticalTargetId === undefined ? {} : { criticalTargetId }),
+            ...(options.landed === true && options.sneakAttack === true
+              ? { sneakAttack: true }
+              : {}),
+            ...(options.flurry === true ? { flurry: true } : {}),
           },
-        }),
+        }
+      : {}),
   };
 
   for (const source of listAttackRollSources(subject, role, 'server')) {
@@ -1252,8 +1323,13 @@ export function settleHealingEvents(
 
 /** Перемещение носителя, как его увидело ядро */
 export interface MovementEventData {
-  /** Длина пройденного пути в футах */
+  /** Длина пройденного пути, единицы сцены */
   distance: number;
+  /**
+   * Сетка сцены (единица и масштаб) либо одна единица; нет — футы. По сетке
+   * футы правил сопоставляются клеткам сцены
+   */
+  scene?: SceneDistanceScale;
   /** Фишку переставили правила (толчок, притягивание), а не носитель */
   forced: boolean;
   /** Смещение фишки за перемещение, px: по нему зона идёт за носителем */
@@ -1294,7 +1370,8 @@ export function settleMovementEvents(
       step === undefined
         ? 1
         : Math.min(
-            Math.floor(movement.distance / step),
+            // Шаг записан в футах, путь — в единицах сцены
+            countSceneRangeSteps(movement.distance, step, movement.scene),
             MAX_TRIGGER_PATH_REPEATS,
           );
 
@@ -1360,8 +1437,8 @@ export function settleConditionLostEvents(
  * идёт на ЕГО эффектах, а поверженный — другая сторона: условия о типе и хитах
  * читают его.
  *
- * Свалившего ищет ядро по id (`getEntity`): старое ядро сущностей не отдаёт —
- * тогда событие молчит, а не бьёт поверженного вместо него.
+ * Свалившего ищет ядро по id (`getEntity`): не передало поиск сущностей —
+ * событие молчит, а не бьёт поверженного вместо него.
  *
  * @param downed - поверженный
  * @param hits - удары снимка: по последнему видно, чей урон добил
@@ -1444,7 +1521,7 @@ const WHOLE_SCENE_ALLIES: EffectTriggerArea = {
  * Союзников называет сцена (отношение фишек), «видит» решает правило поверх
  * фактов ядра (`sceneSight.ts`): стена, темнота без тёмного зрения, слепота
  * свидетеля и невидимость раненого события не дают. Без сцены или без фактов
- * (старое ядро, клиент) событие молчит — догадываться, кто что видел, система
+ * (прогон на клиенте) событие молчит — догадываться, кто что видел, система
  * не вправе.
  *
  * @param hurt - раненый: в него уже записан урон
@@ -1488,6 +1565,142 @@ export function settleAllyHurtEvents(
     }
 
     mergeRelatedRun(result, witness, own);
+  }
+
+  return result;
+}
+
+/** Сколько действий «нанёс урон» помнит сервер, чтобы не сработать дважды */
+const MAX_REMEMBERED_DAMAGE_ACTIONS = 256;
+
+/**
+ * Действия, по которым «носитель нанёс урон» уже сработал: `нанёсший|действие`.
+ * Одно действие по трём целям приходит тремя снимками — по снимку на цель, —
+ * а срабатывание у нанёсшего должно быть одно. Память сервера, не данные мира:
+ * после перезапуска действие, начатое до него, может сработать ещё раз.
+ */
+const firedDamageActions = new Set<string>();
+
+/**
+ * Запоминает действие нанёсшего и говорит, было ли оно уже.
+ *
+ * @param key - `нанёсший|действие`
+ * @returns `true`, если действие уже срабатывало
+ */
+function wasDamageActionFired(key: string): boolean {
+  if (firedDamageActions.has(key)) {
+    return true;
+  }
+
+  firedDamageActions.add(key);
+
+  // Самое старое забывается: множество хранит порядок добавления
+  if (firedDamageActions.size > MAX_REMEMBERED_DAMAGE_ACTIONS) {
+    const [oldest] = firedDamageActions;
+
+    if (oldest !== undefined) {
+      firedDamageActions.delete(oldest);
+    }
+  }
+
+  return false;
+}
+
+/**
+ * Удары снимка по нанёсшим и действиям: удары одного действия по одной цели
+ * (оружие и кости Скрытой атаки, части урона) сливаются в один; удары без
+ * действия — тоже, в один на снимок.
+ *
+ * @param hurt - раненый
+ * @param hits - удары снимка
+ * @returns нанёсший → слитые удары его действий
+ */
+function groupDealtHits(
+  hurt: DnDSceneEntity,
+  hits: readonly DamageHit[],
+): Map<string, DamageHit[]> {
+  const byAction = new Map<string, DamageHit[]>();
+
+  for (const hit of hits) {
+    if (hit.amount > 0 && hit.sourceId && hit.sourceId !== hurt.id) {
+      const key = `${hit.sourceId}|${hit.actionId ?? ''}`;
+
+      byAction.set(key, [...(byAction.get(key) ?? []), hit]);
+    }
+  }
+
+  const byDealer = new Map<string, DamageHit[]>();
+
+  for (const group of byAction.values()) {
+    const merged = mergeLandingHits(group);
+    const actionId = group[0]?.actionId;
+
+    if (merged?.sourceId) {
+      byDealer.set(merged.sourceId, [
+        ...(byDealer.get(merged.sourceId) ?? []),
+        actionId ? { ...merged, actionId } : merged,
+      ]);
+    }
+  }
+
+  return byDealer;
+}
+
+/**
+ * «Носитель нанёс урон»: срабатывания тех, чей удар лёг в снимок. Событие
+ * идёт на ЭФФЕКТАХ НАНЁСШЕГО, по разу на действие: раненый — другая сторона,
+ * урон события — урон этого действия по нему. Им кончается «Невидимость» 2024
+ * («цель наносит урон»).
+ *
+ * Действие по нескольким целям приходит несколькими снимками; по ключу
+ * действия (`DamageHit.actionId`) срабатывание идёт только на первом из них.
+ * Удар без ключа считается своим действием в каждом снимке.
+ *
+ * Нанёсшего называет удар (`DamageHit.sourceId`), а сущность отдаёт ядро
+ * (`getEntity`). Удар без источника (урон срабатываний сервера, зоны, правка
+ * хитов рукой) и удар по себе событие не будят: назвать нанёсшего некого, а
+ * «нанёс урон себе» правила нанесённым другим не считают.
+ *
+ * @param hurt - раненый: в него уже записан урон
+ * @param hits - удары снимка
+ * @param options - с чем прогоняются события
+ * @returns итог: нанёсшие, которых изменило срабатывание
+ */
+export function settleDamageDealtEvents(
+  hurt: DnDSceneEntity,
+  hits: readonly DamageHit[],
+  options: TriggerEventOptions,
+): DamageEventsResult {
+  const result = createDamageEventsResult();
+
+  for (const [dealerId, dealt] of groupDealtHits(hurt, hits)) {
+    const dealer = options.getEntity?.(dealerId);
+    const sources = dealer ? listOwnEventSources(dealer, 'damageDealt') : [];
+
+    if (!dealer || sources.length === 0) {
+      continue;
+    }
+
+    // Срабатывания идут на нанёсшем: он субъект своих эффектов
+    const own = createDamageEventsResult();
+
+    for (const hit of dealt) {
+      if (hit.actionId && wasDamageActionFired(`${dealerId}|${hit.actionId}`)) {
+        continue;
+      }
+
+      for (const source of sources) {
+        runTriggerEventSource(
+          dealer,
+          source,
+          { damage: hit, other: hurt },
+          options,
+          own,
+        );
+      }
+    }
+
+    mergeRelatedRun(result, dealer, own);
   }
 
   return result;

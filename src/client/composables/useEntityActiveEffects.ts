@@ -7,7 +7,9 @@ import { computed } from 'vue';
 import {
   buildConditionActiveEffect,
   canEscapeEffect,
-  isEffectDormant,
+  dropConditionEffects,
+  isConditionOnHolder,
+  isConfiguredEffect,
   resolveEffectConditionKey,
   withInitializedDuration,
 } from '@vtt/shared/system/dnd.js';
@@ -31,15 +33,15 @@ export interface EntityActiveEffectsOptions {
  * Свой ли это эффект для листа — со строкой в списке, а не плиткой состояния.
  * Признак — опознанный ключ состояния, а не источник: длящуюся нагрузку
  * области движок тоже помечает `condition`, и по источнику она пропала бы с
- * листа совсем. Эффект с применением или включением — всегда свой, даже с
- * состоянием внутри: у него кнопка или переключатель.
+ * листа совсем. Настроенный эффект (`isConfiguredEffect`) — всегда свой, даже
+ * с состоянием внутри.
  *
  * @param effect - эффект сущности
  * @returns `true`, если эффект показывают строкой
  */
 function isCustomEffect(effect: ActiveEffect): boolean {
   return (
-    effect.activation !== undefined
+    isConfiguredEffect(effect)
     || resolveEffectConditionKey(effect) === undefined
   );
 }
@@ -75,29 +77,7 @@ export function listSelfEscapeEffects(
   effects: readonly ActiveEffect[],
 ): ActiveEffect[] {
   return effects.filter(
-    (effect) =>
-      canEscapeEffect(effect, 'self')
-      && !(effect.aura && !effect.aura.applyToSelf)
-      && !(effect.activation !== undefined && isEffectDormant(effect)),
-  );
-}
-
-/**
- * Список эффектов без наложенного состояния. Шаблоны применения и включения с
- * этим состоянием — не наложенное состояние, плитка их не снимает.
- *
- * @param effects - эффекты сущности
- * @param key - ключ снимаемого состояния
- * @returns эффекты, которые остаются
- */
-export function dropConditionEffects(
-  effects: readonly ActiveEffect[],
-  key: ConditionRef,
-): ActiveEffect[] {
-  return effects.filter(
-    (effect) =>
-      effect.activation !== undefined
-      || resolveEffectConditionKey(effect) !== key,
+    (effect) => canEscapeEffect(effect, 'self') && isConditionOnHolder(effect),
   );
 }
 
@@ -160,12 +140,9 @@ export function useEntityActiveEffects(options: EntityActiveEffectsOptions) {
     const keys = new Set<ConditionRef>();
 
     for (const effect of options.effects.value) {
-      // Аура с applyToSelf=false на источника не действует — не считаем
-      // активной; спящий шаблон применения или включения — тоже
-      const dormantTemplate =
-        effect.activation !== undefined && isEffectDormant(effect);
-
-      if ((effect.aura && !effect.aura.applyToSelf) || dormantTemplate) {
+      // Чужая аура и спящий шаблон носителя не метят — то же правило, что у
+      // движка, иначе плитка и ядро расходились бы во мнении «опутан ли он»
+      if (!isConditionOnHolder(effect)) {
         continue;
       }
 

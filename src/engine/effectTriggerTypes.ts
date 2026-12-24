@@ -12,7 +12,7 @@
  * новое, чего старые поля не выражают, лежит в `ActiveEffect.triggers`.
  */
 
-import type { AbilityType, DamagePart, EffectDuration } from '@vtt/shared';
+import type { EffectDuration } from '@vtt/shared';
 
 import type {
   EffectEscape,
@@ -23,6 +23,7 @@ import type {
 import type { ConditionRef } from './conditionKeys.js';
 import type { CreatureCategory } from './creatureTypes.js';
 import type { EffectPay } from './effectPayTypes.js';
+import type { AbilityType, DamagePart } from './types.js';
 
 /** События, на которые срабатывание реагирует уже сейчас */
 export const EFFECT_TRIGGER_EVENTS = [
@@ -36,9 +37,11 @@ export const EFFECT_TRIGGER_EVENTS = [
   'healed',
   'hpZero',
   'downedOther',
+  'damageDealt',
   'allyHurt',
   'conditionLost',
   'castEnd',
+  'spellCast',
   'moved',
   'rest',
   'activate',
@@ -83,9 +86,28 @@ export const DAMAGE_TRIGGER_EVENTS: readonly EffectTriggerEvent[] = [
 /**
  * События, где носитель — действующая сторона, а другая сторона события —
  * тот, кого он задел. Сюда же смотрят условия о другой стороне.
+ *
+ * «Носитель нанёс урон» (`damageDealt`) идёт на сервере по каждому удару с
+ * известным источником (`DamageHit.sourceId`): другая сторона — раненый, урон
+ * события — удар по нему. Им кончается «Невидимость» 2024 («цель наносит
+ * урон»). Урон без источника (срабатывания сервера, правка хитов рукой)
+ * событие не будит — некого назвать нанёсшим.
  */
 export const OWN_DEED_TRIGGER_EVENTS: readonly EffectTriggerEvent[] = [
   'downedOther',
+  'damageDealt',
+];
+
+/**
+ * Событие «носитель накладывает заклинание»: идёт на клиенте того, кто
+ * колдует, в момент, когда каст состоялся (трата хода и ячейки), — раньше
+ * спасбросков и урона. Несёт признак вербального компонента (`spell.verbal`):
+ * им кончается засада («заклинание с вербальным компонентом»), а
+ * «Невидимость» 2024 — любым заклинанием. Выполняются только действия самому
+ * носителю (снятие, наложения на себя), как у броска атаки на клиенте.
+ */
+export const SPELL_CAST_TRIGGER_EVENTS: readonly EffectTriggerEvent[] = [
+  'spellCast',
 ];
 
 /**
@@ -119,6 +141,7 @@ export const DAMAGE_DATA_TRIGGER_EVENTS: readonly EffectTriggerEvent[] = [
   ...DAMAGE_TRIGGER_EVENTS,
   'applied',
   'allyHurt',
+  'damageDealt',
 ];
 
 /**
@@ -740,6 +763,13 @@ export interface EffectTriggerApplyTagAction {
    * `self.tagCount["ключ"] >= N` читает число ступеней.
    */
   stack?: true;
+  /**
+   * Флаги, пока отметка лежит: «цель не может совершать провоцированные
+   * атаки до начала своего следующего хода» — `actions.noOpportunityAttack`
+   * без всякого состояния. Срок отметки по умолчанию — как раз до начала
+   * следующего хода носителя отметки
+   */
+  flags?: EffectFlagKey[];
   on?: EffectTriggerActionGate;
 }
 
@@ -800,6 +830,26 @@ export interface EffectTriggerRemoveSelfAction {
   type: 'removeSelf';
   on?: EffectTriggerActionGate;
 }
+
+/**
+ * Продлить срок самого эффекта: отсчёт начинается заново, как при
+ * включении/наложении («Ярость» продлевается атакой по врагу). Выключенный
+ * переключатель и эффект без идущего срока не трогаются; получатель — всегда
+ * сам эффект.
+ */
+export interface EffectTriggerRefreshDurationAction {
+  type: 'refreshDuration';
+  on?: EffectTriggerActionGate;
+}
+
+/**
+ * Действия над самим эффектом, а не над получателем: снять его, закончить его
+ * каст, продлить его срок. Они достаются эффекту субъекта, кому бы ни ушли
+ * остальные действия, и только эффекту, лежащему на субъекте, — у предмета и
+ * черты существа нет ни своего каста, ни своего срока.
+ */
+export const SELF_EFFECT_ACTIONS: ReadonlySet<EffectTriggerAction['type']> =
+  new Set(['removeSelf', 'endCast', 'refreshDuration']);
 
 /** Кому адресовано сообщение срабатывания */
 export const EFFECT_NOTIFY_TARGETS = ['subject', 'source'] as const;
@@ -971,9 +1021,6 @@ export interface EffectTriggerGrantInspirationAction {
   on?: EffectTriggerActionGate;
 }
 
-/** Шаг пути, который окно предлагает первым, когда автор включает повтор: клетка */
-export const DEFAULT_TRIGGER_PATH_FEET = 5;
-
 /** Наименьший шаг пути события перемещения */
 export const MIN_TRIGGER_PATH_FEET = 1;
 
@@ -1108,7 +1155,8 @@ export type EffectTriggerAction =
   | EffectTriggerGrantInspirationAction
   | EffectTriggerMoveAction
   | EffectTriggerMoveAreaAction
-  | EffectTriggerRemoveSelfAction;
+  | EffectTriggerRemoveSelfAction
+  | EffectTriggerRefreshDurationAction;
 
 /** Срабатывание эффекта */
 export interface EffectTrigger {
@@ -1177,6 +1225,223 @@ export interface EffectTrigger {
    * Потраченное подставляется в формулы действий токенами `@paid.*`.
    */
   pay?: EffectPay;
+  /**
+   * Варианты на выбор: «при попадании наложи ОДИН из эффектов». Владельцу
+   * уходит один вопрос «какой вариант?» с пунктом отказа; у выбранного
+   * варианта свои спасбросок, действия и цена. У срабатывания с вариантами
+   * своих `save`, `actions` и `pay` нет — их несут варианты, а событие,
+   * получатель, условие, лимит и «у кого спрашивать» общие на все варианты
+   * (лимит «раз в ход» считается на срабатывание, а не на вариант).
+   */
+  variants?: EffectTriggerVariant[];
+}
+
+/**
+ * Вариант срабатывания «на выбор»: подпись в вопросе владельцу и то, что
+ * случится, если выбрать его. Поля те же, что у самого срабатывания, и после
+ * выбора вариант исполняется как обычное срабатывание
+ * ({@link resolveTriggerVariant}).
+ */
+export interface EffectTriggerVariant {
+  /** Стабильный id: по нему приходит ответ владельца */
+  id: string;
+  /** Подпись в вопросе и в чате: «Сбить с ног» */
+  label: string;
+  /**
+   * Своё условие доступности строкой словаря срабатываний: не выполнено —
+   * варианта нет в вопросе. Общее условие срабатывания проверяется раньше
+   */
+  condition?: string;
+  /** Свой спасбросок; нет — действия без спасброска */
+  save?: EffectTriggerSave;
+  /** Что сделать, если выбран этот вариант */
+  actions: EffectTriggerAction[];
+  /** Своя цена ресурсом; не хватает ресурса — варианта нет в вопросе */
+  pay?: EffectPay;
+}
+
+/** Больше вариантов в одном срабатывании не бывает: вопрос несёт ещё отказ */
+export const MAX_TRIGGER_VARIANTS = 10;
+
+/** Подпись нового варианта, пока автор не назвал свой */
+export const DEFAULT_TRIGGER_VARIANT_LABEL = 'Вариант';
+
+/** Самая длинная подпись варианта срабатывания */
+export const MAX_TRIGGER_VARIANT_LABEL_LENGTH = 100;
+
+/**
+ * События, на которых варианты не работают: «При действии» выполняет клиент
+ * по нажатию кнопки — там вопрос не задаётся, а выбор одного из эффектов-
+ * кнопок уже даёт группа вариантов эффекта; «носитель накладывает
+ * заклинание» вопросов не задаёт вовсе (сервер о касте не узнаёт).
+ */
+export const VARIANT_UNSUPPORTED_TRIGGER_EVENTS: readonly EffectTriggerEvent[] =
+  ['activate', 'spellCast'];
+
+/**
+ * Есть ли у срабатывания варианты на выбор.
+ *
+ * @param trigger - срабатывание
+ * @param trigger.variants - варианты
+ * @returns `true`, если владельца спросят, какой вариант выполнить
+ */
+export function triggerHasVariants(trigger: {
+  variants?: readonly EffectTriggerVariant[];
+}): boolean {
+  return (trigger.variants?.length ?? 0) > 0;
+}
+
+/**
+ * Срабатывание выбранного варианта: общие поля срабатывания, спасбросок,
+ * действия и цена варианта. Дальше оно идёт обычным конвейером — фазы
+ * «Условия», спасбросок, действия.
+ *
+ * Условие варианта сюда не входит: оно решает только, попадёт ли вариант в
+ * вопрос, а общее условие проверено ещё до вопроса.
+ *
+ * @param trigger - срабатывание с вариантами
+ * @param variant - выбранный вариант
+ * @returns срабатывание без вариантов
+ */
+export function resolveTriggerVariant(
+  trigger: EffectTrigger,
+  variant: EffectTriggerVariant,
+): EffectTrigger {
+  const { variants: _variants, save: _save, pay: _pay, ...common } = trigger;
+
+  return {
+    ...common,
+    actions: variant.actions,
+    ...(variant.save ? { save: variant.save } : {}),
+    ...(variant.pay ? { pay: variant.pay } : {}),
+  };
+}
+
+/** Почему срабатывание с вариантами записать нельзя — текстом для окна */
+export const TRIGGER_VARIANT_ERRORS = {
+  noActions: 'Срабатыванию нужно хотя бы одно действие',
+  commonActions:
+    'У срабатывания с вариантами действия, спасбросок и цена задаются в каждом варианте',
+  event:
+    'Варианты на выбор не работают на этом событии: у «При действии» выбор даёт группа эффектов-кнопок, «накладывает заклинание» вопросов не задаёт',
+  duplicateId: 'Id вариантов срабатывания повторяются',
+  tooMany: `Вариантов не больше ${MAX_TRIGGER_VARIANTS}`,
+} as const;
+
+/**
+ * Что мешает записать срабатывание: нет действий, у срабатывания с
+ * вариантами — свои действия, спасбросок или цена рядом с вариантами, событие
+ * без вопроса владельцу, повтор id. Одно правило у схемы записи и у окна.
+ *
+ * @param trigger - срабатывание
+ * @param trigger.event - событие
+ * @param trigger.actions - свои действия
+ * @param trigger.save - свой спасбросок
+ * @param trigger.pay - своя цена
+ * @param trigger.variants - варианты
+ * @returns текст помехи либо `null`, если записать можно
+ */
+export function explainTriggerVariantsIssue(trigger: {
+  event: EffectTriggerEvent;
+  actions: readonly unknown[];
+  save?: unknown;
+  pay?: unknown;
+  variants?: readonly { id: string }[];
+}): string | null {
+  const variants = trigger.variants ?? [];
+
+  if (variants.length === 0) {
+    return trigger.actions.length > 0 ? null : TRIGGER_VARIANT_ERRORS.noActions;
+  }
+
+  if (
+    trigger.actions.length > 0
+    || trigger.save !== undefined
+    || trigger.pay !== undefined
+  ) {
+    return TRIGGER_VARIANT_ERRORS.commonActions;
+  }
+
+  if (VARIANT_UNSUPPORTED_TRIGGER_EVENTS.includes(trigger.event)) {
+    return TRIGGER_VARIANT_ERRORS.event;
+  }
+
+  if (variants.length > MAX_TRIGGER_VARIANTS) {
+    return TRIGGER_VARIANT_ERRORS.tooMany;
+  }
+
+  return new Set(variants.map((variant) => variant.id)).size < variants.length
+    ? TRIGGER_VARIANT_ERRORS.duplicateId
+    : null;
+}
+
+/**
+ * Ветки срабатывания для проверок и сводок: само срабатывание, а у
+ * срабатывания с вариантами — каждый вариант как срабатывание. Так проверка
+ * «есть ли урон», «какие Сл», «какие отметки» видит действия всех вариантов.
+ *
+ * @param trigger - срабатывание
+ * @returns ветки
+ */
+export function listTriggerBranches(trigger: EffectTrigger): EffectTrigger[] {
+  const { variants } = trigger;
+
+  if (!variants || variants.length === 0) {
+    return [trigger];
+  }
+
+  return variants.map((variant) => resolveTriggerVariant(trigger, variant));
+}
+
+/**
+ * Срабатывание, у которого преобразованы и свои поля, и поля каждого
+ * варианта: Сл источника, токены выбора, привязка формул. Вариант
+ * преобразуется как срабатывание из общих полей и своих спасброска, действий,
+ * цены и условия — и получает обратно только их.
+ *
+ * @param trigger - срабатывание
+ * @param map - преобразование одной ветки
+ * @returns преобразованное срабатывание
+ */
+export function mapTriggerBranches(
+  trigger: EffectTrigger,
+  map: (branch: EffectTrigger) => EffectTrigger,
+): EffectTrigger {
+  const { variants, ...common } = trigger;
+  const mapped = map(common);
+
+  if (!variants || variants.length === 0) {
+    return mapped;
+  }
+
+  const {
+    save: _save,
+    pay: _pay,
+    condition: _condition,
+    ...commonBase
+  } = common;
+
+  return {
+    ...mapped,
+    variants: variants.map((variant): EffectTriggerVariant => {
+      const branch = map({
+        ...commonBase,
+        actions: variant.actions,
+        ...(variant.save ? { save: variant.save } : {}),
+        ...(variant.pay ? { pay: variant.pay } : {}),
+        ...(variant.condition ? { condition: variant.condition } : {}),
+      });
+
+      return {
+        id: variant.id,
+        label: variant.label,
+        ...(branch.condition ? { condition: branch.condition } : {}),
+        ...(branch.save ? { save: branch.save } : {}),
+        actions: branch.actions,
+        ...(branch.pay ? { pay: branch.pay } : {}),
+      };
+    }),
+  };
 }
 
 /**
@@ -1188,8 +1453,15 @@ export type NestedEffectTriggerAction =
   | Exclude<EffectTriggerAction, EffectTriggerApplyConditionAction>
   | Omit<EffectTriggerApplyConditionAction, 'triggers'>;
 
-/** Срабатывание, которое несёт на себе наложенное состояние */
-export interface NestedEffectTrigger extends Omit<EffectTrigger, 'actions'> {
+/**
+ * Срабатывание, которое несёт на себе наложенное состояние. Вариантов на
+ * выбор у него нет: вложенность — на одну ступень, а действия варианта несли
+ * бы свои наложения состояний со своими срабатываниями.
+ */
+export interface NestedEffectTrigger extends Omit<
+  EffectTrigger,
+  'actions' | 'variants'
+> {
   actions: NestedEffectTriggerAction[];
 }
 
@@ -1212,7 +1484,8 @@ export type LegacyTriggerKind = Exclude<
 
 /**
  * Спрашивают ли разрешения перед срабатыванием: явная галочка, цена
- * «Реакция» или цена ресурсом.
+ * «Реакция», цена ресурсом или варианты на выбор (вопрос «какой вариант?»
+ * служит и согласием).
  *
  * Реакция и ресурсы листа — ресурс человека: тратить их за него движок не
  * вправе, поэтому такая цена сама по себе делает срабатывание добровольным.
@@ -1221,11 +1494,12 @@ export type LegacyTriggerKind = Exclude<
  * @returns `true`, если перед срабатыванием спрашивают
  */
 export function triggerAsksPermission(
-  trigger: Pick<EffectTrigger, 'ask' | 'cost' | 'pay'>,
+  trigger: Pick<EffectTrigger, 'ask' | 'cost' | 'pay' | 'variants'>,
 ): boolean {
   return (
     trigger.ask === true
     || trigger.cost === 'reaction'
     || trigger.pay !== undefined
+    || triggerHasVariants(trigger)
   );
 }

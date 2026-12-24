@@ -9,11 +9,15 @@
 
 import type { Ref } from 'vue';
 
-import type { AbilityType, ProficiencyLevel, SkillType } from '@vtt/shared';
+import type { TypedWebSocketClient } from '@vtt/shared';
 import type {
+  AbilityType,
   ActiveEffect,
   ActorClassEntry,
   ActorCounterState,
+  ActorFeatureChoiceReplacement,
+  ChoiceSpellSwap,
+  ChoiceSpellSwapOffer,
   ClassCounterDefinition,
   ClassDefinition,
   ClassFeature,
@@ -29,7 +33,10 @@ import type {
   FormulaContext,
   GrantedSpellSource,
   HitPointMethod,
+  PendingProficiencyGrant,
+  ProficiencyLevel,
   ResolvedGrantedSpell,
+  SkillType,
   SpellGrantKind,
   TakenFeat,
   TakenFeatAnswers,
@@ -43,26 +50,36 @@ import { generateId } from '@vtt/shared';
 import {
   ABILITY_LABELS,
   appendGrantedSpells,
+  applyChoiceSpellSwapRemovals,
+  applyChoiceSpellSwapsToAnswers,
+  applyFeatChoiceSelections,
+  applyFeatDataProficiencies,
   buildCounterFormulaContext,
   buildFeatGrantEffect,
   buildTakenFeat,
   calculateProficiencyBonus,
+  canReplaceClassFeatureChoiceAt,
+  collectChoiceSpellSwapOffers,
   collectClassCounterDefinitions,
   collectClassOptionGrants,
   collectClassSpellListOffers,
-  collectFeatChoiceProficiencies,
   collectFeatGrantedClassSpellRequests,
   collectFeatGrantedSpellSources,
+  collectGrantedSpellAbilityChoices,
   collectGrantedSpellSourcesForClassLevel,
   collectReferenceOptionGrants,
   COUNTER_FORMULA_TOKENS,
   counterAbilityModifierFormula,
   counterDefinitionRest,
+  countIncompleteChoiceSpellSwaps,
   countsTowardPreparedSpells,
   evaluateCounterMaxFormula,
   expandChoiceScaling,
+  expandWeaponProficiencyKeys,
   featChoicePendingCount,
+  featureChoiceReplacementsUpTo,
   findScalingParentFeature,
+  findSubclassDefinition,
   getActorAbilityModifiers,
   getActorProficiencyBonus,
   getAllClassFeatures,
@@ -81,6 +98,8 @@ import {
   isForeignSubclassCounter,
   isReferenceClassFeatureChoices,
   isTakenFeatAnswered,
+  mergeLevelChoiceAnswers,
+  narrowChoiceSpellSwapOffers,
   newClassFeatureChoicesAt,
   openClassFeatureChoices,
   prepareFeatChoices,
@@ -89,14 +108,18 @@ import {
   refreshCounterMaxima,
   refreshFeatCounters,
   resizeCounterCurrent,
+  resolveChoiceSpellSwaps,
   resolveChosenAbilities,
   resolveChosenDamageDefenses,
+  resolveFeatureChoiceKeys,
   SKILLS_LIST,
   toFeatureChoiceKeys,
   withCounterMinimum,
+  withPendingGrantedProficiencies,
   withTakenFeatAnswers,
 } from '@vtt/shared/system/dnd.js';
 
+import { useFeatChoiceSpells } from '../../../../composables/useFeatChoiceSpells';
 import { useFeatChoiceWeapons } from '../../../../composables/useFeatChoiceWeapons';
 import { useSystemDataStore } from '../../../../stores/systemDataStore';
 import {
@@ -115,6 +138,7 @@ import {
   listFeatureEffectIds,
   mergeClassEffects,
 } from '../classEffects';
+import { removeReplacedClassOption } from './classOptionReplacement';
 
 // ── Типы ──────────────────────────────────────────────────────
 
@@ -126,6 +150,7 @@ export type WizardStepKey =
   | 'skills'
   | 'features'
   | 'classSpellList'
+  | 'spellSwap'
   | 'equipment'
   | 'asi';
 
@@ -178,6 +203,12 @@ export interface WizardState {
    * сразу. Взятое на прошлых уровнях лежит в записи класса на листе.
    */
   featureChoices: Record<string, string[]>;
+  /**
+   * Замены взятых раньше вариантов, задуманные ПРЯМО СЕЙЧАС: ключ умения →
+   * что убрать и что взять взамен. Замена необязательная и одна на умение;
+   * пока не названы обе стороны, на лист она не идёт.
+   */
+  featureReplacements: Record<string, WizardFeatureReplacement>;
   asi: WizardAsiState;
   /**
    * Ключи владений инструментами, разобранные на шаге владений. Определение
@@ -209,6 +240,13 @@ export interface WizardState {
   classSpellListModes: Record<string, ClassSpellListMode>;
   /** Заклинания, выбранные из списков класса: ключ умения → id компендиума */
   classSpellListPicks: Record<string, string[]>;
+  /**
+   * Ответы замены заклинаний: ключи «какое заменить» и «на какое» каждой замены
+   * ({@link ChoiceSpellSwapOffer}) → id заклинаний компендиума. Отдельно от
+   * `featDataChoices`: те ложатся в ответы класса как есть, а замена лишь правит
+   * уже сохранённый ответ.
+   */
+  spellSwapSelections: Record<string, string[]>;
 }
 
 /** Как умение кладёт на лист список класса: целиком или только выбранное */
@@ -219,6 +257,14 @@ export type ClassSpellListMode = 'all' | 'chosen';
  * чародея — десятки заклинаний, и класть его без спроса не стоит.
  */
 export const CLASS_SPELL_LIST_DEFAULT_MODE: ClassSpellListMode = 'chosen';
+
+/** Замена одного взятого раньше варианта умения: что убрать и на что заменить */
+export interface WizardFeatureReplacement {
+  /** Ключ убираемого варианта; `null` — замены нет */
+  removedKey: string | null;
+  /** Ключ варианта взамен; `null` — ещё не выбран */
+  addedKey: string | null;
+}
 
 /** Умение класса с указанием источника (базовый класс или подкласс) */
 export interface WizardFeatureItem extends ClassFeature {
@@ -255,6 +301,38 @@ export interface WizardFeatureChoicePick {
   taken: ClassFeatureChoice[];
   /** Умение выдаётся прямо сейчас: выбор показывается в его карточке */
   isGainedNow: boolean;
+}
+
+/**
+ * Замена взятого раньше варианта, которую разрешает этот уровень: колдун 2024
+ * на каждом уровне колдуна может поменять одно воззвание на другое.
+ */
+export interface WizardFeatureReplacementOffer {
+  /** Ключ умения, чей вариант меняют */
+  featureKey: string;
+  /** Название умения — им подписаны записи на листе */
+  featureName: string;
+  /** Название класса или подкласса, откуда умение */
+  sourceName: string;
+  /** Умение подкласса: от этого зависит подпись источника на листе */
+  isSubclass: boolean;
+  /** Умение из записи класса: его эффекты и список заклинаний */
+  feature: ClassFeature;
+  /** Взятые раньше варианты — из них убирают один */
+  removable: ClassFeatureChoice[];
+  /**
+   * Чем можно заменить: открытые на этом уровне и не взятые варианты. Взятые
+   * сюда не идут даже повторяемые — второй ключ того же варианта список не
+   * держит, и такая замена молча только убрала бы прежний.
+   */
+  options: ClassFeatureChoice[];
+}
+
+/** Замена, у которой названы обе стороны */
+interface WizardCompletedReplacement {
+  offer: WizardFeatureReplacementOffer;
+  removed: ClassFeatureChoice;
+  added: ClassFeatureChoice;
 }
 
 /**
@@ -329,6 +407,8 @@ export interface WizardLevelRow {
   isReopened: boolean;
   /** Выбор вариантов умения; null — вариантов умение не предлагает */
   pick: WizardFeatureChoicePick | null;
+  /** Замена взятого варианта; null — на этом уровне замены нет */
+  replacement: WizardFeatureReplacementOffer | null;
   /**
    * Варианты справочного списка умения — показываются для чтения, без выбора.
    * Пусто — списка нет либо из него выбирают ({@link pick}).
@@ -377,6 +457,7 @@ const STEP_DEFINITIONS: Record<WizardStepKey, Omit<WizardStepItem, 'value'>> = {
   skills: { title: 'Навыки' },
   features: { title: 'Умения' },
   classSpellList: { title: 'Заклинания' },
+  spellSwap: { title: 'Замена заклинаний' },
   equipment: { title: 'Снаряжение' },
   asi: { title: 'Характеристики' },
 };
@@ -536,42 +617,38 @@ function pushUniqueValues(target: string[], values: string[]): void {
  * Выборы применяются после безусловных даров: выбор, который поднимает владение
  * до компетентности, обязан видеть уже выданное.
  *
+ * @param sheet - лист персонажа: по нему проверяется «уже владеешь»
  * @param base - владения, к которым дописываются дары
  * @param featData - дары уровня: класса, подкласса и умений
  * @param selections - ответы игрока на выборы даров
  * @returns владения с дарами уровня
  */
 function applyLevelFeatData(
+  sheet: DnDActor,
   base: WizardProficiencies,
   featData: ReadonlyArray<FeatData>,
   selections: Record<string, string[]>,
 ): WizardProficiencies {
   const result = cloneWizardProficiencies(base);
 
+  // Безусловные дары — тем же правилом движка, что у черты и вида
   for (const data of featData) {
-    for (const skill of data.skillProficiencies ?? []) {
-      result.skills[skill] = 'proficient';
-    }
-
-    pushUniqueValues(result.weapons, data.weaponProficiencies ?? []);
-    pushUniqueValues(result.armor, data.armorProficiencies ?? []);
-    pushUniqueValues(result.tools, data.toolProficiencies ?? []);
-    pushUniqueValues(result.languages, data.languages ?? []);
-    pushUniqueValues(result.savingThrows, data.savingThrowProficiencies ?? []);
+    applyFeatDataProficiencies(result, data);
   }
 
+  // Общий с чертой разбор ответов: он знает, что выбор «Компетентности»
+  // (`grants: 'expertise'`) поднимает навык до компетентности. Плоский список
+  // выбранных навыков этого не помнит — с ним выбор плута ложился простым
+  // владением. Флаг «компетентность, если уже владеешь» сверяется с листом, на
+  // который уже легли безусловные дары и навыки мастера
   for (const data of featData) {
-    const chosen = collectFeatChoiceProficiencies(data, selections);
-
-    for (const skill of chosen.skills) {
-      result.skills[skill] = 'proficient';
-    }
-
-    pushUniqueValues(result.weapons, chosen.weapons);
-    pushUniqueValues(result.armor, chosen.armor);
-    pushUniqueValues(result.tools, chosen.tools);
-    pushUniqueValues(result.languages, chosen.languages);
-    pushUniqueValues(result.savingThrows, chosen.savingThrows);
+    applyFeatChoiceSelections(result, data, selections, {
+      ...sheet,
+      system: {
+        ...sheet.system,
+        proficiencies: cloneWizardProficiencies(result),
+      },
+    });
   }
 
   return result;
@@ -766,30 +843,128 @@ function featureOptionRecordName(
  * запись, перезаписанная новыми ключами, потеряла бы взятое раньше. Записи
  * старого вида, где ключ лежит строкой, читаются тем же разбором.
  *
- * @param stored - выборы из записи класса на листе
+ * Повтор сверяется с ИТОГОВЫМ набором, а не с хранимым списком: вариант,
+ * убранный заменой, лежит в списке по-прежнему, и взятый снова он обязан
+ * встать в конец ещё раз — иначе замена прошлого уровня убрала бы и его.
+ *
+ * @param entry - запись класса на листе до уровня
  * @param added - выборы этого уровня
  * @returns выборы умений после уровня
  */
 function mergeFeatureChoices(
-  stored: Record<string, string[]>,
+  entry: ActorClassEntry,
   added: Record<string, string[]>,
 ): Record<string, string[]> {
   const merged: Record<string, string[]> = {};
 
-  for (const [featureKey, keys] of Object.entries(stored ?? {})) {
+  for (const [featureKey, keys] of Object.entries(entry.featureChoices ?? {})) {
     merged[featureKey] = toFeatureChoiceKeys(keys);
   }
 
   for (const [featureKey, keys] of Object.entries(added)) {
-    const before = merged[featureKey] ?? [];
+    const chosen = resolveFeatureChoiceKeys(entry, featureKey);
 
     merged[featureKey] = [
-      ...before,
-      ...keys.filter((key) => !before.includes(key)),
+      ...(merged[featureKey] ?? []),
+      ...keys.filter((key) => !chosen.includes(key)),
     ];
   }
 
   return merged;
+}
+
+/**
+ * Замены вариантов в записи класса после уровня: действующие на прошлом уровне
+ * и сделанные на этом. Замены выше прошлого уровня остались от понижения
+ * уровня — их место занимает то, что игрок решил сейчас.
+ *
+ * @param entry - запись класса на листе до уровня
+ * @param level - получаемый уровень класса
+ * @param replacements - замены, сделанные на этом уровне
+ * @returns поле замен записи; пусто — замен не было и нет
+ */
+function featureChoiceReplacementsField(
+  entry: ActorClassEntry,
+  level: number,
+  replacements: ReadonlyArray<WizardCompletedReplacement>,
+): Pick<ActorClassEntry, 'featureChoiceReplacements'> {
+  const kept = featureChoiceReplacementsUpTo(
+    entry.featureChoiceReplacements,
+    entry.level,
+  );
+
+  const made = replacements.map(
+    (replacement): ActorFeatureChoiceReplacement => ({
+      featureKey: replacement.offer.featureKey,
+      level,
+      removedKey: replacement.removed.key,
+      addedKey: replacement.added.key,
+    }),
+  );
+
+  const all = [...kept, ...made];
+
+  // Поле пишется и пустым, если оно было: иначе замена, оставшаяся от
+  // понижения уровня, пережила бы запись и ожила бы на этом же уровне
+  return all.length > 0 || entry.featureChoiceReplacements
+    ? { featureChoiceReplacements: all }
+    : {};
+}
+
+/**
+ * Дары умения без выборов, до которых персонаж ещё не дорос.
+ *
+ * @param featData - дары умения из справочника
+ * @param level - уровень, который берут сейчас
+ * @returns дары с отобранными выборами
+ */
+function openedFeatData(featData: FeatData, level: number): FeatData {
+  const choices = featData.choices;
+
+  if (!choices?.length) {
+    return featData;
+  }
+
+  // Ступени роста разворачиваются в отдельные выборы со своим уровнем: дальше
+  // их отбирает то же правило, что и выбор, которому уровень задали вручную
+  return {
+    ...featData,
+    choices: expandChoiceScaling(choices).filter(
+      (choice) => !choice.requiredLevel || choice.requiredLevel <= level,
+    ),
+  };
+}
+
+/**
+ * Вопросы даров, которые задают на этом уровне: открытые выборы записи и
+ * характеристика групп выдачи заклинаний, где она на выбор игрока.
+ *
+ * Вопрос про характеристику в сами дары не кладётся: дары уходят на лист, а
+ * выбор характеристики в них означал бы «для всех заклинаний записи».
+ *
+ * @param featData - дары из справочника; у умения их может не быть
+ * @param level - уровень, который берут сейчас
+ * @param ownClassSpells - списки классов, лежащие полем самого умения, мимо
+ *   блоба даров: вопрос про характеристику собирается с обоих мест разом, чтобы
+ *   одинаковый набор не спросили дважды
+ * @returns вопросы даров в порядке показа
+ */
+function openedChoices(
+  featData: FeatData | undefined,
+  level: number,
+  ownClassSpells?: FeatData['grantedClassSpells'],
+): FeatChoice[] {
+  return [
+    ...(featData ? (openedFeatData(featData, level).choices ?? []) : []),
+    ...collectGrantedSpellAbilityChoices({
+      choices: featData?.choices,
+      grantedSpells: featData?.grantedSpells,
+      grantedClassSpells: [
+        ...(featData?.grantedClassSpells ?? []),
+        ...(ownClassSpells ?? []),
+      ],
+    }),
+  ];
 }
 
 /**
@@ -822,11 +997,20 @@ export function useClassWizard(
   resolveOtherClass: (
     entry: ActorClassEntry,
   ) => ClassDefinition | undefined = () => undefined,
+  /**
+   * Сокет для каталога заклинаний компендиума: из него собираются пулы выборов
+   * заклинаний, а замена заклинаний по нему же сверяет, что снимать с листа.
+   * Нет — каталог пуст.
+   */
+  socket: Ref<TypedWebSocketClient | null | undefined> = ref(null),
 ) {
   // ── Контекст ──────────────────────────────────────────────
 
   /** Виды оружия мира — пул выбора оружия */
   const { weaponOptions } = useFeatChoiceWeapons();
+
+  /** Справочники мира: по ним разворачиваются владения оружием класса */
+  const systemDataStore = useSystemDataStore();
 
   /** Это первый класс персонажа (нет ни одного класса) */
   const isFirstClass = computed(() => {
@@ -887,6 +1071,7 @@ export function useClassWizard(
     selectedEquipmentIndex: null,
     subclassKey: null,
     featureChoices: {},
+    featureReplacements: {},
     asi: {
       mode: 'asi',
       abilityIncreases: {},
@@ -897,6 +1082,7 @@ export function useClassWizard(
     featOwnChoices: {},
     classSpellListModes: {},
     classSpellListPicks: {},
+    spellSwapSelections: {},
   });
 
   /** Активный ключ подкласса (выбранный ранее или на текущем шаге) */
@@ -912,11 +1098,7 @@ export function useClassWizard(
       return null;
     }
 
-    return (
-      classDefinition.value.subclasses.find(
-        (subclass) => subclass.key === subKey,
-      ) ?? null
-    );
+    return findSubclassDefinition(classDefinition.value, subKey) ?? null;
   });
 
   /**
@@ -1022,10 +1204,10 @@ export function useClassWizard(
 
     for (const source of featureSources.value) {
       for (const feature of source.features) {
+        // Взятое — с заменами прошлых уровней: убранное воззвание снова
+        // доступно, а взятое взамен второй раз не предлагается
         const takenKeys = new Set(
-          toFeatureChoiceKeys(
-            currentClassEntry.value?.featureChoices?.[feature.key],
-          ),
+          resolveFeatureChoiceKeys(currentClassEntry.value, feature.key),
         );
 
         const options = (openClassFeatureChoices(feature, level) ?? []).filter(
@@ -1063,6 +1245,106 @@ export function useClassWizard(
   });
 
   /**
+   * Замены взятых раньше вариантов, которые разрешает этот уровень.
+   *
+   * Только у умений, где есть что менять и на что: на уровне получения умения
+   * взятого ещё нет, а исчерпанный список заменить нечем. Одно умение — одна
+   * замена: класс с сайта повторяет умение класса на странице подкласса под
+   * тем же ключом, и второе предложение было бы той же заменой дважды.
+   */
+  const featureReplacementOffers = computed(
+    (): WizardFeatureReplacementOffer[] => {
+      const level = nextLevel.value;
+      const offers: WizardFeatureReplacementOffer[] = [];
+
+      for (const source of featureSources.value) {
+        for (const feature of source.features) {
+          if (
+            !canReplaceClassFeatureChoiceAt(feature, level)
+            || offers.some((offer) => offer.featureKey === feature.key)
+          ) {
+            continue;
+          }
+
+          const takenKeys = new Set(
+            resolveFeatureChoiceKeys(currentClassEntry.value, feature.key),
+          );
+
+          const removable = (feature.choices ?? []).filter((choice) =>
+            takenKeys.has(choice.key),
+          );
+
+          const options = (
+            openClassFeatureChoices(feature, level) ?? []
+          ).filter((choice) => !takenKeys.has(choice.key));
+
+          if (!removable.length || !options.length) {
+            continue;
+          }
+
+          offers.push({
+            featureKey: feature.key,
+            featureName: feature.name,
+            sourceName: source.sourceName,
+            isSubclass: source.isSubclass,
+            feature,
+            removable,
+            options,
+          });
+        }
+      }
+
+      return offers;
+    },
+  );
+
+  /**
+   * Замены, у которых названы обе стороны и которые не спорят с новыми
+   * вариантами уровня: один и тот же вариант не берут дважды — новым и взамен.
+   * Недоделанная замена на лист не идёт.
+   */
+  const completedReplacements = computed((): WizardCompletedReplacement[] =>
+    featureReplacementOffers.value.flatMap((offer) => {
+      const state = wizardState.featureReplacements[offer.featureKey];
+
+      const removed = offer.removable.find(
+        (choice) => choice.key === state?.removedKey,
+      );
+
+      const added = offer.options.find(
+        (choice) => choice.key === state?.addedKey,
+      );
+
+      const isPickedAsNew = (
+        wizardState.featureChoices[offer.featureKey] ?? []
+      ).includes(added?.key ?? '');
+
+      return removed && added && !isPickedAsNew
+        ? [{ offer, removed, added }]
+        : [];
+    }),
+  );
+
+  /**
+   * Все начатые замены доведены до конца: убираемое названо — значит, названо
+   * и то, что взамен, и оно не совпало с новым вариантом уровня. Замену можно
+   * не делать вовсе, но начатая наполовину увела бы игрока с уровня без
+   * воззвания.
+   */
+  const areReplacementsComplete = computed(() =>
+    featureReplacementOffers.value.every((offer) => {
+      const state = wizardState.featureReplacements[offer.featureKey];
+
+      return (
+        !state?.removedKey
+        || completedReplacements.value.some(
+          (replacement) => replacement.offer.featureKey === offer.featureKey,
+        )
+      );
+    }),
+  );
+
+  /**
    * Выбранные варианты умения по его ключу — в порядке списка вариантов.
    *
    * @param featureKey - ключ умения
@@ -1091,8 +1373,8 @@ export function useClassWizard(
    * Ключи выборов при этом сужаются до области варианта, иначе два манёвра со
    * своим «выбери навык» слились бы в один вопрос на двоих.
    */
-  const selectedOptionGrants = computed<ClassOptionGrant[]>(() =>
-    featureChoicePicks.value.flatMap((pick) =>
+  const selectedOptionGrants = computed<ClassOptionGrant[]>(() => [
+    ...featureChoicePicks.value.flatMap((pick) =>
       // Варианты берутся из самого предложения, а не поиском умения по ключу:
       // ключ умения уникален не всегда — у класса с сайта умение класса и
       // умение подкласса носят один ключ («Таинственные воззвания» повторены на
@@ -1104,7 +1386,18 @@ export function useClassWizard(
         selectedChoicesFor(pick.featureKey).map((choice) => choice.key),
       ),
     ),
-  );
+    // Вариант, взятый взамен, выдаёт то же, что и выбранный новым: его дары,
+    // эффекты, заклинания и вопросы идут тем же путём
+    ...completedReplacements.value.flatMap((replacement) =>
+      collectClassOptionGrants(
+        {
+          key: replacement.offer.featureKey,
+          choices: replacement.offer.options,
+        },
+        [replacement.added.key],
+      ),
+    ),
+  ]);
 
   /** Дары выбранных вариантов по ключу «умение:вариант» — их ищет сборка записей. */
   const optionGrantByKey = computed(() => {
@@ -1218,19 +1511,29 @@ export function useClassWizard(
    * По ним эффекты умений читают выбор токеном `@choice.<ключ>` («Гримуар
    * монстров»: умения подкласса смотрят типы, выбранные в базовом классе).
    *
+   * Ключи, исправленные заменой заклинаний, сливаются с ответами уровня, а не
+   * затираются ими: иначе новая ступень того же выбора унесла бы и замену, и
+   * всё выбранное раньше.
+   *
    * @param previous - ответы прошлых уровней
+   * @param mergedKeys - ключи, у которых ответ уровня добавляется к прошлому
    * @returns поле `choiceAnswers` либо пусто, если ответов нет
    */
   function classChoiceAnswersField(
     previous: Record<string, string[]> | undefined,
+    mergedKeys: ReadonlySet<string> = new Set(),
   ): { choiceAnswers?: Record<string, string[]> } {
-    const answers: Record<string, string[]> = { ...previous };
+    const levelAnswers = Object.fromEntries(
+      Object.entries(wizardState.featDataChoices).filter(
+        ([key, values]) => !isClassOptionChoiceKey(key) && values.length > 0,
+      ),
+    );
 
-    for (const [key, values] of Object.entries(wizardState.featDataChoices)) {
-      if (!isClassOptionChoiceKey(key) && values.length > 0) {
-        answers[key] = [...values];
-      }
-    }
+    const answers = mergeLevelChoiceAnswers(
+      previous ?? {},
+      levelAnswers,
+      mergedKeys,
+    );
 
     return Object.keys(answers).length > 0 ? { choiceAnswers: answers } : {};
   }
@@ -1512,30 +1815,6 @@ export function useClassWizard(
   });
 
   /**
-   * Дары умения без выборов, до которых персонаж ещё не дорос.
-   *
-   * @param featData - дары умения из справочника
-   * @param level - уровень, который берут сейчас
-   * @returns дары с отобранными выборами
-   */
-  function openedFeatData(featData: FeatData, level: number): FeatData {
-    const choices = featData.choices;
-
-    if (!choices?.length) {
-      return featData;
-    }
-
-    // Ступени роста разворачиваются в отдельные выборы со своим уровнем: дальше
-    // их отбирает то же правило, что и выбор, которому уровень задали вручную
-    return {
-      ...featData,
-      choices: expandChoiceScaling(choices).filter(
-        (choice) => !choice.requiredLevel || choice.requiredLevel <= level,
-      ),
-    };
-  }
-
-  /**
    * Выборы даров уровня, разложенные по строкам, которые их спрашивают.
    *
    * Разбор у каждой строки свой (`prepareFeatChoices`, порядок как у черты:
@@ -1576,7 +1855,7 @@ export function useClassWizard(
     if (level === 1 && classDef.featData) {
       push(
         `${OWN_GRANTS_ROW_PREFIX}${classDef.key}`,
-        openedFeatData(classDef.featData, level).choices,
+        openedChoices(classDef.featData, level),
       );
     }
 
@@ -1585,14 +1864,19 @@ export function useClassWizard(
     if (wizardState.subclassKey && subclassDef?.featData) {
       push(
         `${OWN_GRANTS_ROW_PREFIX}${subclassDef.key}`,
-        openedFeatData(subclassDef.featData, level).choices,
+        openedChoices(subclassDef.featData, level),
       );
     }
 
     for (const feature of levelFeatures.value) {
-      if (!feature.isInformationalOnly && feature.featData) {
-        push(feature.key, openedFeatData(feature.featData, level).choices);
+      if (feature.isInformationalOnly) {
+        continue;
       }
+
+      push(
+        feature.key,
+        openedChoices(feature.featData, level, feature.grantedClassSpells),
+      );
     }
 
     for (const source of reopenedChoiceSources.value) {
@@ -1604,7 +1888,7 @@ export function useClassWizard(
     // вопросами ниоткуда
     for (const grant of levelOptionGrants.value) {
       if (grant.featData) {
-        push(grant.featureKey, openedFeatData(grant.featData, level).choices);
+        push(grant.featureKey, openedChoices(grant.featData, level));
       }
     }
 
@@ -1715,6 +1999,127 @@ export function useClassWizard(
       ...actor.value,
       system: { ...actor.value.system, classes },
     };
+  });
+
+  /** Навыки, названные умениями этого уровня, одним списком */
+  const chosenFeatureSkills = computed<SkillType[]>(() =>
+    Object.values(wizardState.selectedFeatureSkills).flat(),
+  );
+
+  /** Все навыки, отмеченные в этом мастере: класса и названные умениями */
+  const wizardChosenSkills = computed<SkillType[]>(() => [
+    ...wizardState.selectedSkills,
+    ...chosenFeatureSkills.value,
+  ]);
+
+  /**
+   * Владения оружием, которые даёт сам класс: стартовые у первого класса,
+   * сокращённые у мультикласса, на повышении уровня — никаких. Ключи категорий
+   * и «категория со свойством» развёрнуты по справочнику мира в конкретные виды.
+   */
+  const classWeaponGrants = computed<string[]>(() => {
+    const classDef = classDefinition.value;
+
+    if (!classDef) {
+      return [];
+    }
+
+    if (isFirstClass.value) {
+      return expandWeaponProficiencyKeys(
+        classDef.weaponProficiencies,
+        systemDataStore.weaponBaseTypes,
+      );
+    }
+
+    if (isMulticlass.value) {
+      return expandWeaponProficiencyKeys(
+        getMulticlassProficiencies(classDef)?.weapons ?? [],
+        systemDataStore.weaponBaseTypes,
+      );
+    }
+
+    return [];
+  });
+
+  /**
+   * Безусловные владения самого класса, которые мастер выдаст по «Готово»:
+   * навыки шага навыков и умений, оружие, инструменты шага владений и — у
+   * первого класса — спасброски. Доспехи сюда не идут: выборов по ним нет.
+   */
+  const classPendingGrant = computed<PendingProficiencyGrant>(() => {
+    const isNewClass = isFirstClass.value || isMulticlass.value;
+
+    return {
+      skillProficiencies: wizardChosenSkills.value,
+      weaponProficiencies: classWeaponGrants.value,
+      toolProficiencies: isNewClass ? wizardState.toolProficiencies : [],
+      savingThrowProficiencies:
+        isFirstClass.value && classDefinition.value
+          ? classDefinition.value.savingThrowProficiencies
+          : [],
+    };
+  });
+
+  /** Всё, что мастер выдаст без выбора: сам класс и дары уровня */
+  const wizardPendingGrants = computed<PendingProficiencyGrant[]>(() => [
+    classPendingGrant.value,
+    ...levelFeatData.value,
+  ]);
+
+  /**
+   * Лист для пулов выборов уровня: на него уже легло всё, что мастер выдаст сам.
+   * «Компетентность» плута просит навык, которым персонаж владеет, «Оружейные
+   * приёмы» — оружие, которым он владеет, а «Ученик войны» — инструмент, которым
+   * не владеет; всё это ложится на лист только по «Готово» — по сохранённому
+   * листу пул был бы пуст или предлагал уже выданное.
+   */
+  const choiceActor = computed((): DnDActor =>
+    withPendingGrantedProficiencies(actor.value, wizardPendingGrants.value),
+  );
+
+  /**
+   * Наибольший круг ячеек на получаемом уровне — граница выбора «не выше
+   * доступных ячеек» («Магические открытия» барда). По листу с новым уровнем:
+   * на 6 уровне барда это 3 круг, хотя на листе ещё пятый уровень и второй круг.
+   */
+  const featChoiceMaxSpellSlotLevel = computed(() =>
+    getMaxSpellSlotLevel(pendingActor.value),
+  );
+
+  /**
+   * Замены заклинаний, которые можно сделать на этом уровне: у умений класса и
+   * подкласса, взятых раньше, чей выбор заклинаний разрешает менять одно на
+   * уровень. Только при повышении уровня уже взятого класса — у нового класса
+   * выбирать раньше было нечего.
+   *
+   * Ещё не сужены по листу ({@link spellSwapOffers}): по ним грузится каталог и
+   * решается, есть ли шаг замены, — а сузить без каталога нечем.
+   */
+  const spellSwapCandidates = computed((): ChoiceSpellSwapOffer[] => {
+    const classDef = classDefinition.value;
+    const classEntry = currentClassEntry.value;
+
+    if (!classDef || !classEntry) {
+      return [];
+    }
+
+    const features = [
+      ...classDef.features,
+      ...(activeSubclass.value?.features ?? []),
+    ].filter((feature) => !feature.isInformationalOnly);
+
+    return collectChoiceSpellSwapOffers(
+      features.map((feature) => ({
+        featureKey: feature.key,
+        featureName: feature.name,
+        featureLevel: feature.level,
+        featData: feature.featData,
+      })),
+      classEntry.choiceAnswers ?? {},
+      nextLevel.value,
+      // Взятое в шаге умений этого уровня взамен второй раз не берут
+      wizardState.featDataChoices,
+    );
   });
 
   /**
@@ -1854,7 +2259,11 @@ export function useClassWizard(
     return isTakenFeatAnswered(
       taken,
       wizardState.featOwnChoices,
-      pendingActor.value,
+      // Владения мастера — по той же причине, что у choiceActor
+      withPendingGrantedProficiencies(
+        pendingActor.value,
+        wizardPendingGrants.value,
+      ),
       { weapons: weaponOptions.value },
       featChoiceProficiencyBonus.value,
     );
@@ -1949,6 +2358,7 @@ export function useClassWizard(
       row: Omit<
         WizardLevelRow,
         | 'pick'
+        | 'replacement'
         | 'referenceChoices'
         | 'referenceGrantNames'
         | 'choices'
@@ -1957,6 +2367,11 @@ export function useClassWizard(
       >,
     ): void => {
       const pick = picks.find((entry) => entry.featureKey === row.key) ?? null;
+
+      const replacement =
+        featureReplacementOffers.value.find(
+          (entry) => entry.featureKey === row.key,
+        ) ?? null;
 
       const referenceChoices =
         referenceChoicesByFeature.value.get(row.key) ?? [];
@@ -1987,6 +2402,7 @@ export function useClassWizard(
       rows.push({
         ...row,
         pick,
+        replacement,
         referenceChoices,
         referenceGrantNames,
         choices,
@@ -2050,6 +2466,26 @@ export function useClassWizard(
         isSubclass: pick.isSubclass,
         isOwnGrants: false,
         isReopened: !pick.isGainedNow,
+        skillChoice: null,
+      });
+    }
+
+    // Замена взятого варианта у умения, которое на этом уровне ничего нового не
+    // спрашивает: колдун меняет воззвание и на уровнях, где новых не берёт
+    for (const offer of featureReplacementOffers.value) {
+      if (rows.some((row) => row.key === offer.featureKey)) {
+        continue;
+      }
+
+      push({
+        key: offer.featureKey,
+        name: offer.featureName,
+        level: offer.feature.level,
+        description: offer.feature.description,
+        sourceName: offer.sourceName,
+        isSubclass: offer.isSubclass,
+        isOwnGrants: false,
+        isReopened: true,
         skillChoice: null,
       });
     }
@@ -2132,7 +2568,7 @@ export function useClassWizard(
         (choice) =>
           featChoicePendingCount(
             choice,
-            actor.value,
+            choiceActor.value,
             {
               selections: wizardState.featDataChoices,
               weapons: weaponOptions.value,
@@ -2167,9 +2603,69 @@ export function useClassWizard(
     ...takenFeats.value.flatMap((taken) => taken.ownChoices),
   ]);
 
-  /** Навыки, названные умениями этого уровня, одним списком */
-  const chosenFeatureSkills = computed<SkillType[]>(() =>
-    Object.values(wizardState.selectedFeatureSkills).flat(),
+  /**
+   * Выборы, ради которых грузится каталог заклинаний: выборы уровня и вопросы
+   * «на какое заклинание» у замен — замене каталог нужен и для названий
+   * выбранного раньше.
+   */
+  const spellCatalogChoices = computed<FeatChoice[]>(() => [
+    ...allPreparedFeatChoices.value,
+    ...spellSwapCandidates.value.map((offer) => offer.takeChoice),
+  ]);
+
+  /**
+   * Каталог заклинаний для выборов уровня: «Договор Гримуара» даёт выбрать три
+   * заговора, и без каталога такой вопрос остался бы без вариантов вовсе.
+   */
+  const { spells: featChoiceSpells } = useFeatChoiceSpells(
+    socket,
+    spellCatalogChoices,
+    packId,
+  );
+
+  /**
+   * Замены, у которых «что заменить» сужено до заклинаний, лежащих на листе
+   * выдачей своего умения: ответ класса под общим ключом мог прийти и от
+   * другого умения.
+   */
+  const spellSwapOffers = computed((): ChoiceSpellSwapOffer[] =>
+    narrowChoiceSpellSwapOffers(
+      spellSwapCandidates.value,
+      actor.value.spells ?? [],
+      featChoiceSpells.value,
+    ),
+  );
+
+  /**
+   * Замены, названные целиком и допустимые: взятое сверено с пулом «на
+   * какое» на получаемом уровне.
+   */
+  const completedSpellSwaps = computed((): ChoiceSpellSwap[] =>
+    resolveChoiceSpellSwaps(
+      spellSwapOffers.value,
+      wizardState.spellSwapSelections,
+      {
+        actor: choiceActor.value,
+        context: {
+          spells: featChoiceSpells.value,
+          weapons: weaponOptions.value,
+          maxSpellSlotLevel: featChoiceMaxSpellSlotLevel.value,
+        },
+      },
+    ),
+  );
+
+  /**
+   * Замены, у которых с листа правда уходит заклинание. Только они выдают новое
+   * и правят ответ: замена, которой снять нечего, оставила бы на листе оба.
+   */
+  const appliedSpellSwaps = computed(
+    (): ChoiceSpellSwap[] =>
+      applyChoiceSpellSwapRemovals(
+        actor.value.spells ?? [],
+        completedSpellSwaps.value,
+        featChoiceSpells.value,
+      ).appliedSwaps,
   );
 
   /** У каждого умения набрано столько навыков, сколько оно просит */
@@ -2228,7 +2724,11 @@ export function useClassWizard(
     // умений: «Посвящённый в магию» вместо повышения характеристик обязан
     // положить свои заговоры в книгу
     return [
-      ...collectGrantedSpellSourcesForClassLevel(allFeatures, nextLevel.value),
+      ...collectGrantedSpellSourcesForClassLevel(
+        allFeatures,
+        nextLevel.value,
+        wizardState.featDataChoices,
+      ),
       // Заклинания из блоков даров уровня — класса, подкласса, умений и
       // выбранных вариантов: и выданные без выбора, и названные самим игроком
       // («Договор Гримуара» даёт выбрать три заговора). Тем же кодом, что у
@@ -2256,6 +2756,18 @@ export function useClassWizard(
         collectFeatGrantedSpellSources(feat, pendingActor.value).map(
           asFeatGrant,
         ),
+      ),
+      // Заклинания, взятые заменой: тем же путём, что и выбранные в умении, —
+      // подписаны его названием, с его отметкой «Подготавливать не нужно»
+      ...appliedSpellSwaps.value.flatMap((swap) =>
+        collectFeatGrantedSpellSources(
+          {
+            name: swap.featureName,
+            featData: { type: 'feat', choices: [swap.takeChoice] },
+            choices: { [swap.takeChoice.key]: [swap.takeSpellId] },
+          },
+          pendingActor.value,
+        ).map(asClassGrant),
       ),
     ].map((source) => ({
       ...source,
@@ -2323,6 +2835,7 @@ export function useClassWizard(
         before: classPreparedValue(actor.value, classDef),
         after: classPreparedValue(pendingActor.value, classDef),
       },
+      wizardState.featDataChoices,
     );
 
     // Список класса собирается из пака самой записи класса — как и остальная
@@ -2536,6 +3049,12 @@ export function useClassWizard(
       });
     }
 
+    // Замена заклинаний — после умений и списков: игрок уже видит, что уровень
+    // дал, и решает, менять ли выбранное раньше
+    if (spellSwapCandidates.value.length > 0) {
+      steps.push({ value: 'spellSwap', ...STEP_DEFINITIONS.spellSwap });
+    }
+
     // Стартовое снаряжение берут один раз — при взятии класса на 1 уровне
     if (isFirstClass.value && (classDef.startingEquipment?.length ?? 0) > 0) {
       steps.push({ value: 'equipment', ...STEP_DEFINITIONS.equipment });
@@ -2592,6 +3111,8 @@ export function useClassWizard(
         // получив того, что умение выдаёт
         return (
           variantsChosen
+          // Замена необязательна, но начатая должна быть доведена до конца
+          && areReplacementsComplete.value
           && areFeatChoicesComplete.value
           && areFeatureSkillsComplete.value
           // Черта, взятая в умении, спрашивает своё здесь же
@@ -2616,6 +3137,15 @@ export function useClassWizard(
 
         return totalIncrease === 2;
       }
+      // Замена необязательна, но сделанная наполовину держит шаг: убранное без
+      // взятого взамен пропало бы с листа молча
+      case 'spellSwap':
+        return (
+          countIncompleteChoiceSpellSwaps(
+            spellSwapOffers.value,
+            wizardState.spellSwapSelections,
+          ) === 0
+        );
       // Информационные шаги — всегда можно перейти
       case 'savingThrows':
       case 'proficiencies':
@@ -2661,12 +3191,14 @@ export function useClassWizard(
     wizardState.selectedEquipmentIndex = null;
     wizardState.subclassKey = null;
     wizardState.featureChoices = {};
+    wizardState.featureReplacements = {};
     wizardState.featDataChoices = {};
     wizardState.featOwnChoices = {};
     wizardState.asi = { mode: 'asi', abilityIncreases: {}, featKey: null };
     wizardState.toolProficiencies = [];
     wizardState.classSpellListModes = {};
     wizardState.classSpellListPicks = {};
+    wizardState.spellSwapSelections = {};
   }
 
   // Класс приходит и ПОСЛЕ открытия: мастер открывается со скелетоном, пока
@@ -2698,7 +3230,78 @@ export function useClassWizard(
 
     const systemUpdates: Partial<DnDActor['system']> = {};
     const rootUpdates: Partial<DnDActor> = {};
-    const classes = [...(actor.value.system.classes || [])];
+
+    // Заменённые варианты снимаются с листа ДО того, как на него ляжет
+    // уровень: вариант взамен может выдать то же владение, и снятие после
+    // забрало бы и его. Дальше уровень собирается поверх листа без них
+    const replacements = completedReplacements.value;
+    const removedOptionRecords = new Map<string, AppliedFeatFeature>();
+
+    let sheet: DnDActor = actor.value;
+
+    for (const replacement of replacements) {
+      const removal = removeReplacedClassOption(sheet, {
+        classKey: classDef.key,
+        featureKey: replacement.offer.featureKey,
+        option: replacement.removed,
+        recordName: featureOptionRecordName(
+          replacement.offer.featureName,
+          replacement.removed.name,
+        ),
+        grantedBy: featureGrantedBy(
+          classDef.name,
+          replacement.offer.isSubclass,
+          replacement.offer.sourceName,
+        ),
+      });
+
+      if (removal.removedRecord) {
+        removedOptionRecords.set(
+          replacement.offer.featureKey,
+          removal.removedRecord,
+        );
+      }
+
+      sheet = {
+        ...sheet,
+        features: removal.features,
+        activeEffects: removal.activeEffects,
+        spells: removal.spells,
+        system: {
+          ...sheet.system,
+          proficiencies: removal.proficiencies,
+          classCounters: removal.classCounters,
+        },
+      };
+    }
+
+    // Заклинания, убранные заменой, уходят с листа сразу: взятое взамен ляжет
+    // общей выдачей уровня ниже. Только применимые замены — те же, по которым
+    // выдаётся новое заклинание
+    const swapRemoval = applyChoiceSpellSwapRemovals(
+      sheet.spells ?? [],
+      appliedSpellSwaps.value,
+      featChoiceSpells.value,
+    );
+
+    const spellSwaps = swapRemoval.appliedSwaps;
+
+    if (spellSwaps.length > 0) {
+      sheet = { ...sheet, spells: swapRemoval.spells };
+      rootUpdates.spells = sheet.spells;
+    }
+
+    // Снятое обязано дойти до листа, даже если уровень ничего не добавит в те
+    // же списки: дальше они пишутся, только когда в них что-то прибавилось
+    if (replacements.length > 0) {
+      rootUpdates.features = sheet.features;
+      rootUpdates.activeEffects = sheet.activeEffects;
+      rootUpdates.spells = sheet.spells;
+      systemUpdates.proficiencies = sheet.system.proficiencies;
+      systemUpdates.classCounters = sheet.system.classCounters;
+    }
+
+    const classes = [...(sheet.system.classes || [])];
 
     const existingIndex = classes.findIndex(
       (entry) => entry.classKey === classDef.key,
@@ -2714,11 +3317,7 @@ export function useClassWizard(
       wizardState.subclassKey
       || (existingIndex !== -1 ? classes[existingIndex].subclassKey : null);
 
-    const chosenSubclass = chosenSubclassKey
-      ? classDef.subclasses.find(
-          (subclass) => subclass.key === chosenSubclassKey,
-        )
-      : undefined;
+    const chosenSubclass = findSubclassDefinition(classDef, chosenSubclassKey);
 
     const effectiveSpellcasting =
       classDef.spellcasting ?? chosenSubclass?.spellcasting ?? null;
@@ -2739,10 +3338,23 @@ export function useClassWizard(
           },
         ],
         featureChoices: mergeFeatureChoices(
-          classes[existingIndex].featureChoices,
+          classes[existingIndex],
           wizardState.featureChoices,
         ),
-        ...classChoiceAnswersField(classes[existingIndex].choiceAnswers),
+        ...featureChoiceReplacementsField(
+          classes[existingIndex],
+          levelGained,
+          replacements,
+        ),
+        // Замена заклинаний правит уже сохранённый ответ: по нему следующий
+        // уровень предложит новую замену
+        ...classChoiceAnswersField(
+          applyChoiceSpellSwapsToAnswers(
+            classes[existingIndex].choiceAnswers ?? {},
+            spellSwaps,
+          ),
+          new Set(spellSwaps.map((swap) => swap.choiceKey)),
+        ),
         ...(effectiveSpellcasting && !classes[existingIndex].spellcastingAbility
           ? {
               spellcastingAbility: effectiveSpellcasting.ability,
@@ -2791,7 +3403,7 @@ export function useClassWizard(
 
     // Ресурсы чужих подклассов этого класса снимаются: они могли попасть на
     // лист только той же ошибкой, и повышение уровня — момент прибраться
-    const existingCounters = (actor.value.system.classCounters ?? []).filter(
+    const existingCounters = (sheet.system.classCounters ?? []).filter(
       (counter) =>
         !isForeignSubclassCounter(counter, classDef.key, chosenSubclassKey),
     );
@@ -2807,8 +3419,8 @@ export function useClassWizard(
       // суммарному уровню и классу не принадлежит
       const counterContext: FormulaContext = {
         ...buildCounterFormulaContext({
-          ...actor.value,
-          system: { ...actor.value.system, classes },
+          ...sheet,
+          system: { ...sheet.system, classes },
         }),
         level: classLevel,
         // Тот же уровень своим именем: формула компендиума, написанная через
@@ -2887,13 +3499,13 @@ export function useClassWizard(
     // Уровень уже новый: формулы ресурсов (`@prof`, `@level`) обязаны считать
     // от него, иначе очки удачи вырастут только со следующим повышением
     const leveledActor = {
-      ...actor.value,
-      system: { ...actor.value.system, ...systemUpdates },
+      ...sheet,
+      system: { ...sheet.system, ...systemUpdates },
     };
 
     systemUpdates.classCounters = refreshFeatCounters(
       leveledActor,
-      systemUpdates.classCounters ?? actor.value.system.classCounters ?? [],
+      systemUpdates.classCounters ?? sheet.system.classCounters ?? [],
     );
 
     // Свои ресурсы игрока с формулой максимума растут по той же причине: их
@@ -2905,8 +3517,7 @@ export function useClassWizard(
 
     // Владения — обновляем proficiencies при добавлении нового класса
     if (isFirstClass.value || isMulticlass.value) {
-      const existingProf = actor.value.system.proficiencies;
-      const systemStore = useSystemDataStore();
+      const existingProf = sheet.system.proficiencies;
 
       /**
        * Разворачивает список владений доспехами: заменяет категории
@@ -2919,32 +3530,7 @@ export function useClassWizard(
         const result = new Set<string>();
 
         for (const item of items) {
-          const matchedTypes = systemStore.armorBaseTypes.filter(
-            (baseType) => baseType.category === item || baseType.key === item,
-          );
-
-          if (matchedTypes.length > 0) {
-            matchedTypes.forEach((baseType) => result.add(baseType.key));
-          } else {
-            result.add(item);
-          }
-        }
-
-        return Array.from(result);
-      };
-
-      /**
-       * Разворачивает список владений оружием: заменяет категории
-       * (напр. «simple») на конкретные ключи базовых типов оружия.
-       *
-       * @param items - список ключей категорий или конкретного оружия
-       * @returns Плоский список ключей базовых типов оружия без дубликатов
-       */
-      const unpackWeapons = (items: string[]) => {
-        const result = new Set<string>();
-
-        for (const item of items) {
-          const matchedTypes = systemStore.weaponBaseTypes.filter(
+          const matchedTypes = systemDataStore.armorBaseTypes.filter(
             (baseType) => baseType.category === item || baseType.key === item,
           );
 
@@ -2967,6 +3553,11 @@ export function useClassWizard(
         skills: { ...(existingProf?.skills ?? {}) },
       };
 
+      // Оружие класса (стартовое или мультикласса) — тем же списком, по
+      // которому мастер собирал пул «Оружейных приёмов»: что предложили
+      // выбрать, то и выдаётся
+      pushUniqueValues(proficiencies.weapons, classWeaponGrants.value);
+
       if (isFirstClass.value) {
         // Первый класс — полные стартовые владения
         const armorList = unpackArmor(classDef.armorProficiencies);
@@ -2974,14 +3565,6 @@ export function useClassWizard(
         for (const armor of armorList) {
           if (!proficiencies.armor.includes(armor)) {
             proficiencies.armor.push(armor);
-          }
-        }
-
-        const weaponList = unpackWeapons(classDef.weaponProficiencies);
-
-        for (const weapon of weaponList) {
-          if (!proficiencies.weapons.includes(weapon)) {
-            proficiencies.weapons.push(weapon);
           }
         }
 
@@ -3012,14 +3595,6 @@ export function useClassWizard(
             }
           }
 
-          const weaponList = unpackWeapons(multiProf.weapons);
-
-          for (const weapon of weaponList) {
-            if (!proficiencies.weapons.includes(weapon)) {
-              proficiencies.weapons.push(weapon);
-            }
-          }
-
           for (const tool of wizardState.toolProficiencies) {
             if (!proficiencies.tools.includes(tool)) {
               proficiencies.tools.push(tool);
@@ -3041,7 +3616,7 @@ export function useClassWizard(
     // Навыки от умения — своим блоком: их дают и на повышении уровня, когда
     // блок стартовых владений выше не выполняется
     if (chosenFeatureSkills.value.length > 0) {
-      const existingProf = actor.value.system.proficiencies;
+      const existingProf = sheet.system.proficiencies;
 
       const skills = {
         ...(systemUpdates.proficiencies?.skills ?? existingProf?.skills ?? {}),
@@ -3070,7 +3645,8 @@ export function useClassWizard(
     // разбор ответов общий с ней — второй бы разошёлся с первым
     if (levelFeatData.value.length > 0) {
       systemUpdates.proficiencies = applyLevelFeatData(
-        systemUpdates.proficiencies ?? actor.value.system.proficiencies,
+        sheet,
+        systemUpdates.proficiencies ?? sheet.system.proficiencies,
         levelFeatData.value,
         wizardState.featDataChoices,
       );
@@ -3120,10 +3696,7 @@ export function useClassWizard(
           flags: [],
         };
 
-        rootUpdates.activeEffects = [
-          ...(actor.value.activeEffects ?? []),
-          asiEffect,
-        ];
+        rootUpdates.activeEffects = [...(sheet.activeEffects ?? []), asiEffect];
       }
     }
 
@@ -3156,8 +3729,8 @@ export function useClassWizard(
         source.featData,
         CLASS_GRANT_EFFECT_PRESENTATION,
         {
-          acquisitionLevel: getTotalLevel(actor.value.system.classes) + 1,
-          walkSpeed: actor.value.system.movement?.walk,
+          acquisitionLevel: getTotalLevel(sheet.system.classes) + 1,
+          walkSpeed: sheet.system.movement?.walk,
           chosenDamageDefenses: resolveChosenDamageDefenses(
             source.featData,
             wizardState.featDataChoices,
@@ -3179,8 +3752,7 @@ export function useClassWizard(
     }
 
     if (declaredEffects.length > 0) {
-      const before =
-        rootUpdates.activeEffects ?? actor.value.activeEffects ?? [];
+      const before = rootUpdates.activeEffects ?? sheet.activeEffects ?? [];
 
       const merged = mergeClassEffects(before, declaredEffects);
 
@@ -3196,10 +3768,7 @@ export function useClassWizard(
       0,
     );
 
-    const raisedToken = raiseTokenDarkvision(
-      actor.value.token,
-      featDataDarkvision,
-    );
+    const raisedToken = raiseTokenDarkvision(sheet.token, featDataDarkvision);
 
     if (raisedToken) {
       rootUpdates.token = raisedToken;
@@ -3215,9 +3784,10 @@ export function useClassWizard(
     if (
       levelFeatures.value.length > 0
       || reopenedPicks.length > 0
+      || replacements.length > 0
       || referenceOptions.value.length > 0
     ) {
-      const newFeatures = [...(actor.value.features || [])];
+      const newFeatures = [...(sheet.features || [])];
       // Название класса берётся до вложенной функции: внутри неё TypeScript
       // уже не помнит, что запись класса проверена на существование
       const className = classDef.name;
@@ -3373,6 +3943,42 @@ export function useClassWizard(
         }
       }
 
+      // Варианты, взятые взамен: запись — на уровне замены, как у добора. Если
+      // убранная запись стояла вместо записи самого умения (вариант взят на
+      // его уровне), новая наследует его эффекты и список заклинаний — иначе
+      // строка умения потеряла бы на листе ссылку на свой эффект
+      for (const replacement of replacements) {
+        const { feature } = replacement.offer;
+        const removedRecord = removedOptionRecords.get(feature.key);
+
+        const featureEffectIds = listFeatureEffectIds(
+          classKey,
+          feature.activeEffects,
+        );
+
+        const carriesFeatureEffects = featureEffectIds.some((effectId) =>
+          removedRecord?.effectIds?.includes(effectId),
+        );
+
+        const carriesSpellList = Boolean(
+          feature.featData?.spellList && removedRecord?.featData?.spellList,
+        );
+
+        pushFeature(
+          featureOptionRecordName(
+            replacement.offer.featureName,
+            replacement.added.name,
+          ),
+          replacement.added.description,
+          nextLevel.value,
+          replacement.offer.isSubclass,
+          replacement.offer.sourceName,
+          optionGrantByKey.value.get(`${feature.key}:${replacement.added.key}`),
+          carriesSpellList ? feature.featData?.spellList : undefined,
+          carriesFeatureEffects ? feature.activeEffects : undefined,
+        );
+      }
+
       // Варианты справочных списков: выбирать их не нужно, а механика у
       // варианта своя — запись варианта несёт её так же, как запись выбранного.
       // Само умение при этом остаётся на листе своей записью (выше): вариант
@@ -3388,7 +3994,7 @@ export function useClassWizard(
         );
       }
 
-      if (newFeatures.length > actor.value.features?.length) {
+      if (newFeatures.length > sheet.features?.length) {
         rootUpdates.features = newFeatures;
 
         // Ресурсы выбранных вариантов: у варианта они лежат ВНУТРИ его даров —
@@ -3398,11 +4004,11 @@ export function useClassWizard(
         // уровень, иначе ресурс застрял бы на значении прошлого
         systemUpdates.classCounters = refreshFeatCounters(
           {
-            ...actor.value,
+            ...sheet,
             ...rootUpdates,
-            system: { ...actor.value.system, ...systemUpdates },
+            system: { ...sheet.system, ...systemUpdates },
           },
-          systemUpdates.classCounters ?? actor.value.system.classCounters ?? [],
+          systemUpdates.classCounters ?? sheet.system.classCounters ?? [],
         );
       }
     }
@@ -3414,7 +4020,7 @@ export function useClassWizard(
     // правило одно на создание, повышение уровня и мультикласс
     if (resolvedGrantedSpells.length > 0) {
       rootUpdates.spells = appendGrantedSpells(
-        actor.value.spells ?? [],
+        sheet.spells ?? [],
         resolvedGrantedSpells,
         undefined,
         { limit: preparedSpellsLimit.value },
@@ -3428,12 +4034,12 @@ export function useClassWizard(
     // добавлены выше вместе с заклинаниями умений
     if (chosenCompendiumFeats.value.length > 0) {
       let intermediate: DnDActor = {
-        ...actor.value,
+        ...sheet,
         ...rootUpdates,
-        system: { ...actor.value.system, ...systemUpdates },
+        system: { ...sheet.system, ...systemUpdates },
       };
 
-      const acquisitionLevel = getTotalLevel(actor.value.system.classes) + 1;
+      const acquisitionLevel = getTotalLevel(sheet.system.classes) + 1;
 
       for (const feat of chosenCompendiumFeats.value) {
         const applied = applyFeatToActor(
@@ -3468,7 +4074,7 @@ export function useClassWizard(
       systemUpdates.proficiencies = intermediate.system.proficiencies;
       systemUpdates.classCounters = intermediate.system.classCounters;
 
-      if (intermediate.token !== actor.value.token) {
+      if (intermediate.token !== sheet.token) {
         rootUpdates.token = intermediate.token;
       }
     }
@@ -3488,6 +4094,7 @@ export function useClassWizard(
     skillChoicesCount,
     availableSkills,
     alreadyProficientSkills,
+    choiceActor,
     selectedEquipmentItems,
     selectedEquipmentCoins,
     levelRows,
@@ -3512,6 +4119,9 @@ export function useClassWizard(
     classSpellListOffers,
     preparedSpellsAtLevel,
     preparedSpellsRoom,
+    featChoiceMaxSpellSlotLevel,
+    spellSwapOffers,
+    featChoiceSpells,
 
     // Навигация
     nextStep,

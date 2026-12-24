@@ -7,30 +7,38 @@
   import { computed } from 'vue';
 
   import ItemDescriptionRenderer from '@/shared_ui/components/ItemDescriptionRenderer.vue';
-  import { DISTANCE_UNIT_SHORT } from '@vtt/shared';
   import {
     AREA_SHAPE_LABELS,
     creatureActionHasSave,
-    DEFAULT_REACH_FEET,
     describeCreatureDamageCondition,
     getActionDescriptionMarkdown,
     listCreatureDamageAlternatives,
     readAlternativeShownParts,
+    resolveActionLimit,
     resolveCreatureActionAttackBonus,
     SAVE_EFFECT_OPTIONS,
     SAVE_TYPE_LABELS,
   } from '@vtt/shared/system/dnd.js';
 
+  import { useWorldDistance } from '../../composables/worldDistance';
   import { FORM_FIELD_LABELS, SPELL_DETAIL_LABELS } from '../actor/constants';
   import DamagePartsSummary from '../actor/DamagePartsSummary.vue';
   import ItemDetailModalShell from '../actor/ItemDetailModalShell.vue';
   import ItemDetailTabs from '../actor/ItemDetailTabs.vue';
   import ItemEffectsView from '../actor/ItemEffectsView.vue';
+  import { resolveRecordAttackDistances } from '../actor/utils/formatAttackDistances';
+  import {
+    DETAIL_KINDS,
+    DetailSection,
+    DetailStat,
+    DetailStats,
+  } from '../detail';
+  import { WindowHeaderButton } from '../window';
   import {
     CREATURE_ACTION_DETAIL_LABELS,
     CREATURE_ACTION_MENU_LABELS,
     CREATURE_DAMAGE_CHOICE_LABELS,
-    CREATURE_RECHARGE_HINTS,
+    describeActionLimitBadge,
   } from './constants';
 
   type ActionMode = 'trait' | 'action';
@@ -67,16 +75,44 @@
     'bring-to-front': [];
   }>();
 
-  /** Единица расстояния действия в коротком виде */
-  const distanceUnitLabel = computed(
-    () => DISTANCE_UNIT_SHORT[props.action?.distanceUnit ?? 'ft'],
+  const { measure, formatRecord } = useWorldDistance();
+
+  /**
+   * Размер области подписью в единице мира — в единице самой области (она
+   * может быть крупной, когда дальность в мелкой): «9 м», «1 км»
+   */
+  const areaSizeText = computed(() =>
+    props.action?.areaOfEffect
+      ? formatRecord(
+          props.action.areaOfEffect.size,
+          props.action.areaOfEffect.unit,
+        )
+      : '',
   );
 
-  /** Досягаемость ближнего боя действия (по умолчанию — стандартная) */
-  const reachValue = computed(() => props.action?.reach ?? DEFAULT_REACH_FEET);
+  /**
+   * Досягаемость (по умолчанию — стандартная), дистанция и единица действия
+   * в единице мира
+   */
+  const actionDistances = computed(() =>
+    resolveRecordAttackDistances(props.action ?? {}, measure.value),
+  );
+
+  /** Единица расстояния действия в коротком виде — единица мира */
+  const distanceUnitLabel = computed(() => actionDistances.value.unitLabel);
+
+  /** Досягаемость ближнего боя действия в единице мира */
+  const reachValue = computed(() => actionDistances.value.reach);
 
   /** Части урона/лечения действия (для общего DamagePartsSummary) */
   const damageParts = computed(() => props.action?.damageParts ?? []);
+
+  /** Перезарядка или «раз в N ходов» — расшифровкой */
+  const limitBadge = computed(() =>
+    props.action
+      ? describeActionLimitBadge(resolveActionLimit(props.action))
+      : null,
+  );
 
   /**
    * Подпись над вариантом урона: «или, если у атакующего: Окровавленный». Своя
@@ -136,7 +172,7 @@
   const shownRange = computed(() =>
     props.action?.rangeType === 'ranged'
     || props.action?.rangeType === 'meleeOrRanged'
-      ? props.action.range
+      ? actionDistances.value.range
       : undefined,
   );
 
@@ -203,11 +239,56 @@
       featureType: props.mode === 'trait' ? 'feat' : 'feature',
     });
   });
+
+  /** Подпись вида записи: черта существа или действие */
+  const kind = computed(() =>
+    props.mode === 'trait'
+      ? DETAIL_KINDS.creatureTrait
+      : DETAIL_KINDS.creatureAction,
+  );
+
+  /** Подпись плитки ограничения: бросок перезарядки или «раз в N ходов» */
+  const limitLabel = computed(() =>
+    props.action?.recharge
+      ? CREATURE_ACTION_DETAIL_LABELS.recharge
+      : CREATURE_ACTION_DETAIL_LABELS.limit,
+  );
+
+  /** Область действия словами: «Конус 30 фт» */
+  const areaLabel = computed(() => {
+    const area = props.action?.areaOfEffect;
+
+    return area
+      ? `${AREA_SHAPE_LABELS[area.shape] ?? area.shape} ${areaSizeText.value}`
+      : '';
+  });
+
+  /** Спасбросок со сложностью; сложность не записана — «?» */
+  const saveLabel = computed(
+    () => `${saveTypeLabel.value} ${props.action?.saveDC ?? '?'}`,
+  );
+
+  /** Дальность действия: «20/60 фт» */
+  const rangeLabel = computed(() => {
+    const range = shownRange.value;
+
+    if (!range) {
+      return '';
+    }
+
+    const distances = range.long
+      ? `${range.normal}/${range.long}`
+      : String(range.normal);
+
+    return `${distances} ${distanceUnitLabel.value}`;
+  });
 </script>
 
 <template>
   <ItemDetailModalShell
     :open="open"
+    :kind="kind"
+    persist-key="CreatureActionDetailModal"
     :title="action?.name ?? CREATURE_ACTION_DETAIL_LABELS.fallbackTitle"
     :subtitle="action?.nameEn || undefined"
     card-type="feature"
@@ -219,18 +300,12 @@
     @bring-to-front="emit('bring-to-front')"
   >
     <template #header-extra>
-      <UTooltip
+      <WindowHeaderButton
         v-if="showAttackButton"
-        :text="attackTooltip"
-      >
-        <UButton
-          icon="tabler:swords"
-          size="xs"
-          color="error"
-          variant="soft"
-          @click.left.exact.prevent="emit('attack')"
-        />
-      </UTooltip>
+        icon="tabler:swords"
+        :label="attackTooltip"
+        @click="emit('attack')"
+      />
     </template>
 
     <template #body>
@@ -238,130 +313,72 @@
         <!-- Вкладка «Основное» — боевые параметры, дистанция и описание -->
         <template #general>
           <div class="flex flex-col gap-4">
-            <!-- Боевые параметры -->
-            <div
-              v-if="
-                attackBonus !== undefined
-                || hasSave
-                || damageParts.length > 0
-                || damageAlternatives.length > 0
-              "
-              class="rounded-lg border border-default/50 bg-elevated/30 p-3"
-            >
-              <div class="flex flex-wrap gap-x-6 gap-y-2 text-sm">
-                <!-- Тип броска / бонус к попаданию -->
-                <div v-if="attackBonus !== undefined">
-                  <span class="block text-xs text-dimmed">{{
-                    attackTypeLabel
-                  }}</span>
+            <!-- Боевые параметры, перезарядка и дистанция -->
+            <DetailStats>
+              <DetailStat
+                v-if="attackBonus !== undefined"
+                :label="attackTypeLabel"
+              >
+                <span class="font-mono text-base font-semibold">{{
+                  attackBonusLabel
+                }}</span>
+              </DetailStat>
 
-                  <p class="font-mono font-semibold text-highlighted">
-                    {{ attackBonusLabel }}
-                  </p>
-                </div>
+              <DetailStat
+                v-if="hasSave"
+                :label="FORM_FIELD_LABELS.savingThrow"
+                :value="saveLabel"
+                :hint="saveEffectLabel"
+              />
 
-                <!-- Спасбросок -->
-                <div v-if="hasSave">
-                  <span class="block text-xs text-dimmed">
-                    {{ FORM_FIELD_LABELS.savingThrow }}
-                  </span>
+              <DamagePartsSummary :parts="damageParts" />
 
-                  <p
-                    class="mt-0.5 text-xs font-semibold tracking-wider text-highlighted uppercase"
-                  >
-                    {{ saveTypeLabel }}
-                    {{ action.saveDC ?? '?'
-                    }}<span
-                      v-if="saveEffectLabel"
-                      class="ml-1 font-normal tracking-normal text-muted normal-case"
-                      >({{ saveEffectLabel }})</span
-                    >
-                  </p>
-                </div>
-
-                <!-- Урон / Лечение -->
-                <DamagePartsSummary :parts="damageParts" />
-
-                <!-- Урон «или»: каждый вариант со своим условием -->
-                <div
-                  v-for="(alternative, alternativeIndex) in damageAlternatives"
-                  :key="alternativeIndex"
-                  class="flex flex-col gap-1"
-                >
-                  <span class="text-xs text-dimmed">
-                    {{ alternative.caption }}
-                  </span>
-
-                  <DamagePartsSummary :parts="alternative.shownParts" />
-                </div>
-              </div>
-            </div>
-
-            <!-- Перезарядка: условие есть и у особенности, поэтому стоит
-              отдельной строкой, а не в ряду боевых чисел -->
-            <div
-              v-if="action.recharge"
-              class="text-sm"
-            >
-              <span class="text-xs text-dimmed"
-                >{{ CREATURE_ACTION_DETAIL_LABELS.rechargePrefix }}
-              </span>
-
-              <span class="text-highlighted">
-                {{ CREATURE_RECHARGE_HINTS[action.recharge] }}
-              </span>
-            </div>
-
-            <!-- Дистанция / Область -->
-            <div
-              v-if="action.areaOfEffect || action.rangeType"
-              class="flex flex-wrap gap-x-6 gap-y-1 text-sm"
-            >
-              <div v-if="action.areaOfEffect">
-                <span class="text-xs text-dimmed"
-                  >{{ CREATURE_ACTION_DETAIL_LABELS.areaPrefix }}
-                </span>
-
-                <span class="text-highlighted">
-                  {{
-                    AREA_SHAPE_LABELS[action.areaOfEffect.shape]
-                    ?? action.areaOfEffect.shape
-                  }}
-                  {{ action.areaOfEffect.size }} {{ distanceUnitLabel }}
-                </span>
-              </div>
+              <!-- Область заменяет досягаемость и дальность -->
+              <DetailStat
+                v-if="areaLabel"
+                :label="CREATURE_ACTION_DETAIL_LABELS.area"
+                :value="areaLabel"
+              />
 
               <template v-else>
-                <div v-if="showReach">
-                  <span class="text-xs text-dimmed"
-                    >{{ CREATURE_ACTION_DETAIL_LABELS.reachPrefix }}
-                  </span>
+                <DetailStat
+                  v-if="showReach"
+                  :label="CREATURE_ACTION_DETAIL_LABELS.reach"
+                  :value="`${reachValue} ${distanceUnitLabel}`"
+                />
 
-                  <span class="text-highlighted">
-                    {{ reachValue }} {{ distanceUnitLabel }}
-                  </span>
-                </div>
-
-                <div v-if="shownRange">
-                  <span class="text-xs text-dimmed"
-                    >{{ CREATURE_ACTION_DETAIL_LABELS.rangePrefix }}
-                  </span>
-
-                  <span class="text-highlighted">
-                    {{ shownRange.normal
-                    }}<template v-if="shownRange.long"
-                      >/{{ shownRange.long }}</template
-                    >
-                    {{ distanceUnitLabel }}
-                  </span>
-                </div>
+                <DetailStat
+                  v-if="rangeLabel"
+                  :label="CREATURE_ACTION_DETAIL_LABELS.range"
+                  :value="rangeLabel"
+                />
               </template>
-            </div>
+
+              <DetailStat
+                v-if="limitBadge"
+                :label="limitLabel"
+                :value="limitBadge.hint"
+              />
+            </DetailStats>
+
+            <!-- Урон «или»: каждый вариант со своим условием -->
+            <DetailSection
+              v-for="(alternative, alternativeIndex) in damageAlternatives"
+              :key="alternativeIndex"
+              :title="alternative.caption"
+            >
+              <DetailStats>
+                <DamagePartsSummary :parts="alternative.shownParts" />
+              </DetailStats>
+            </DetailSection>
 
             <!-- Описание -->
-            <div v-if="descriptionMarkdown">
+            <DetailSection
+              v-if="descriptionMarkdown"
+              :title="FORM_FIELD_LABELS.description"
+            >
               <ItemDescriptionRenderer :content="descriptionMarkdown" />
-            </div>
+            </DetailSection>
           </div>
         </template>
 

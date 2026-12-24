@@ -10,6 +10,8 @@
  * урона и снятые хиты, формула и защиты цели — в свёрнутых подробностях.
  * Единственную цель называет шапка, и строки её не повторяют; несколько
  * целей называют строки, а шапка — нет; без цели имени нет нигде.
+ * Рядом с именем цели уходит её id (`ChatTarget`): по нему ядро прячет от
+ * игроков имя существа без «Показывать имя» (см. `chatTargets.ts`).
  * Хиты цели до и после («HP: 47 → 42») — тоже в подробностях строки урона,
  * но видят их все, только если хиты цели открыты игрокам; иначе строка
  * уходит в подробности для мастера (`gmDetail`), которые сервер игрокам не
@@ -22,13 +24,16 @@
 
 import type { ChatBadge, ChatBlock, ChatBlockRow } from '@vtt/shared';
 
+import type { ChatTarget } from './chatTargets.js';
 import type {
   DamageDefenseOutcome,
   DndDamageApplyResult,
   HpChangeDetail,
 } from './damageUtils.js';
 
+import { buildChatTargetFields } from './chatTargets.js';
 import { resolveDamageTypeLabel } from './damageConstants.js';
+import { SPELL_ICON } from './spellIcon.js';
 
 /** Каким видом идёт атака — от него значок в шапке карточки */
 export type AttackChatKind = 'melee' | 'ranged' | 'spell';
@@ -46,7 +51,7 @@ export interface AttackChatOutcome {
 }
 
 /** Значок заклинания в шапке карточки: атака заклинанием и сводка его урона */
-export const SPELL_CHAT_ICON = 'tabler:wand';
+export const SPELL_CHAT_ICON = SPELL_ICON;
 
 /** Значки атаки по её виду: оружие и естественные атаки, выстрел, заклинание */
 const ATTACK_CHAT_ICONS: Readonly<Record<AttackChatKind, string>> = {
@@ -66,10 +71,9 @@ const ATTACK_OUTCOME_BADGES = {
 /** Пометка под шапкой атаки с помехой на дальней дистанции */
 const ATTACK_LONG_RANGE_NOTE = 'Помеха (дальняя дистанция)';
 
-/** Подписи и значки строк урона и лечения */
+/** Подписи строк урона и лечения, значки строк лечения */
 const DAMAGE_CHAT_LABELS = {
   damage: 'Урон',
-  damageIcon: 'tabler:swords',
   healing: 'Лечение',
   healingIcon: 'tabler:heart-plus',
   tempHp: 'Временные ХП',
@@ -91,23 +95,6 @@ const HP_CHANGE_LABELS = {
 /** Знак «минус» в итогах урона: с дефисом «-6» читается хуже */
 const MINUS_SIGN = '−';
 
-/** Значки типов урона */
-const DAMAGE_TYPE_ICONS: Readonly<Record<string, string>> = {
-  slashing: 'tabler:slice',
-  piercing: 'tabler:needle',
-  bludgeoning: 'tabler:hammer',
-  fire: 'tabler:flame',
-  cold: 'tabler:snowflake',
-  lightning: 'tabler:bolt',
-  thunder: 'tabler:volume',
-  poison: 'tabler:flask',
-  acid: 'tabler:droplet',
-  necrotic: 'tabler:skull',
-  radiant: 'tabler:sun',
-  force: 'tabler:sparkles',
-  psychic: 'tabler:brain',
-};
-
 /** Пометки сработавшей защиты цели в подробностях строки урона */
 const DAMAGE_DEFENSE_NOTES: Readonly<
   Partial<Record<DamageDefenseOutcome, string>>
@@ -123,10 +110,17 @@ export interface AttackChatBlockParams {
   name: string;
   /** Имя цели; нет — цель не выбрана */
   targetName?: string;
+  /** id цели: по нему ядро прячет от игроков её скрытое имя */
+  targetEntityId?: string | null;
   /** Исход броска */
   result: AttackChatOutcome;
   /** Вид атаки; не задан — рукопашная */
   attackKind?: AttackChatKind;
+  /**
+   * Свой значок шапки вместо значка вида атаки: кулак безоружного удара.
+   * Не задан — значок вида атаки
+   */
+  icon?: string;
   /** Атака с помехой из-за дальней дистанции */
   isDisadvantage?: boolean;
   /** Своя пометка под шапкой («Снаряд 2/3») — вместо пометки о помехе */
@@ -184,9 +178,16 @@ export function buildAttackChatBlock(params: AttackChatBlockParams): ChatBlock {
   const badge = resolveAttackBadge(params.result);
 
   return {
-    icon: ATTACK_CHAT_ICONS[params.attackKind ?? 'melee'],
+    icon: params.icon ?? ATTACK_CHAT_ICONS[params.attackKind ?? 'melee'],
     title: params.name,
-    ...(params.targetName ? { target: params.targetName } : {}),
+    ...buildChatTargetFields(
+      params.targetName
+        ? {
+            name: params.targetName,
+            entityId: params.targetEntityId ?? undefined,
+          }
+        : undefined,
+    ),
     ...(badge ? { badge } : {}),
     ...resolveAttackNote(params),
   };
@@ -196,40 +197,40 @@ export function buildAttackChatBlock(params: AttackChatBlockParams): ChatBlock {
 export interface ActionChatHeaderParams {
   /** Чем действовали: оружие, действие существа, заклинание */
   name: string;
-  /** Имена всех целей действия; единственную называет шапка */
-  targetNames?: readonly string[];
+  /** Все цели действия; единственную называет шапка */
+  targets?: readonly ChatTarget[];
   /** Значок действия; не задан — шапка без значка */
   icon?: string;
 }
 
 /**
- * Имя цели для шапки карточки: единственная цель называется в шапке, и строки
+ * Цель для шапки карточки: единственная цель называется в шапке, и строки
  * её не повторяют. Целей несколько или нет вовсе — шапка без цели.
  *
- * @param targetNames - имена всех целей действия
- * @returns имя единственной цели или `undefined`
+ * @param targets - все цели действия
+ * @returns единственная цель или `undefined`
  */
-export function pickHeaderTargetName(
-  targetNames: readonly string[],
-): string | undefined {
-  const [onlyName, ...rest] = targetNames;
+export function pickHeaderTarget(
+  targets: readonly ChatTarget[],
+): ChatTarget | undefined {
+  const [onlyTarget, ...rest] = targets;
 
-  return rest.length === 0 ? onlyName : undefined;
+  return rest.length === 0 ? onlyTarget : undefined;
 }
 
 /**
- * Имя цели для строки итога: строки называют цель, только когда целей
+ * Цель для строки итога: строки называют цель, только когда целей
  * несколько, — единственную уже назвала шапка.
  *
- * @param targetName - имя цели строки
+ * @param target - цель строки
  * @param targetCount - сколько целей у действия
- * @returns имя цели или `undefined`, если строке оно не нужно
+ * @returns цель или `undefined`, если строке она не нужна
  */
-export function pickRowTargetName(
-  targetName: string,
+export function pickRowTarget(
+  target: ChatTarget,
   targetCount: number,
-): string | undefined {
-  return targetCount > 1 ? targetName : undefined;
+): ChatTarget | undefined {
+  return targetCount > 1 ? target : undefined;
 }
 
 /**
@@ -241,21 +242,19 @@ export function pickRowTargetName(
  */
 export function buildActionChatHeader(
   params: ActionChatHeaderParams,
-): Pick<ChatBlock, 'icon' | 'title' | 'target'> {
+): Pick<ChatBlock, 'icon' | 'title' | 'target' | 'targetEntityId'> {
   if (!params.name) {
     return {};
   }
 
-  const target = pickHeaderTargetName(params.targetNames ?? []);
-
   return {
     ...(params.icon ? { icon: params.icon } : {}),
     title: params.name,
-    ...(target ? { target } : {}),
+    ...buildChatTargetFields(pickHeaderTarget(params.targets ?? [])),
   };
 }
 
-/** Вид части урона или лечения — от него значок и название её строки */
+/** Вид части урона или лечения — от него название её строки */
 export interface DamageChatKind {
   /** Часть лечит */
   isHealing?: boolean;
@@ -266,19 +265,19 @@ export interface DamageChatKind {
 }
 
 /**
- * Начало строки урона или лечения: значок и название вида («Силовой урон»,
- * «Рубящий урон и Огненный урон», «Лечение»), а перед ними — имя цели, когда
- * целей несколько.
+ * Начало строки урона или лечения: название вида («Силовой урон», «Рубящий
+ * урон и Огненный урон», «Лечение»), а перед ним — имя цели, когда целей
+ * несколько. Значок — только у лечения: урон назван словами.
  *
  * @param kind - вид части
- * @param targetName - имя цели для строки (см. {@link pickRowTargetName})
+ * @param rowTarget - цель для строки (см. {@link pickRowTarget})
  * @returns значок, название и цель строки блока
  */
 export function buildDamageChatRowLabel(
   kind: DamageChatKind,
-  targetName?: string,
-): Pick<ChatBlockRow, 'icon' | 'name' | 'target'> {
-  const target = targetName ? { target: targetName } : {};
+  rowTarget?: ChatTarget,
+): Pick<ChatBlockRow, 'icon' | 'name' | 'target' | 'targetEntityId'> {
+  const target = buildChatTargetFields(rowTarget);
 
   if (kind.isHealing) {
     return kind.healTemp
@@ -294,15 +293,12 @@ export function buildDamageChatRowLabel(
         };
   }
 
-  const types = kind.types ?? [];
-  const labels = types.flatMap((type) => resolveDamageTypeLabel(type) ?? []);
-  const [firstType] = types;
+  // У урона значка нет: вид урона назван словами, значок только мешал читать
+  const labels = (kind.types ?? []).flatMap(
+    (type) => resolveDamageTypeLabel(type) ?? [],
+  );
 
   return {
-    icon:
-      (types.length === 1 && firstType
-        ? DAMAGE_TYPE_ICONS[firstType]
-        : undefined) ?? DAMAGE_CHAT_LABELS.damageIcon,
     name:
       labels.length > 0
         ? labels.join(DAMAGE_CHAT_LABELS.typesSeparator)
@@ -460,12 +456,14 @@ export function attachHpChangeDetails(
 
 /** Чем дополнить строку урона одной цели */
 export interface DamageChatRowOptions {
-  /** Тип урона — от него значок и название строки */
+  /** Тип урона — от него название строки */
   damageType?: string;
   /** Подробности перед пометками: формула и разбивка броска */
   detail?: string;
   /** Назвать цель в строке: целей у действия несколько */
   namesTarget?: boolean;
+  /** id цели — рядом с её именем в строке (см. `ChatTarget.entityId`) */
+  targetEntityId?: string;
 }
 
 /**
@@ -496,7 +494,9 @@ export function buildDamageChatRow(
     {
       ...buildDamageChatRowLabel(
         { types: options.damageType ? [options.damageType] : [] },
-        options.namesTarget ? applyResult.actorName : undefined,
+        options.namesTarget
+          ? { name: applyResult.actorName, entityId: options.targetEntityId }
+          : undefined,
       ),
       ...formatHpChangeValue(totalDamage),
       ...(rowDetail ? { detail: rowDetail } : {}),
@@ -563,7 +563,10 @@ export function buildDamageChatBlock(
  * @returns блоки для отдельного сообщения; без блоков — одна шапка
  */
 export function headChatBlocks(
-  header: Pick<ChatBlock, 'icon' | 'title' | 'target' | 'note'>,
+  header: Pick<
+    ChatBlock,
+    'icon' | 'title' | 'target' | 'targetEntityId' | 'note'
+  >,
   blocks: readonly ChatBlock[],
 ): ChatBlock[] {
   const [first, ...rest] = blocks;

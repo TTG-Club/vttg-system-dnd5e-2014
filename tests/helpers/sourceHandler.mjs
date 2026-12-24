@@ -97,9 +97,9 @@ export async function loadHandler(relativePath, name, ports, macro = false) {
     .createPrinter()
     .printNode(typescript.EmitHint.Unspecified, handler, sourceFile);
 
-  const moduleSource = expression
-    ? `const execute = ${handlerSource};`
-    : handlerSource;
+  // Выражение — значением скрипта, без своего имени: объявление в общем
+  // контексте VM мешало загрузить в одни порты больше одного выражения
+  const moduleSource = expression ? `(${handlerSource});` : handlerSource;
 
   const compiled = typescript.transpileModule(moduleSource, {
     compilerOptions: { target: typescript.ScriptTarget.ES2022 },
@@ -111,12 +111,16 @@ export async function loadHandler(relativePath, name, ports, macro = false) {
   ports.runWithEffectVariants ??= (source, proceed) => proceed(source);
 
   // Вид атаки «рукопашная или дальнобойная» так же проходной: фикстуры
-  // атакуют одним видом, и вопрос не задаётся
+  // атакуют одним видом, и переключателя в окне нет
   ports.runWeaponAttackChoices ??= (source, _attackerId, proceed) =>
-    proceed(source);
+    proceed(source, { rollSwitches: [], inPlace: false });
 
   ports.runCreatureActionChoices ??= (source, _attackerId, proceed) =>
-    proceed(source);
+    proceed(source, { rollSwitches: [], inPlace: false });
+
+  // Вид атаки фикстуры не выбирают — подпись броска остаётся как была
+  ports.withAttackKindNote ??= (rollLabel, attackKindNote) =>
+    attackKindNote ? `${rollLabel}: ${attackKindNote}` : rollLabel;
 
   // Тип урона на выбор так же проходной: у фикстур токенов `@dmg.choice(…)`
   // нет, и окну вопрос не отдаётся, а плашка пропускает действие сразу
@@ -124,6 +128,15 @@ export async function loadHandler(relativePath, name, ports, macro = false) {
   ports.requestDamageTypeChoiceFor ??= () => undefined;
   ports.runWithDamageTypeChoices ??= (source, proceed) => proceed(source);
   ports.applySourceDamageTypeChoices ??= (source) => source;
+
+  // Перезарядки и «раз в N ходов» у фикстур нет: ограничение действия и
+  // группы заклинаний проходное, отметка траты ничего не пишет
+  ports.findActionLimitBlock ??= () => null;
+  ports.findSpellGroupLimitBlock ??= () => null;
+  ports.resolveActionLimitTarget ??= () => undefined;
+  ports.resolveSpellGroupLimitTarget ??= () => undefined;
+
+  ports.spendLimitedTarget ??= () => {};
 
   // Сл спасброска у фикстур считается: проверка непосчитанной Сл проходная
   ports.findUnresolvedTargetSaveDc ??= () => null;
@@ -150,8 +163,25 @@ export async function loadHandler(relativePath, name, ports, macro = false) {
   // Окно того же источника у фикстур не открыто: заменять нечего
   ports.closeRollWindow ??= () => false;
 
+  // Заклинаний «сразу после попадания» у фикстур удара нет: вопрос после
+  // урона удара не задаётся (своё поведение — `afterHitSpells.test.mjs`)
+  ports.offerAfterHitSpells ??= () => {};
+
+  // Ресурса «без ячейки» у заклинаний фикстур нет: каст идёт ячейкой, как
+  // раньше (своё поведение — `afterHitSpells.test.mjs`)
+  ports.resolveSpellFreeCast ??= () => null;
+
   ports.buildRollSourceKey ??= (entityId, kind, sourceId) =>
     [entityId, kind, sourceId].join(':');
+
+  // Ключ источника действия существа — настоящим правилом модуля: раздел и
+  // название записи
+  ports.buildActionSourceKey ??= (creature, port, sourceAction) =>
+    ports.buildRollSourceKey(
+      creature.id,
+      'action',
+      `${port.section ?? ''}${ports.ACTION_SOURCE_SEPARATOR}${sourceAction.name}`,
+    );
 
   // Лист фикстур не в режиме правки: проверка листа проходная
   ports.refuseWhileSheetEditing ??= () => false;
@@ -171,7 +201,7 @@ export async function loadHandler(relativePath, name, ports, macro = false) {
   }
 
   return runInNewContext(
-    `${compiled.outputText}\n${expression ? 'execute' : name}`,
+    expression ? compiled.outputText : `${compiled.outputText}\n${name}`,
     ports,
   );
 }

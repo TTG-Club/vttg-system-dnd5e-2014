@@ -7,7 +7,8 @@
  * @module system/dnd/client/areaTemplateTargets
  */
 
-import type { MeasurementTemplate, SpellAreaOfEffect } from '@vtt/shared';
+import type { MeasurementTemplate } from '@vtt/shared';
+import type { SpellAreaOfEffect } from '@vtt/shared/system/dnd.js';
 
 import type { AreaTargetsInput } from './areaTargetChoice';
 
@@ -70,6 +71,7 @@ export function placeAreaTemplate(
           template,
           tokens: scene.tokens ?? [],
           gridSize: resolveGridCellSize(scene.gridSettings),
+          scene,
           entities: useWorldEntities().getCurrentWorldEntities(),
         },
         (targets) => {

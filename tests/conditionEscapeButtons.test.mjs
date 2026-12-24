@@ -56,7 +56,9 @@ async function loadHelpers(entity) {
   const ports = {
     resolveEffectConditionKey: engine.resolveEffectConditionKey,
     canEscapeEffect: engine.canEscapeEffect,
-    isEffectDormant: engine.isEffectDormant,
+    isConditionOnHolder: engine.isConditionOnHolder,
+    isConfiguredEffect: engine.isConfiguredEffect,
+    dropConditionEffects: engine.dropConditionEffects,
     changeEntityCombatState: await loadChangeEntityCombatState({
       findEntity: () => entity,
       emitted,
@@ -66,14 +68,10 @@ async function loadHelpers(entity) {
 
   ports.isCustomEffect = await loadHandler(helperPath, 'isCustomEffect', ports);
 
-  ports.dropConditionEffects = await loadHandler(
-    helperPath,
-    'dropConditionEffects',
-    ports,
-  );
-
   return {
     emitted,
+    isCustomEffect: ports.isCustomEffect,
+    dropConditionEffects: ports.dropConditionEffects,
     listConditionEscapeEffects: await loadHandler(
       helperPath,
       'listConditionEscapeEffects',
@@ -143,6 +141,29 @@ it('кнопку «вырваться» получает эффект-состо
     ]).map((effect) => effect.id),
     [GRAPPLE.id],
     'строка «своего эффекта» несёт кнопку сама; шаблон и выключенный — не захват',
+  );
+});
+
+it('аура с готовым состоянием — строка листа, плитка её не снимает', async () => {
+  const { isCustomEffect, dropConditionEffects } = await loadHelpers();
+
+  const frightened = engine.buildConditionActiveEffect('frightened');
+
+  const fearAura = {
+    ...frightened,
+    id: 'effect_fear_aura',
+    aura: { radius: 10, applyToSelf: true },
+  };
+
+  assert.equal(isCustomEffect(fearAura), true, 'аура видна строкой');
+  assert.equal(isCustomEffect(frightened), false, 'наложенное — плиткой');
+
+  assert.deepEqual(
+    dropConditionEffects([frightened, fearAura], 'frightened').map(
+      (effect) => effect.id,
+    ),
+    [fearAura.id],
+    'плитка снимает наложенное состояние, аура остаётся',
   );
 });
 

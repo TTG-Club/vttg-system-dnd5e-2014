@@ -16,8 +16,6 @@
  * @module system/dnd/featChoices
  */
 
-import type { AbilityType, ProficiencyLevel, SkillType } from '@vtt/shared';
-
 import type { DnDActor, Spell } from './dndEntities.js';
 import type {
   FeatChoice,
@@ -28,10 +26,12 @@ import type {
   FeatData,
 } from './featTypes.js';
 import type { DamageDefenseEntry } from './speciesTypes.js';
+import type { AbilityType, ProficiencyLevel, SkillType } from './types.js';
 
 import { CLASS_KEY_OPTIONS, classKeyFromUrl } from './classTypes.js';
 import {
   ABILITY_LABELS,
+  getLanguageLabel,
   isAbilityType,
   isSkillType,
   LANGUAGE_TYPES,
@@ -43,7 +43,17 @@ import {
   DEFENSIBLE_DAMAGE_TYPES,
   isDefensibleDamageType,
 } from './damageConstants.js';
-import { RITUAL_CASTING_TIME } from './spellTypes.js';
+import {
+  grantedSpellAbilityChoiceKey,
+  listGrantedSpellAbilityOptions,
+} from './grantedSpells.js';
+import { getMaxSpellSlotLevel } from './spellSlotTable.js';
+import { matchesCastingTimeUnit, RITUAL_CASTING_TIME } from './spellTypes.js';
+import {
+  expandWeaponPropertyProficiencies,
+  isWeaponPropertyProficiencyKey,
+  weaponPropertyProficiencyLabel,
+} from './weaponProficiency.js';
 
 /** Владения актора — то, что выбор правит. */
 type ActorProficiencies = DnDActor['system']['proficiencies'];
@@ -154,6 +164,12 @@ export function resolveFeatChoiceValueType(
     return types[0];
   }
 
+  // Ключа «категория со свойством» нет ни в одном справочнике, но вид у него
+  // однозначный — владение оружием
+  if (isWeaponPropertyProficiencyKey(value) && types.includes('weapon')) {
+    return 'weapon';
+  }
+
   const owner = types.find((type) =>
     getFeatChoiceDefaultPool(type).some((option) => option.value === value),
   );
@@ -234,7 +250,10 @@ export function getFeatChoiceDefaultPool(
     case 'tool':
       return TOOLS_LIST.map((tool) => ({ value: tool.key, name: tool.label }));
     case 'language':
-      return LANGUAGE_TYPES.map((value) => ({ value, name: value }));
+      return LANGUAGE_TYPES.map((value) => ({
+        value,
+        name: getLanguageLabel(value),
+      }));
     case 'spellList':
       // Список класса, из которого потом выбирают заклинания: «Посвящённый в магию»
       // перечисляет свои три класса сам, но если не перечислил — подойдёт любой
@@ -285,8 +304,17 @@ function isProficient(
       return Boolean(proficiencies?.tools?.includes(value));
     case 'language':
       return Boolean(proficiencies?.languages?.includes(value));
-    case 'weapon':
-      return Boolean(proficiencies?.weapons?.includes(value));
+    case 'weapon': {
+      // Ключ по свойству («martial:finesse») на листе лежит конкретными видами:
+      // владение есть, когда есть все они
+      const weapons = proficiencies?.weapons ?? [];
+      const expanded = expandWeaponPropertyProficiencies([value]);
+
+      return (
+        expanded.length > 0
+        && expanded.every((weapon) => weapons.includes(weapon))
+      );
+    }
     case 'armor':
       return Boolean(proficiencies?.armor?.includes(value));
     default:
@@ -326,6 +354,19 @@ export interface FeatChoicePoolContext {
    * поэтому список приходит снаружи. Пусто — выбирать нечего.
    */
   weapons?: ReadonlyArray<FeatChoiceOption>;
+  /**
+   * Наибольший круг ячеек персонажа для выбора «не выше доступных ячеек»
+   * ({@link FeatChoiceSpellFilter.fromSlots}). Не задан — считается по листу,
+   * который передан в {@link resolveFeatChoicePool}. Задают его мастер класса и
+   * замена при повышении уровня: там круг берётся по таблице класса на получаемом
+   * уровне, а лист этот уровень ещё не получил.
+   */
+  maxSpellSlotLevel?: number;
+  /**
+   * Значения, которые в пул не идут: при замене заклинания на новом уровне взамен
+   * нельзя взять то, что уже выбрано этим же выбором.
+   */
+  excludedValues?: ReadonlyArray<string>;
 }
 
 /**
@@ -343,6 +384,27 @@ function listedClassKeys(filter: FeatChoiceSpellFilter): string[] {
       keys.push(key);
     }
   }
+
+  return [...new Set(keys)];
+}
+
+/**
+ * Ключи классов из ответа на выбор списка класса ({@link FeatChoiceSpellFilter.classesFromChoiceKey}).
+ * В ответе класс лежит то ключом (`wizard`), то слагом страницы (`wizard-phb`):
+ * сверяется пул по ключу, поэтому слаг приводится к нему, а нераспознанное
+ * отбрасывается.
+ *
+ * @param answers - ответ игрока на выбор списка; нет — ответа ещё не было
+ * @returns ключи классов без повторов; пусто — список не назван
+ */
+export function answeredSpellListClassKeys(
+  answers: ReadonlyArray<string> | undefined,
+): string[] {
+  const keys = (answers ?? []).flatMap((answer) => {
+    const key = classKeyFromUrl(answer);
+
+    return key ? [key] : [];
+  });
 
   return [...new Set(keys)];
 }
@@ -367,16 +429,12 @@ function filterClassKeys(
   filter: FeatChoiceSpellFilter,
   context: FeatChoicePoolContext | undefined,
 ): string[] {
-  const answered = (
-    context?.selections?.[filter.classesFromChoiceKey ?? ''] ?? []
-  ).flatMap((answer) => {
-    const key = classKeyFromUrl(answer);
-
-    return key ? [key] : [];
-  });
+  const answered = answeredSpellListClassKeys(
+    context?.selections?.[filter.classesFromChoiceKey ?? ''],
+  );
 
   if (answered.length > 0) {
-    return [...new Set(answered)];
+    return answered;
   }
 
   const listed = listedClassKeys(filter);
@@ -394,14 +452,22 @@ function filterClassKeys(
  * Незаполненное поле фильтра не ограничивает ничего: у «Ритуального заклинателя» задано
  * только время накладывания, у «Адепта стихий» — только школа.
  *
+ * Круг «по ячейкам» ({@link FeatChoiceSpellFilter.fromSlots}) режется по
+ * `maxSpellSlotLevel`, и числовой потолок при нём не читается. Круг ячеек не
+ * передан — пул сужается до заговоров: они по правилу подходят всегда, а
+ * заклинание круга, для которого ячеек нет, легло бы на лист молча и в обход
+ * правила. Узкий пул игрок видит сразу, лишнее заклинание — нет.
+ *
  * @param spell - заклинание компендиума
  * @param filter - ограничение выбора
  * @param classKeys - ключи классов, которыми сужен пул (пусто — не ограничивает)
+ * @param maxSpellSlotLevel - наибольший круг ячеек персонажа для круга «по ячейкам»
  */
 export function matchesFeatSpellFilter(
   spell: Spell,
   filter: FeatChoiceSpellFilter | undefined,
   classKeys: ReadonlyArray<string> = [],
+  maxSpellSlotLevel: number = CANTRIP_LEVEL,
 ): boolean {
   // Заданы оба предела — это диапазон кругов: «Тронутый фейри» берёт заклинание
   // 1–2 круга. Один только `level` — точный круг: у «Посвящённого в магию» это ноль,
@@ -417,7 +483,11 @@ export function matchesFeatSpellFilter(
     }
   }
 
-  if (filter?.maxLevel !== undefined && spell.level > filter.maxLevel) {
+  // Потолок по ячейкам вытесняет числовой: выгрузка при отметке числа не шлёт, а
+  // оставшееся от старой правки записи означало бы второй ответ на тот же вопрос
+  const maxLevel = filter?.fromSlots ? maxSpellSlotLevel : filter?.maxLevel;
+
+  if (maxLevel !== undefined && spell.level > maxLevel) {
     return false;
   }
 
@@ -426,10 +496,12 @@ export function matchesFeatSpellFilter(
   }
 
   if (filter?.castingTime) {
+    // «Бонусное действие» берёт и кары «после попадания»: их оплачивают тем же
+    // бонусным действием
     const matchesTime =
       filter.castingTime === RITUAL_CASTING_TIME
         ? spell.ritual
-        : spell.castingTimeUnit === filter.castingTime;
+        : matchesCastingTimeUnit(spell.castingTimeUnit, filter.castingTime);
 
     if (!matchesTime) {
       return false;
@@ -453,9 +525,11 @@ export function matchesFeatSpellFilter(
  */
 function spellPool(
   choice: FeatChoice,
+  actor: DnDActor,
   context: FeatChoicePoolContext | undefined,
 ): FeatChoiceOption[] {
   const catalog = context?.spells ?? [];
+  const excluded = new Set(context?.excludedValues ?? []);
 
   // Черта перечислила заклинания сама — они и есть пул: фильтр каталога тут ни
   // при чём. Так устроены ступени расширенного списка («возьмите два из пяти»),
@@ -464,6 +538,7 @@ function spellPool(
     const names = new Map(catalog.map((spell) => [spell.id, spell.name]));
 
     return choice.options
+      .filter((option) => !excluded.has(option.value))
       .map((option) => ({
         value: option.value,
         // Название из каталога свежее: в записи лежит снимок на момент сохранения
@@ -487,8 +562,18 @@ function spellPool(
 
   const classKeys = filterClassKeys(filter, context);
 
+  // Ячейки считаются, только когда круг ими и ограничен: таблица ячеек листа не
+  // бесплатна, а пул пересобирается на каждый ответ
+  const maxSpellSlotLevel = filter.fromSlots
+    ? (context?.maxSpellSlotLevel ?? getMaxSpellSlotLevel(actor))
+    : undefined;
+
   return catalog
-    .filter((spell) => matchesFeatSpellFilter(spell, filter, classKeys))
+    .filter(
+      (spell) =>
+        !excluded.has(spell.id)
+        && matchesFeatSpellFilter(spell, filter, classKeys, maxSpellSlotLevel),
+    )
     .map((spell) => ({ value: spell.id, name: spell.name }))
     .sort((first, second) =>
       (first.name ?? '').localeCompare(second.name ?? ''),
@@ -510,7 +595,7 @@ export function resolveFeatChoicePool(
   context?: FeatChoicePoolContext,
 ): FeatChoiceOption[] {
   if (choice.type === 'spell' || choice.type === 'cantrip') {
-    return spellPool(choice, context);
+    return spellPool(choice, actor, context);
   }
 
   const types = resolveFeatChoiceTypes(choice);
@@ -539,6 +624,172 @@ export function resolveFeatChoicePool(
 
     return choice.onlyIfProficient ? proficient : !proficient;
   });
+}
+
+/**
+ * Лист, на который уже легли навыки, выбранные в мастере, но ещё не сохранённые.
+ *
+ * Флаги «только то, чем (не) владеешь» сверяются с листом, а мастер пишет на него
+ * всё разом по «Готово». Без этой подстановки плут 1 уровня выбирал бы
+ * «Компетентность» из навыков, взятых до мастера, — то есть ни из чего: навыки
+ * класса, отмеченные шагом раньше, на листе ещё не появились. Компетентность не
+ * понижается до владения: уровень навыка только растёт.
+ *
+ * @param actor - лист персонажа
+ * @param skills - навыки, выбранные в мастере
+ * @returns новый лист; исходный не меняется
+ */
+export function withPendingSkillProficiencies(
+  actor: DnDActor,
+  skills: ReadonlyArray<SkillType>,
+): DnDActor {
+  if (skills.length === 0) {
+    return actor;
+  }
+
+  const proficiencies = actor.system.proficiencies;
+  const currentSkills = proficiencies?.skills ?? {};
+
+  const pendingSkills = {
+    ...currentSkills,
+    ...Object.fromEntries(
+      skills
+        .filter((skill) => currentSkills[skill] !== 'expertise')
+        .map((skill) => [skill, 'proficient']),
+    ),
+  };
+
+  return {
+    ...actor,
+    system: {
+      ...actor.system,
+      proficiencies: { ...proficiencies, skills: pendingSkills },
+    },
+  };
+}
+
+/**
+ * Безусловные владения, которые мастер выдаст по «Готово», в форме блока даров:
+ * дары класса, предыстории, вида или умения. Совпадает по полям с `FeatData`,
+ * поэтому блок даров передаётся как есть.
+ */
+export type PendingProficiencyGrant = Pick<
+  FeatData,
+  | 'skillProficiencies'
+  | 'savingThrowProficiencies'
+  | 'armorProficiencies'
+  | 'weaponProficiencies'
+  | 'toolProficiencies'
+  | 'languages'
+>;
+
+/**
+ * Владения, которые дадут ответы игрока на выборы блока даров, в форме блока
+ * даров. Нужно, когда пул одного выбора зависит от ответа на другой: «Одарённый»,
+ * взятый «Универсальностью» человека, не должен предлагать навык, уже названный
+ * «Умелостью» того же вида.
+ *
+ * @param featData - блок даров с описанием выборов
+ * @param selections - ответы игрока
+ * @returns владения из ответов
+ */
+export function featChoiceSelectionsAsGrant(
+  featData: FeatData | null | undefined,
+  selections: Record<string, string[]> | undefined,
+): PendingProficiencyGrant {
+  const chosen = collectFeatChoiceProficiencies(featData, selections);
+
+  return {
+    skillProficiencies: chosen.skills,
+    savingThrowProficiencies: chosen.savingThrows,
+    armorProficiencies: chosen.armor,
+    weaponProficiencies: chosen.weapons,
+    toolProficiencies: chosen.tools,
+    languages: chosen.languages,
+  };
+}
+
+/**
+ * Список владений вместе с ещё не выданными, без повторов и в прежнем порядке.
+ *
+ * @param current - что уже на листе
+ * @param added - что выдаст мастер
+ * @returns объединённый список
+ */
+function mergeProficiencyList(
+  current: ReadonlyArray<string> | undefined,
+  added: ReadonlyArray<string>,
+): string[] {
+  return [...new Set([...(current ?? []), ...added])];
+}
+
+/**
+ * Лист, на который уже легли безусловные владения, которые мастер выдаст по
+ * «Готово»: навыки, спасброски, доспехи, оружие, инструменты и языки.
+ *
+ * Флаги «только то, чем (не) владеешь» сверяются с листом, а мастера пишут на
+ * него всё разом в конце. Без этой подстановки «Оружейные приёмы» плута 1 уровня
+ * искали бы оружие, которым персонаж ещё не владеет, — список был пуст, а
+ * «Одарённый» из предыстории предлагал бы навыки этой же предыстории. Навыки
+ * ложатся через {@link withPendingSkillProficiencies}: компетентность не
+ * понижается.
+ *
+ * @param actor - лист персонажа
+ * @param grants - блоки даров, которые выдаст мастер; пустые пропускаются
+ * @returns новый лист; без новых владений — тот же
+ */
+export function withPendingGrantedProficiencies(
+  actor: DnDActor,
+  grants: ReadonlyArray<PendingProficiencyGrant | null | undefined>,
+): DnDActor {
+  const present = grants.filter(
+    (grant) => grant !== null && grant !== undefined,
+  );
+
+  const withSkills = withPendingSkillProficiencies(
+    actor,
+    present.flatMap((grant) => grant.skillProficiencies ?? []),
+  );
+
+  const added = {
+    savingThrows: present.flatMap(
+      (grant) => grant.savingThrowProficiencies ?? [],
+    ),
+    armor: present.flatMap((grant) => grant.armorProficiencies ?? []),
+    // Ключ по свойству («martial:finesse») на листе лежит конкретными видами
+    weapons: expandWeaponPropertyProficiencies(
+      present.flatMap((grant) => grant.weaponProficiencies ?? []),
+    ),
+    tools: present.flatMap((grant) => grant.toolProficiencies ?? []),
+    languages: present.flatMap((grant) => grant.languages ?? []),
+  };
+
+  if (Object.values(added).every((list) => list.length === 0)) {
+    return withSkills;
+  }
+
+  const proficiencies = withSkills.system.proficiencies;
+
+  return {
+    ...withSkills,
+    system: {
+      ...withSkills.system,
+      proficiencies: {
+        ...proficiencies,
+        savingThrows: mergeProficiencyList(
+          proficiencies?.savingThrows,
+          added.savingThrows,
+        ).filter(isAbilityType),
+        armor: mergeProficiencyList(proficiencies?.armor, added.armor),
+        weapons: mergeProficiencyList(proficiencies?.weapons, added.weapons),
+        tools: mergeProficiencyList(proficiencies?.tools, added.tools),
+        languages: mergeProficiencyList(
+          proficiencies?.languages,
+          added.languages,
+        ),
+      },
+    },
+  };
 }
 
 /**
@@ -804,6 +1055,80 @@ export function prepareFeatChoices(
 }
 
 /**
+ * Набор характеристик одной строкой — для сравнения наборов без оглядки на порядок.
+ *
+ * @param abilities - характеристики набора
+ * @returns ключи характеристик по алфавиту через запятую
+ */
+function abilitySetKey(abilities: ReadonlyArray<string>): string {
+  return [...abilities].sort().join(',');
+}
+
+/**
+ * Вопросы «какая характеристика» для групп выдачи, у которых их несколько на
+ * выбор: «Интеллект, Мудрость или Харизма (на ваш выбор)».
+ *
+ * В записи этих вопросов нет — лист заводит их сам, как вопрос про класс
+ * ({@link FEAT_SPELL_CLASS_CHOICE_KEY}). Группы с одним набором вариантов
+ * спрашиваются одним вопросом. Набор, совпавший с выбором характеристики самой
+ * записи, своего вопроса не получает: его заклинания считаются от ответа на
+ * вопрос записи, и спрашивать то же самое дважды незачем.
+ *
+ * Уровень открытия группы на вопрос не влияет: характеристику называют при
+ * взятии записи, а не когда дойдёт очередь до её заклинаний.
+ *
+ * @param featData - блоб даров записи либо только его группы выдачи: у умения
+ *   класса списки классов лежат полем самой записи, без блоба
+ * @returns вопросы в порядке появления групп; пусто — спрашивать нечего
+ */
+export function collectGrantedSpellAbilityChoices(
+  featData:
+    | Pick<FeatData, 'choices' | 'grantedClassSpells' | 'grantedSpells'>
+    | null
+    | undefined,
+): FeatChoice[] {
+  const groups = [
+    ...(featData?.grantedSpells ?? []),
+    ...(featData?.grantedClassSpells ?? []),
+  ];
+
+  const ownSets = new Set(
+    (featData?.choices ?? [])
+      .filter((choice) => choice.type === 'spellcastingAbility')
+      .map((choice) =>
+        abilitySetKey(
+          choice.options?.length
+            ? choice.options.map((option) => option.value)
+            : SPELLCASTING_ABILITIES,
+        ),
+      ),
+  );
+
+  const byKey = new Map<string, FeatChoice>();
+
+  for (const group of groups) {
+    const options = listGrantedSpellAbilityOptions(group);
+
+    if (options.length < 2 || ownSets.has(abilitySetKey(options))) {
+      continue;
+    }
+
+    const key = grantedSpellAbilityChoiceKey(options);
+
+    if (!byKey.has(key)) {
+      byKey.set(key, {
+        key,
+        type: 'spellcastingAbility',
+        count: 1,
+        options: options.map((value) => ({ value })),
+      });
+    }
+  }
+
+  return [...byKey.values()];
+}
+
+/**
  * Выбор со ступенями роста — по одному выбору на ступень, с ПРИБАВКОЙ вместо итога.
  *
  * Ступень называет, сколько всего выбрано к её уровню, а спрашивать нужно разницу с
@@ -959,7 +1284,8 @@ export function clearSpellChoicesOfClass(
  * Черта перечисляет варианты значениями и подпись задаёт не всегда: у «Посвящённого в
  * магию» заклинательная характеристика записана тремя ключами без единого названия. Без
  * подстановки игрок увидел бы на кнопках `intelligence` вместо «Интеллект» — само
- * значение верное, показывать его просто нечем.
+ * значение верное, показывать его просто нечем. Подпись, повторяющая само значение,
+ * — тоже не подпись: так записаны языки, сохранённые до названий с сайта.
  *
  * @param choice - выбор черты: его виды задают справочники подписей
  * @param options - варианты, перечисленные чертой
@@ -977,9 +1303,15 @@ function withDictionaryLabels(
   );
 
   return options.map((option) =>
-    option.name
+    option.name && option.name !== option.value
       ? option
-      : { value: option.value, name: labels.get(option.value) ?? option.value },
+      : {
+          value: option.value,
+          name:
+            labels.get(option.value)
+            ?? weaponPropertyProficiencyLabel(option.value)
+            ?? option.value,
+        },
   );
 }
 
@@ -1085,7 +1417,9 @@ export function applyFeatChoiceSelections(
 
           break;
         case 'weapon':
-          addUnique(proficiencies.weapons, value);
+          for (const weapon of expandWeaponPropertyProficiencies([value])) {
+            addUnique(proficiencies.weapons, weapon);
+          }
 
           break;
         case 'armor':
@@ -1151,7 +1485,7 @@ export function collectFeatChoiceProficiencies(
 
           break;
         case 'weapon':
-          result.weapons.push(value);
+          result.weapons.push(...expandWeaponPropertyProficiencies([value]));
 
           break;
         case 'armor':
@@ -1205,7 +1539,9 @@ export function removeFeatChoiceSelections(
 
           break;
         case 'weapon':
-          removeValue(proficiencies.weapons, value);
+          for (const weapon of expandWeaponPropertyProficiencies([value])) {
+            removeValue(proficiencies.weapons, weapon);
+          }
 
           break;
         case 'armor':

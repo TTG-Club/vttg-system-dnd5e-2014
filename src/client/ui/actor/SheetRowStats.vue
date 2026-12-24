@@ -5,6 +5,10 @@
 
   import {
     SHEET_ROLL_HINT_LABEL,
+    SHEET_ROW_ACCENT_TILE_CLASSES,
+    SHEET_ROW_PLAIN_TILE_CLASSES,
+    SHEET_ROW_ROLL_TILE_CLASS,
+    SHEET_ROW_TILE_HEIGHT_CLASS,
     SHEET_ROW_TOOLTIP_LINE_BREAK,
   } from './constants';
 
@@ -28,25 +32,12 @@
     stats: SheetRowStat[];
     /** Подпись нажимаемой плитки для скринридера */
     rollAriaLabel?: string;
+    /**
+     * Не показывать подсказки плиток: строка, чей разбор открывается отдельным
+     * окном, не дублирует его всплывающим текстом
+     */
+    hideTooltips?: boolean;
   }
-
-  /** Классы плитки боевого параметра (атака, урон, КД) */
-  const ACCENT_STAT_CLASSES = {
-    container: 'border-primary/40 bg-primary/10',
-    value: 'text-primary',
-    label: 'text-primary/80',
-  };
-
-  /** Классы справочной плитки (цена, вес) */
-  const PLAIN_STAT_CLASSES = {
-    container: 'border-default/50 bg-default/40',
-    value: 'text-highlighted',
-    label: 'text-dimmed',
-  };
-
-  /** Добавка нажимаемой плитки: под курсором она теплеет, как кнопка */
-  const ROLL_STAT_CLASS =
-    'cursor-pointer hover:border-primary hover:bg-primary/20';
 
   /**
    * Раскладка плитки: на второй строке узкой карточки плитки делят свободное
@@ -54,8 +45,7 @@
    * там нечего. `whitespace-nowrap` держит нижнюю границу ширины: без него
    * плитка сжималась бы до самого длинного слова и «2к6+5» переносилось бы.
    */
-  const STAT_LAYOUT_CLASSES =
-    'flex shrink-0 grow basis-0 flex-col items-center rounded border px-2 py-0.5 whitespace-nowrap @xl:grow-0 @xl:basis-auto';
+  const STAT_LAYOUT_CLASSES = `flex shrink-0 grow basis-0 flex-col items-center justify-center rounded border px-2 py-0.5 whitespace-nowrap @xl:grow-0 @xl:basis-auto ${SHEET_ROW_TILE_HEIGHT_CLASS}`;
 
   /**
    * Дополняет плитку классами оформления — логика не должна жить в шаблоне.
@@ -66,7 +56,10 @@
    * @returns плитка с разрешёнными классами и подсказкой
    */
   function decorateStat(stat: SheetRowStat): DecoratedStat {
-    const classes = stat.accent ? ACCENT_STAT_CLASSES : PLAIN_STAT_CLASSES;
+    const classes = stat.accent
+      ? SHEET_ROW_ACCENT_TILE_CLASSES
+      : SHEET_ROW_PLAIN_TILE_CLASSES;
+
     const rollable = Boolean(stat.rollable);
 
     const lines = (stat.tooltip ?? '')
@@ -81,7 +74,7 @@
       tooltipLines: rollable ? [...lines, SHEET_ROLL_HINT_LABEL] : lines,
       rollable,
       containerClass: rollable
-        ? `${classes.container} ${ROLL_STAT_CLASS}`
+        ? `${classes.container} ${SHEET_ROW_ROLL_TILE_CLASS}`
         : classes.container,
       valueClass: classes.value,
       labelClass: classes.label,
@@ -90,6 +83,7 @@
 
   const props = withDefaults(defineProps<Props>(), {
     rollAriaLabel: '',
+    hideTooltips: false,
   });
 
   const emit = defineEmits<{
@@ -100,6 +94,16 @@
   const displayStats = computed<DecoratedStat[]>(() =>
     props.stats.map(decorateStat),
   );
+
+  /**
+   * Подсказка плитки выключена: показывать нечего либо строка их не хочет.
+   *
+   * @param stat - плитка
+   * @returns `true`, если подсказку не показывать
+   */
+  function isTooltipDisabled(stat: DecoratedStat): boolean {
+    return props.hideTooltips || stat.tooltipLines.length === 0;
+  }
 
   /**
    * Отдаёт наверх исходную плитку, а не разрисованную: строке нужен ключ и
@@ -129,7 +133,7 @@
     <UTooltip
       v-for="(stat, index) in displayStats"
       :key="stat.key"
-      :disabled="stat.tooltipLines.length === 0"
+      :disabled="isTooltipDisabled(stat)"
     >
       <!-- Плитка с броском — кнопка: атака и урон катят свою формулу -->
       <button

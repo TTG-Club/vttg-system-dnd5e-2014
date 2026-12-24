@@ -4,33 +4,96 @@
  * и иммунитета цели к состоянию. Заменяет прежний модуль «райдеров» — теперь
  * спас и урон живут на самом `ActiveEffect`, а не на отдельной обёртке.
  *
- * Рантайм-импорт один — гейты `effectTriggers.ts`, у которого нет зависимостей
- * от пайплайна эффектов: цикла не возникает.
+ * Рантайм-импорты — гейты `effectTriggers.ts` и справочник состояний
+ * `conditionTemplates.ts`: у обоих нет зависимостей от пайплайна эффектов,
+ * цикла не возникает.
  */
-
-import type { SkillType } from '@vtt/shared';
 
 import type { ActiveEffect } from './activeEffectTypes.js';
 import type { ConditionRef } from './conditionKeys.js';
 import type { EffectTrigger } from './effectTriggerTypes.js';
+import type { SkillType } from './types.js';
 
+import { isPerSourceCondition } from './conditionTemplates.js';
 import {
+  listEffectEventTriggers,
   resolveEffectLandingGates,
   resolveGateScale,
+  resolveTriggerActionGate,
 } from './effectTriggers.js';
+import {
+  listTriggerBranches,
+  mapTriggerBranches,
+} from './effectTriggerTypes.js';
 
 /**
- * Проверяет, иммунна ли цель к состоянию.
+ * Состоится ли срабатывание наверняка, когда придёт его событие: ни условия,
+ * ни спасброска, ни шанса, ни цены, ни вопроса владельцу.
  *
- * @param conditionImmunities - ключи состояний, к которым цель иммунна
- * @param conditionKey - проверяемое состояние
- * @returns `true`, если состояние накладывать нельзя
+ * @param trigger - срабатывание
+ * @returns `true`, если помешать ему нечему
  */
-export function isImmuneToCondition(
+function isUnconditionalTrigger(trigger: EffectTrigger): boolean {
+  return (
+    !trigger.condition?.trim()
+    && trigger.save === undefined
+    && trigger.chancePercent === undefined
+    && trigger.cost === undefined
+    && trigger.pay === undefined
+    && trigger.ask === undefined
+  );
+}
+
+/**
+ * Состояния, без которых эффект не держится: «без сознания, пока отравлена».
+ * В данных это срабатывание «состояние снялось» с названным состоянием, которое
+ * наверняка снимает сам эффект. Может не состояться — эффект бывает и без
+ * состояния.
+ *
+ * @param effect - эффект
+ * @returns ключи состояний
+ */
+function listSustainingConditions(effect: ActiveEffect): ConditionRef[] {
+  return listEffectEventTriggers(effect, 'conditionLost').flatMap((trigger) => {
+    const removesEffect = trigger.actions.some(
+      (action) =>
+        action.type === 'removeSelf'
+        && resolveTriggerActionGate(trigger, action) === 'always',
+    );
+
+    return trigger.conditionKey !== undefined
+      && removesEffect
+      && isUnconditionalTrigger(trigger)
+      ? [trigger.conditionKey]
+      : [];
+  });
+}
+
+/**
+ * Не пускает ли эффект иммунитет цели: к состоянию самого эффекта или к
+ * состоянию, на котором он держится. Невосприимчивый к отравлению от яда дроу
+ * не засыпает: сон длится, «пока цель отравлена», а отравить её нельзя.
+ *
+ * @param effect - эффект
+ * @param conditionImmunities - ключи состояний, к которым цель иммунна
+ * @returns `true`, если эффект на цель не ложится
+ */
+export function isEffectBlockedByImmunity(
+  effect: ActiveEffect,
   conditionImmunities: readonly string[],
-  conditionKey: ConditionRef,
 ): boolean {
-  return conditionImmunities.includes(conditionKey);
+  if (conditionImmunities.length === 0) {
+    return false;
+  }
+
+  const conditionKeys = [
+    ...(effect.conditionKey === undefined ? [] : [effect.conditionKey]),
+    ...listSustainingConditions(effect),
+  ];
+
+  return conditionKeys.some((conditionKey) =>
+    conditionImmunities.includes(conditionKey),
+  );
 }
 
 /**
@@ -62,18 +125,59 @@ export function effectIdentityKey(effect: ActiveEffect): string {
       : `tag:${effect.tag}`;
   }
 
-  return effect.conditionKey
-    ? `condition:${effect.conditionKey}`
-    : `name:${effect.name.trim().toLowerCase()}`;
+  if (!effect.conditionKey) {
+    return `name:${effect.name.trim().toLowerCase()}`;
+  }
+
+  // «Схвачен» держит наложивший: захват волка и захват монаха — два разных
+  // состояния, а повторный захват тем же держащим обновляет своё. Без
+  // наложившего (повешено рукой) — одно общее, как у прочих состояний
+  return effect.sourceActorId && isPerSourceCondition(effect.conditionKey)
+    ? `condition:${effect.conditionKey}:${effect.sourceActorId}`
+    : `condition:${effect.conditionKey}`;
+}
+
+/**
+ * Сильнее ли лежащий на цели одноимённый эффект нового — тогда новое наложение
+ * не ложится. Правило 2024 «Combining Game Effects»: из одноимённых действует
+ * самый сильный, при равной силе — самый недавний.
+ *
+ * Сила меряется кругом каста: другой меры, общей для всех эффектов, нет.
+ * Эффект своего же наложившего всегда обновляется — повтор своего каста
+ * меньшим кругом заменяет прежний, а не теряется (прежний каст и так кончается).
+ *
+ * @param existing - эффект, уже лежащий на цели
+ * @param incoming - накладываемый эффект с той же идентичностью
+ * @returns `true`, если лежащий сильнее и новый надо отбросить
+ */
+function outranksIncoming(
+  existing: ActiveEffect,
+  incoming: ActiveEffect,
+): boolean {
+  if (
+    existing.sourceActorId === undefined
+    || incoming.sourceActorId === undefined
+    || existing.sourceActorId === incoming.sourceActorId
+  ) {
+    return false;
+  }
+
+  if (existing.castLevel === undefined || incoming.castLevel === undefined) {
+    return false;
+  }
+
+  return existing.castLevel > incoming.castLevel;
 }
 
 /**
  * Сливает накладываемые эффекты в список цели по правилу D&D 5e 2024
  * «Combining Game Effects»: РАЗНЫЕ эффекты складываются (стакаются), а эффекты
- * с тем же именем/`conditionKey` НЕ дублируются — новое наложение ЗАМЕНЯЕТ
- * прежнее (обновляет длительность и берёт более новую/сильную версию,
- * «применяется самый недавний»). Дубли внутри самой пачки тоже схлопываются
- * (побеждает последний). Отключённые эффекты на цели не трогаются.
+ * с тем же именем/`conditionKey` НЕ дублируются. Действует самый сильный:
+ * одноимённый эффект другого наложившего, сотворённый БОЛЕЕ ВЫСОКИМ кругом,
+ * остаётся, а новое наложение не ложится. При равной силе (или когда силу не
+ * сравнить) новое ЗАМЕНЯЕТ прежнее — «применяется самый недавний». Дубли
+ * внутри самой пачки тоже схлопываются (побеждает последний). Отключённые
+ * эффекты на цели не трогаются.
  *
  * @param current - активные эффекты цели (не мутируется)
  * @param incoming - накладываемые эффекты (уже инстанцированные, со своими id)
@@ -99,16 +203,49 @@ export function mergeAppliedEffects(
     dedupedIncoming.unshift(effect);
   }
 
+  // Новый не ложится, если на цели уже лежит одноимённый сильнее него
+  const activeByKey = new Map<string, ActiveEffect>();
+
+  for (const effect of current) {
+    if (!effect.disabled) {
+      activeByKey.set(effectIdentityKey(effect), effect);
+    }
+  }
+
+  const landing = dedupedIncoming.filter((effect) => {
+    const existing = activeByKey.get(effectIdentityKey(effect));
+
+    return existing === undefined || !outranksIncoming(existing, effect);
+  });
+
   // Из текущих убираем активные, которые заменяются новыми; отключённые не трогаем
   const replacedKeys = new Set(
-    dedupedIncoming.map((effect) => effectIdentityKey(effect)),
+    landing.map((effect) => effectIdentityKey(effect)),
   );
 
   const kept = current.filter(
     (effect) => effect.disabled || !replacedKeys.has(effectIdentityKey(effect)),
   );
 
-  return [...kept, ...dedupedIncoming];
+  return [...kept, ...landing];
+}
+
+/**
+ * Какие из накладываемых эффектов действительно легли после
+ * {@link mergeAppliedEffects}: одноимённый слабее лежащего отбрасывается, и
+ * карточка в чате не должна называть его наложенным.
+ *
+ * @param merged - список эффектов цели после слияния
+ * @param incoming - эффекты, которые пытались наложить
+ * @returns легшие эффекты в порядке `incoming`
+ */
+export function pickLandedEffects(
+  merged: readonly ActiveEffect[],
+  incoming: readonly ActiveEffect[],
+): ActiveEffect[] {
+  const mergedIds = new Set(merged.map((effect) => effect.id));
+
+  return incoming.filter((effect) => mergedIds.has(effect.id));
 }
 
 /**
@@ -173,7 +310,7 @@ export function resolveEffectSaveDc(dc: number, sourceDc: number): number {
  * @returns `true`, если хоть одно срабатывание ждёт Сл источника
  */
 function hasSourceTriggerSaveDc(effect: ActiveEffect): boolean {
-  return (effect.triggers ?? []).some(
+  return (effect.triggers ?? []).flatMap(listTriggerBranches).some(
     (trigger) =>
       trigger.save?.dc === 0
       || trigger.actions.some(
@@ -299,7 +436,13 @@ export function stampSourceTurnSaveDc(
           },
         }
       : recurringDamage,
-    triggers: triggers?.map((trigger) => stampTriggerSaveDc(trigger, sourceDc)),
+    // Варианты срабатывания «на выбор» несут свои спасброски — Сл источника
+    // проставляется и им
+    triggers: triggers?.map((trigger) =>
+      mapTriggerBranches(trigger, (branch) =>
+        stampTriggerSaveDc(branch, sourceDc),
+      ),
+    ),
   };
 }
 
@@ -420,6 +563,8 @@ export interface EffectApplication {
  * @param context.applySaveSucceeded - прошла ли цель `applySave` (если кидался)
  * @param context.targetFlags - флаги цели: «Увёртливость» на спасброске эффекта
  * @param context.againstMagic - спасбросок эффекта навязан магией
+ * @param context.failThresholdMissed - провал не дотянул до порога эффекта
+ *   («на 5 или больше»): эффект не срабатывает вовсе
  * @returns применимость эффекта и множитель его урона
  */
 export function resolveEffectApplication(
@@ -429,8 +574,13 @@ export function resolveEffectApplication(
     applySaveSucceeded?: boolean;
     targetFlags?: ReadonlySet<string>;
     againstMagic?: boolean;
+    failThresholdMissed?: boolean;
   },
 ): EffectApplication {
+  if (context.failThresholdMissed) {
+    return { applyEffect: false, damageMultiplier: 0 };
+  }
+
   // Прошла ли цель релевантный спасбросок?
   const saved = effect.applySave
     ? context.applySaveSucceeded === true

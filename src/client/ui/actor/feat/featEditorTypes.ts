@@ -14,10 +14,11 @@
  * повышение характеристики по выбору всегда привязано к строке-выбору.
  */
 
-import type { AbilityType, DefensibleDamageType } from '@vtt/shared';
 import type {
+  AbilityType,
   ConditionKey,
   DamageDefenseKind,
+  DefensibleDamageType,
   FeatAbilityScoreIncrease,
   FeatChoice,
   FeatChoiceOption,
@@ -34,6 +35,7 @@ import type {
   FeatSenseKind,
   FeatSpellListExpansion,
   FeatSpellListGroup,
+  GrantedSpellAbilityFields,
   GrantedSpellRef,
 } from '@vtt/shared/system/dnd.js';
 
@@ -230,8 +232,11 @@ export const SPELL_CHOICE_TYPES: readonly FeatChoiceType[] = [
   'spellcastingAbility',
 ];
 
-/** Как задан круг порции заклинаний. */
-export type SpellLevelMode = 'any' | 'exact' | 'upTo';
+/**
+ * Как задан круг порции заклинаний. `slots` — не выше доступных персонажу
+ * ячеек, заговоры всегда: «Магические открытия» барда.
+ */
+export type SpellLevelMode = 'any' | 'exact' | 'upTo' | 'slots';
 
 /** Откуда порция заклинаний берёт пул. */
 export type SpellPickSource = 'filter' | 'list';
@@ -250,7 +255,7 @@ export interface EditableSpellPickRow {
   /** Машинный ключ выбора: по нему лист помнит ответ игрока. Автору не виден */
   key: string;
   mode: SpellLevelMode;
-  /** Круг: точный при `exact`, наибольший при `upTo`; у `any` не задан */
+  /** Круг: точный при `exact`, наибольший при `upTo`; у `any` и `slots` не задан */
   level: number | undefined;
   count: number;
   countEqualsProficiencyBonus: boolean;
@@ -273,6 +278,11 @@ export interface EditableSpellPickRow {
   listedSpells: GrantedSpellRef[];
   /** Выбор пересматривается на отдыхе. Приходит из записи, формой не правится */
   rechooseOnLongRest: boolean;
+  /**
+   * Получая уровень, игрок может заменить одно из выбранных заклинаний другим из
+   * той же порции: «Магические открытия» барда.
+   */
+  rechooseOnLevelUp: boolean;
   /**
    * Выбранные заклинания не нужно готовить, и места в числе класса они не
    * занимают: заговор «Чудотворца» идёт сверх колонки «Заговоры». Та же
@@ -344,6 +354,9 @@ const SPELL_LEVEL_EXACT_PREFIX = 'exact:';
 
 /** Приставка значения селекта для потолка круга. */
 const SPELL_LEVEL_UP_TO_PREFIX = 'upTo:';
+
+/** Значение селекта «не выше доступных ячеек»: круг считает лист в момент выбора. */
+const SPELL_LEVEL_SLOTS_VALUE = 'slots';
 
 // ── Строка модификатора (вкладка «Автоматизация») ─────────────
 
@@ -435,6 +448,33 @@ const FLAG_MODIFIER_KINDS: ReadonlySet<ModifierRowKind> = new Set([
 /** Нужно ли модификатору числовое поле. */
 export function modifierHasValue(kind: ModifierRowKind): boolean {
   return !FLAG_MODIFIER_KINDS.has(kind);
+}
+
+/**
+ * Модификаторы, значение которых — расстояние в футах правил (скорости,
+ * чувства, телепатия): форма показывает и принимает их в единице мира.
+ */
+const DISTANCE_MODIFIER_KINDS: ReadonlySet<ModifierRowKind> =
+  new Set<ModifierRowKind>([
+    'speedWalk',
+    'speedFly',
+    'speedClimb',
+    'speedSwim',
+    'darkvision',
+    'senseBlindsight',
+    'senseTruesight',
+    'senseTremorsense',
+    'telepathy',
+  ]);
+
+/**
+ * Расстояние ли значение строки модификатора.
+ *
+ * @param kind - вид строки
+ * @returns `true` для скоростей, чувств и телепатии
+ */
+export function isDistanceModifierKind(kind: ModifierRowKind): boolean {
+  return DISTANCE_MODIFIER_KINDS.has(kind);
 }
 
 /** Чувства-модификаторы и их вид в блобе черты. */
@@ -616,13 +656,32 @@ export interface EditableGrantedSpellGroup {
   /** Круг: точный при `exact`, наибольший при `upTo`; иначе не задан */
   level?: number;
   /**
-   * Характеристика, от которой считаются заклинания группы; пусто — берётся выше:
-   * ответом игрока, характеристикой записи, характеристикой класса.
+   * Характеристики, от которых считаются заклинания группы. Пусто — берётся
+   * выше: ответом игрока, характеристикой записи, характеристикой класса; одна —
+   * она и есть; несколько — игрок выбирает одну при взятии записи.
    */
-  spellcastingAbility?: AbilityType;
+  spellcastingAbilities: AbilityType[];
   /** Заклинания группы не занимают подготовку */
   alwaysPrepared: boolean;
+  /**
+   * Перечисленное заклинание открывается, только когда у персонажа есть ячейка
+   * его круга (`GrantedSpellRef.fromSlots`). У списка класса не используется —
+   * там та же граница задаётся кругом «не выше доступного».
+   */
+  fromSlots: boolean;
+  /**
+   * Ключ ресурса записи, за счёт которого перечисленные заклинания можно
+   * наложить без ячейки (`GrantedSpellRef.freeCastCounter`); нет — только
+   * ячейками. У списка класса не используется.
+   */
+  freeCastCounter?: string;
 }
+
+/**
+ * Значение селекта «без ячейки за счёт ресурса», когда ресурс не выбран:
+ * пустая строка значением пункта у селекта не годится
+ */
+export const FREE_CAST_COUNTER_NONE = '__slots-only__';
 
 /** Откуда группа берёт заклинания. */
 export type GrantedSpellGroupSource = 'list' | 'classList';
@@ -642,9 +701,10 @@ export const GRANTED_SPELL_GROUP_SOURCE_OPTIONS: {
 /**
  * Круг группы «весь список класса» одним списком.
  *
- * «Не выше доступного круга» есть только здесь, а не у порции выбора: выбирает игрок
- * сам и видит круг в списке, а выдача сыплется на лист молча — и «все заклинания
- * друида» без границы дали бы девятый круг на первом уровне.
+ * «Не выше доступного круга» здесь обязателен по смыслу: выдача сыплется на лист
+ * молча — и «все заклинания друида» без границы дали бы девятый круг на первом
+ * уровне. У порции выбора тот же круг задаёт «заговор или заклинание, для которого
+ * у вас есть ячейки» («Магические открытия» барда).
  */
 export const CLASS_SPELLS_LEVEL_OPTIONS: {
   value: string;
@@ -713,8 +773,50 @@ export function createGrantedSpellGroup(): EditableGrantedSpellGroup {
     classNames: [],
     spellPackIds: [],
     levelMode: 'slots',
+    spellcastingAbilities: [],
     alwaysPrepared: false,
+    fromSlots: false,
   };
+}
+
+/**
+ * Характеристики группы выдачи одним списком: в блобе одна лежит своим полем, а
+ * выбор из нескольких — отдельным.
+ *
+ * @param fields - характеристика и варианты выбора группы из блоба
+ * @returns характеристики группы; пусто — группа их не задаёт
+ */
+export function readGroupAbilities(
+  fields: GrantedSpellAbilityFields,
+): AbilityType[] {
+  if (fields.spellcastingAbility) {
+    return [fields.spellcastingAbility];
+  }
+
+  return [...(fields.spellcastingAbilityOptions ?? [])];
+}
+
+/**
+ * Поля блоба из характеристик группы: обратный ход {@link readGroupAbilities}.
+ *
+ * Одна характеристика пишется прежним полем — его читают все потребители, и
+ * запись без выбора не меняет формы. Выбор из нескольких уезжает своим полем, а
+ * прежнее остаётся пустым: иначе потребитель, не знающий о выборе, молча
+ * посчитал бы заклинания от первого варианта, не спросив игрока.
+ *
+ * @param abilities - характеристики группы
+ * @returns поля характеристики для блоба; пусто — группа их не задаёт
+ */
+export function buildGroupAbilityFields(
+  abilities: ReadonlyArray<AbilityType>,
+): Pick<GrantedSpellRef, 'spellcastingAbility' | 'spellcastingAbilityOptions'> {
+  const [only] = abilities;
+
+  if (abilities.length > 1) {
+    return { spellcastingAbilityOptions: [...abilities] };
+  }
+
+  return only ? { spellcastingAbility: only } : {};
 }
 
 /**
@@ -731,7 +833,9 @@ export function grantedSpellGroupTitle(
     : 'сразу';
 
   if (group.source === 'list') {
-    return `Перечисленные — ${level}`;
+    return group.fromSlots
+      ? `Перечисленные — ${level}, при ячейке круга`
+      : `Перечисленные — ${level}`;
   }
 
   const classes = group.classNames.length
@@ -793,7 +897,8 @@ export const GRANT_ROW_KIND_OPTIONS: {
 ];
 
 /**
- * Круг порции заклинаний одним списком: «любой круг», точный круг и потолок.
+ * Круг порции заклинаний одним списком: «любой круг», «не выше доступного круга»
+ * (по ячейкам персонажа), точный круг и потолок.
  * Двумя полями то же самое задавалось противоречиво — автор ставил и круг, и
  * потолок, а значило это уже третье.
  */
@@ -802,6 +907,7 @@ export const SPELL_PICK_LEVEL_OPTIONS: {
   label: string;
 }[] = [
   { value: SPELL_LEVEL_ANY_VALUE, label: SPELL_CHOICE_LABELS.anyLevel },
+  { value: SPELL_LEVEL_SLOTS_VALUE, label: SPELL_CHOICE_LABELS.slotsLevel },
   ...SPELL_LEVEL_OPTIONS.map((option) => ({
     value: `${SPELL_LEVEL_EXACT_PREFIX}${option.value}`,
     label: option.label,
@@ -820,6 +926,10 @@ export const SPELL_PICK_LEVEL_OPTIONS: {
  * @param row - порция заклинаний
  */
 export function getSpellPickLevelValue(row: EditableSpellPickRow): string {
+  if (row.mode === 'slots') {
+    return SPELL_LEVEL_SLOTS_VALUE;
+  }
+
   if (row.mode === 'any' || row.level === undefined) {
     return SPELL_LEVEL_ANY_VALUE;
   }
@@ -839,6 +949,10 @@ export function parseSpellPickLevelValue(value: string): {
   mode: SpellLevelMode;
   level: number | undefined;
 } {
+  if (value === SPELL_LEVEL_SLOTS_VALUE) {
+    return { mode: 'slots', level: undefined };
+  }
+
   const prefixes: [string, SpellLevelMode][] = [
     [SPELL_LEVEL_EXACT_PREFIX, 'exact'],
     [SPELL_LEVEL_UP_TO_PREFIX, 'upTo'],
@@ -1013,6 +1127,7 @@ export function createSpellPickRow(
     source: 'filter',
     listedSpells: [],
     rechooseOnLongRest: false,
+    rechooseOnLevelUp: false,
     alwaysPrepared: false,
     requiredLevel: 0,
   };
@@ -1156,8 +1271,12 @@ function spellPickRow(choice: FeatChoice): EditableSpellPickRow {
 
   let mode: SpellLevelMode = 'any';
 
+  // Круг «по ячейкам» сильнее числового потолка: выгрузка при отметке числа не
+  // шлёт, а оставшееся от старой правки читается так же, как его читает лист
   if (exactLevel !== undefined) {
     mode = 'exact';
+  } else if (filter?.fromSlots) {
+    mode = 'slots';
   } else if (filter?.maxLevel !== undefined) {
     mode = 'upTo';
   }
@@ -1166,7 +1285,7 @@ function spellPickRow(choice: FeatChoice): EditableSpellPickRow {
     uid: generateId('spellpick'),
     key: choice.key,
     mode,
-    level: exactLevel ?? filter?.maxLevel,
+    level: mode === 'slots' ? undefined : (exactLevel ?? filter?.maxLevel),
     count: choice.count && choice.count > 0 ? choice.count : 1,
     countEqualsProficiencyBonus: choice.countEqualsProficiencyBonus ?? false,
     label: choice.label ?? '',
@@ -1180,6 +1299,7 @@ function spellPickRow(choice: FeatChoice): EditableSpellPickRow {
       name: option.name ?? option.value,
     })),
     rechooseOnLongRest: choice.rechooseOnLongRest ?? false,
+    rechooseOnLevelUp: choice.rechooseOnLevelUp ?? false,
     alwaysPrepared: choice.alwaysPrepared ?? false,
     requiredLevel: choice.requiredLevel ?? 0,
   };
@@ -1634,7 +1754,7 @@ export function featDataToGrants(
       levelMode: classSpellsLevelMode(group),
       level: group.level ?? group.maxLevel,
       requiredLevel: group.requiredLevel,
-      spellcastingAbility: group.spellcastingAbility,
+      spellcastingAbilities: readGroupAbilities(group),
       alwaysPrepared:
         group.alwaysPrepared ?? featData.grantedSpellsAlwaysPrepared ?? false,
     })),
@@ -1667,21 +1787,32 @@ function groupGrantedSpellRefs(
 
   for (const ref of refs) {
     // Ключ карты — уровень числом: «сразу» и «с первого» — одно и то же, и
-    // двумя ступенями они выглядели бы как разные. Характеристика и подготовка
-    // входят в ключ: заклинания, которые считаются от разных характеристик, —
+    // двумя ступенями они выглядели бы как разные. Характеристика, подготовка и
+    // отметка «при ячейке круга» входят в ключ: заклинания с разными настройками —
     // разные группы, иначе настройка одного стёрла бы настройку другого
     const level =
       ref.requiredLevel && ref.requiredLevel > 1 ? ref.requiredLevel : 1;
 
     const prepared = ref.alwaysPrepared ?? fallbackAlwaysPrepared;
-    const key = `${level}:${ref.spellcastingAbility ?? ''}:${prepared}`;
+    const fromSlots = ref.fromSlots === true;
+    const freeCastCounter = ref.freeCastCounter ?? '';
+
+    const abilities = readGroupAbilities(ref);
+
+    const key = `${level}:${abilities.join(',')}:${prepared}:${fromSlots}:${freeCastCounter}`;
 
     let group = byKey.get(key);
 
     if (!group) {
       group = listGrantedSpellGroup([], level > 1 ? level : undefined);
-      group.spellcastingAbility = ref.spellcastingAbility;
+      group.spellcastingAbilities = abilities;
       group.alwaysPrepared = prepared;
+      group.fromSlots = fromSlots;
+
+      if (freeCastCounter) {
+        group.freeCastCounter = freeCastCounter;
+      }
+
       byKey.set(key, group);
       groups.push(group);
     }
@@ -1690,7 +1821,10 @@ function groupGrantedSpellRefs(
       ...ref,
       requiredLevel: undefined,
       spellcastingAbility: undefined,
+      spellcastingAbilityOptions: undefined,
       alwaysPrepared: undefined,
+      fromSlots: undefined,
+      freeCastCounter: undefined,
     });
   }
 
@@ -1915,6 +2049,12 @@ function buildSpellFilter(
     built.maxLevel = row.level;
   }
 
+  // Круг «по ячейкам» пишется одной отметкой, без числа: две границы разом
+  // были бы двумя ответами на один вопрос
+  if (row.mode === 'slots') {
+    built.fromSlots = true;
+  }
+
   if (row.schools.length > 0) {
     built.schools = [...row.schools];
   }
@@ -2057,6 +2197,11 @@ function buildSpellChoices(
 
     if (row.rechooseOnLongRest) {
       built.rechooseOnLongRest = true;
+    }
+
+    // Снятая отметка не пишется: её отсутствие и значит «замены нет»
+    if (row.rechooseOnLevelUp) {
+      built.rechooseOnLevelUp = true;
     }
 
     if (row.alwaysPrepared) {
@@ -2557,9 +2702,7 @@ function applyGrantedSpellGroups(
           : {}),
         ...(group.levelMode === 'slots' ? { fromSlots: true } : {}),
         ...(group.requiredLevel ? { requiredLevel: group.requiredLevel } : {}),
-        ...(group.spellcastingAbility
-          ? { spellcastingAbility: group.spellcastingAbility }
-          : {}),
+        ...buildGroupAbilityFields(group.spellcastingAbilities),
         // Отметка пишется всегда, а не только взведённая: у записи есть своя,
         // прежняя, и пропуск снятой отметки означал бы «как у записи»
         alwaysPrepared: group.alwaysPrepared,
@@ -2576,10 +2719,14 @@ function applyGrantedSpellGroups(
       refs.push({
         ...buildGrantedSpellRef(spell),
         ...(group.requiredLevel ? { requiredLevel: group.requiredLevel } : {}),
-        ...(group.spellcastingAbility
-          ? { spellcastingAbility: group.spellcastingAbility }
-          : {}),
+        ...buildGroupAbilityFields(group.spellcastingAbilities),
         alwaysPrepared: group.alwaysPrepared,
+        // Только взведённая: отсутствие поля и есть «без проверки ячеек»
+        ...(group.fromSlots ? { fromSlots: true } : {}),
+        // Только выбранный ресурс: отсутствие поля и есть «только ячейками»
+        ...(group.freeCastCounter
+          ? { freeCastCounter: group.freeCastCounter }
+          : {}),
       });
     }
   }

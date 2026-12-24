@@ -23,11 +23,9 @@ import type {
 
 import type { CheckRollResult } from '../ui/actor/diceRollTypes';
 
-import { resolveTokenScale } from '@/core/entityUtils';
 import { useModalManager } from '@/shared_ui/composables/useModalManager';
 import { useChatStore } from '@/stores/chatStore';
 import { useWorldStore } from '@/stores/worldStore';
-import { getTokenEdgeDistance } from '@vtt/shared';
 import {
   applyDamagePartsToCopy,
   buildEscapeAftermath,
@@ -41,11 +39,16 @@ import {
   escapeAsksDc,
   escapeNeedsOwnTurn,
   formatEffectEscapeLabel,
+  isWithinSceneLimit,
   listEffectEscapeRemovals,
   listEscapeChecks,
   listEscapeSkillChoices,
   mergeAppliedEffects,
   resolveEscapeRollMode,
+  resolvePublicEntityName,
+  snapSceneDistanceToRulesFoot,
+  toReachDistance,
+  toSceneFeetLimit,
 } from '@vtt/shared/system/dnd.js';
 
 import { useSystemToastStore } from '../stores/systemToastStore';
@@ -54,15 +57,17 @@ import {
   EFFECT_ESCAPE_LABELS,
   EFFECT_ESCAPE_MODAL_KEY_PREFIX,
   EFFECT_ESCAPE_PROMPT_MODAL,
-  EFFECT_QUESTION_PROMPT_MODAL,
 } from '../ui/effect/constants';
 import { EFFECT_ESCAPE_PROMPT_LABELS } from '../ui/effect/escapeLabels';
 import { recordEntityActionSpend } from './actionSpend';
 import { DAMAGE_CHAT_OPTIONS } from './damageChatMessage';
-import { isEntityOwnTurn } from './encounterTurn';
+import { isEntityInCombat, isEntityOwnTurn } from './encounterTurn';
 import { changeEntityCombatState } from './entityCombatWrite';
 import { controlsEntityAsUser } from './gmApprovalRequest';
 import { refuseWhilePaused } from './pauseLock';
+import { chooseOne } from './questionChoice';
+import { formatRulesFeetOnScene } from './sceneDistanceLabel';
+import { createSceneLevelMeasure } from './sceneLevelMeasure';
 import { refuseWhileSheetEditing } from './sheetEditLock';
 import { openSkillCheckModal } from './skillCheckRoll';
 import { resolveEntityStats } from './useResolvedStats';
@@ -121,8 +126,9 @@ function refuseOutsideOwnTurn(
 }
 
 /**
- * Существа текущей сцены в пределах футов от существа — по краям фишек, как
- * считает дистанцию атака.
+ * Существа текущей сцены в пределах футов от существа — по краям фишек в 3D,
+ * как считает дистанцию атака: с высотой полёта и без досягаемости сквозь
+ * перекрытие и стену.
  *
  * @param entityId - от кого мерить
  * @param feet - предел в футах
@@ -132,38 +138,33 @@ export function listEntitiesNear(
   entityId: string,
   feet: number,
 ): DnDSceneEntity[] {
-  const worldStore = useWorldStore();
-  const scene = worldStore.currentScene;
-  const tokens: Token[] = scene?.tokens ?? [];
+  const scene = useWorldStore().currentScene;
 
   if (!scene) {
     return [];
   }
 
-  /**
-   * Фишка с её настоящим масштабом на сцене.
-   *
-   * @param token - фишка
-   * @returns фишка для измерения
-   */
-  const scaled = (token: Token): Token => ({
-    ...token,
-    scale: resolveTokenScale(worldStore.currentWorld, token),
-  });
+  const tokens: Token[] = scene.tokens ?? [];
+  const measure = createSceneLevelMeasure(scene);
+  const origins = tokens.filter((token) => token.actorId === entityId);
 
-  const origins = tokens
-    .filter((token) => token.actorId === entityId)
-    .map(scaled);
+  // Мера сцены — в её единицах, предел записан в футах; расстояние — тем же
+  // допуском в полфута, что у досягаемости удара
+  const limit = toSceneFeetLimit(feet, scene.gridSettings);
 
   const nearIds = new Set(
     tokens
       .filter(
         (token) =>
           token.actorId !== entityId
-          && origins.some(
-            (origin) =>
-              getTokenEdgeDistance(origin, scaled(token), scene.gridSettings)
-              <= feet,
+          && origins.some((origin) =>
+            isWithinSceneLimit(
+              snapSceneDistanceToRulesFoot(
+                toReachDistance(measure(origin, token)),
+                scene.gridSettings,
+              ),
+              limit,
+            ),
           ),
       )
       .map((token) => token.actorId),
@@ -213,52 +214,6 @@ export function listEscapeActors(
     : [];
 
   return [...self, ...helpers];
-}
-
-/**
- * Спрашивает одно из нескольких плашкой вопроса; единственный вариант берётся
- * сразу, без вопроса. Закрытая плашка — отказ: продолжения нет.
- *
- * @param question - о чём спрашивают
- * @param sourceName - чей вопрос
- * @param options - варианты с подписями
- * @param proceed - продолжение с выбранным вариантом
- */
-function chooseOne<Option>(
-  question: string,
-  sourceName: string,
-  options: ReadonlyArray<{ label: string; value: Option }>,
-  proceed: (value: Option) => void,
-): void {
-  const [only] = options;
-
-  if (!only) {
-    return;
-  }
-
-  if (options.length === 1) {
-    proceed(only.value);
-
-    return;
-  }
-
-  useModalManager().openModal(EFFECT_QUESTION_PROMPT_MODAL, {
-    allowMultiple: true,
-    question,
-    options: options.map((option, index) => ({
-      id: String(index),
-      label: option.label,
-    })),
-    sourceName,
-    onAnswer: (optionId: string) => {
-      const chosen = options[Number(optionId)];
-
-      if (chosen) {
-        proceed(chosen.value);
-      }
-    },
-    onCancel: () => {},
-  });
 }
 
 /**
@@ -362,7 +317,7 @@ function settleEscape(
   }
 
   useChatStore().sendMessage(
-    `${effect.name}${EFFECT_ESCAPE_PROMPT_LABELS.failDamageMiddle}${hurt.name}${EFFECT_ESCAPE_PROMPT_LABELS.failDamageSuffix}${dealt}`,
+    `${effect.name}${EFFECT_ESCAPE_PROMPT_LABELS.failDamageMiddle}${resolvePublicEntityName(hurt)}${EFFECT_ESCAPE_PROMPT_LABELS.failDamageSuffix}${dealt}`,
     'text',
     undefined,
     undefined,
@@ -447,7 +402,11 @@ export function runEscapeAs(
   }
 
   // Причину отказа показывают, а не глотают: иначе кнопка молча не работает
-  const unavailable = describeEscapeUnavailable(effect, actor.entity);
+  const unavailable = describeEscapeUnavailable(
+    effect,
+    actor.entity,
+    isEntityInCombat(actor.entity.id),
+  );
 
   if (unavailable !== null) {
     warnEscapeUnavailable(unavailable);
@@ -569,7 +528,9 @@ export function runEffectEscape(carrierId: string, effectId: string): boolean {
       describeEscapeUnavailable(effect)
       ?? (escapeAllowsRole(effect.escape, 'self')
         ? EFFECT_ESCAPE_PROMPT_LABELS.noActor
-        : EFFECT_ESCAPE_PROMPT_LABELS.noHelper);
+        : EFFECT_ESCAPE_PROMPT_LABELS.noHelper(
+            formatRulesFeetOnScene(DEFAULT_REACH_FEET),
+          ));
 
     warnEscapeUnavailable(reason);
 

@@ -13,8 +13,6 @@
  * (`positionalEffects`), тики хода (`turnEffects`).
  */
 
-import type { AbilityType, SkillType } from '@vtt/shared';
-
 import type {
   ActiveEffect,
   AreaEffectTrigger,
@@ -38,8 +36,10 @@ import type {
   EffectTriggerEvent,
   EffectTriggerSave,
   EffectTriggerTurnOwner,
+  EffectTriggerVariant,
   NestedEffectTrigger,
 } from './effectTriggerTypes.js';
+import type { AbilityType, SkillType } from './types.js';
 
 import {
   DEFAULT_ACTIVATION_AMOUNT,
@@ -77,9 +77,11 @@ import {
   DEFAULT_TRIGGER_ATTACK_ROLE,
   DEFAULT_TRIGGER_CHOICE_COUNT,
   DEFAULT_TRIGGER_CHOICE_RADIUS,
+  DEFAULT_TRIGGER_VARIANT_LABEL,
   EFFECT_TRIGGER_TURN_OWNERS,
   HEALING_TRIGGER_EVENTS,
   isEffectTag,
+  listTriggerBranches,
   MAX_TRIGGER_CHOICE_COUNT,
   MIN_TRIGGER_LIMIT_MAX,
   MOVEMENT_TRIGGER_EVENTS,
@@ -87,6 +89,8 @@ import {
   OTHER_PARTY_TRIGGER_EVENTS,
   OWN_DEED_TRIGGER_EVENTS,
   PRESENCE_TRIGGER_EVENTS,
+  SPELL_CAST_TRIGGER_EVENTS,
+  triggerHasVariants,
   TURN_TRIGGER_EVENTS,
   WITNESS_TRIGGER_EVENTS,
 } from './effectTriggerTypes.js';
@@ -120,7 +124,7 @@ export const EFFECT_FORM_CONTEXTS = [
  * - `creatureTrait` — черта существа (на самом существе);
  * - `zone` — зона на сцене;
  * - `condition` — запись состояния мира;
- * - `generic` — место неизвестно (старое ядро): видно всё, как раньше.
+ * - `generic` — место неизвестно (окно открыто без места): видно всё.
  */
 export type EffectFormContext = (typeof EFFECT_FORM_CONTEXTS)[number];
 
@@ -176,14 +180,6 @@ export interface EffectFormLayoutOptions {
    * Не задано — считается, что есть (окно без этого знания доставку не прячет).
    */
   zoneAvailable?: boolean;
-}
-
-/** Прежние пропы окна — у ядра, которое ещё не передаёт место */
-export interface LegacyEffectFormProps {
-  /** Окно зоны */
-  showAreaTrigger?: boolean;
-  /** Окно записи состояния */
-  hideConditionPreset?: boolean;
 }
 
 /** Раскладка окна эффекта для текущего места и настройки */
@@ -576,25 +572,14 @@ export function isEffectFormContext(
 }
 
 /**
- * Место окна: явное из пропа, иначе — по прежним пропам старого ядра.
+ * Место окна из пропа `context`. Ядро передаёт его всегда (окно зоны —
+ * `zone`); неизвестное или пустое значение — общее окно.
  *
  * @param context - проп `context`
- * @param legacy - прежние пропы окна
  * @returns место окна
  */
-export function resolveEffectFormContext(
-  context: unknown,
-  legacy: LegacyEffectFormProps,
-): EffectFormContext {
-  if (isEffectFormContext(context)) {
-    return context;
-  }
-
-  if (legacy.showAreaTrigger) {
-    return 'zone';
-  }
-
-  return legacy.hideConditionPreset ? 'condition' : 'generic';
+export function resolveEffectFormContext(context: unknown): EffectFormContext {
+  return isEffectFormContext(context) ? context : 'generic';
 }
 
 /**
@@ -1051,6 +1036,8 @@ function resolveTriggerListLayout(place: {
     // действует и с которого что-то снимают
     ...(place.actsWithCarrier ? CONDITION_LOST_TRIGGER_EVENTS : []),
     ...(place.actsWithCarrier ? OWN_DEED_TRIGGER_EVENTS : []),
+    // «Накладывает заклинание» — тоже поступок живого носителя
+    ...(place.actsWithCarrier ? SPELL_CAST_TRIGGER_EVENTS : []),
     // «На глазах ранили союзника» — про носителя с фишкой: кого он видит,
     // знает только сцена
     ...(place.actsWithCarrier ? WITNESS_TRIGGER_EVENTS : []),
@@ -1089,6 +1076,11 @@ function resolveTriggerListLayout(place: {
       ...(place.canRemoveSelf
         ? (['endCast', 'removeSelf'] as const)
         : (['endCast'] as const)),
+      // Продлить можно только свой идущий срок: у включённого переключателя
+      // и у эффекта, лежащего на носителе
+      ...(place.switchesOn || place.canRemoveSelf
+        ? (['refreshDuration'] as const)
+        : []),
     ],
     triggerTurnOwners: place.hasSource
       ? EFFECT_TRIGGER_TURN_OWNERS
@@ -1467,7 +1459,8 @@ function explainUnsupportedTrigger(
 
   const unavailableActions = [
     ...new Set(
-      trigger.actions
+      listTriggerBranches(trigger)
+        .flatMap((branch) => branch.actions)
         .map((action) => action.type)
         .filter((type) => !actions.includes(type)),
     ),
@@ -2070,9 +2063,10 @@ function normalizeDraftTriggers(
   minDc: number,
 ): EffectTrigger[] | undefined {
   const normalized = (triggers ?? [])
-    .map(({ pay: draftPay, ...trigger }) => ({
+    .map(({ pay: draftPay, variants: draftVariants, ...trigger }) => ({
       ...trigger,
       ...withDraftPay(draftPay),
+      ...withDraftVariants(draftVariants, minDc),
       // Получатель — только у событий, где он работает
       recipient: resolveDraftRecipient(trigger),
       area:
@@ -2090,23 +2084,8 @@ function normalizeDraftTriggers(
         resolveDraftRecipient(trigger) === CHOICE_TRIGGER_RECIPIENT
           ? normalizeDraftChoice(trigger.choice)
           : undefined,
-      // Отметку без годного ключа схема записи выбросила бы вместе со всем
-      // срабатыванием — выбрасывается только само действие
-      actions: trigger.actions
-        .filter(
-          (action) => action.type !== 'applyTag' || isEffectTag(action.tag),
-        )
-        .map((action) =>
-          action.type === 'applyCondition'
-            ? normalizeDraftConditionAction(action, minDc)
-            : action,
-        ),
-      save: trigger.save
-        ? {
-            ...trigger.save,
-            dc: clampSaveDc(trigger.save.dc, minDc),
-          }
-        : undefined,
+      actions: normalizeDraftActions(trigger.actions, minDc),
+      save: normalizeDraftSave(trigger.save, minDc),
       limit: trigger.limit
         ? {
             ...trigger.limit,
@@ -2119,9 +2098,95 @@ function normalizeDraftTriggers(
           }
         : undefined,
     }))
-    .filter((trigger) => trigger.actions.length > 0);
+    .filter(
+      (trigger) => trigger.actions.length > 0 || triggerHasVariants(trigger),
+    );
 
   return normalized.length > 0 ? normalized : undefined;
+}
+
+/**
+ * Действия срабатывания или варианта для записи. Отметку без годного ключа
+ * схема записи выбросила бы вместе со всем срабатыванием — выбрасывается
+ * только само действие.
+ *
+ * @param actions - действия черновика
+ * @param minDc - минимум Сл места
+ * @returns действия для записи
+ */
+function normalizeDraftActions(
+  actions: readonly EffectTriggerAction[],
+  minDc: number,
+): EffectTriggerAction[] {
+  return actions
+    .filter((action) => action.type !== 'applyTag' || isEffectTag(action.tag))
+    .map((action) =>
+      action.type === 'applyCondition'
+        ? normalizeDraftConditionAction(action, minDc)
+        : action,
+    );
+}
+
+/**
+ * Спасбросок срабатывания или варианта для записи: Сл не ниже допустимой.
+ * Сл 0 рядом с формулой остаётся нулём: число считает формула по владельцу,
+ * а не посчиталась — срабатывание не выполняется со строкой в сводку. Иначе
+ * окно подменяло бы ноль единицей, и при сбое формулы спасбросок проходил бы
+ * у любого, а «открыл → сохранил» меняло бы запись.
+ *
+ * @param save - спасбросок черновика
+ * @param minDc - минимум Сл места
+ * @returns спасбросок либо `undefined`
+ */
+function normalizeDraftSave(
+  save: EffectTriggerSave | undefined,
+  minDc: number,
+): EffectTriggerSave | undefined {
+  if (!save) {
+    return undefined;
+  }
+
+  const keepsFormulaDc =
+    save.dc === SOURCE_SAVE_DC && Boolean(save.dcFormula?.trim());
+
+  return keepsFormulaDc ? save : { ...save, dc: clampSaveDc(save.dc, minDc) };
+}
+
+/**
+ * Варианты срабатывания «на выбор» для записи: подпись без пробелов по
+ * краям, пустое условие и пустая цена не пишутся, действия и Сл — как у
+ * самого срабатывания. Вариант без действий не пишется — разбор записи
+ * отбросил бы всё срабатывание. Пустой список — без поля.
+ *
+ * @param variants - варианты черновика
+ * @param minDc - минимум Сл места
+ * @returns поле `variants` либо ничего
+ */
+function withDraftVariants(
+  variants: readonly EffectTriggerVariant[] | undefined,
+  minDc: number,
+): { variants?: EffectTriggerVariant[] } {
+  const kept = (variants ?? []).flatMap((variant): EffectTriggerVariant[] => {
+    const actions = normalizeDraftActions(variant.actions, minDc);
+    const save = normalizeDraftSave(variant.save, minDc);
+    const pay = normalizeDraftPay(variant.pay);
+    const condition = variant.condition?.trim();
+
+    return actions.length > 0
+      ? [
+          {
+            id: variant.id,
+            label: variant.label.trim() || DEFAULT_TRIGGER_VARIANT_LABEL,
+            ...(condition ? { condition } : {}),
+            ...(save ? { save } : {}),
+            actions,
+            ...(pay ? { pay } : {}),
+          },
+        ]
+      : [];
+  });
+
+  return kept.length > 0 ? { variants: kept } : {};
 }
 
 /**

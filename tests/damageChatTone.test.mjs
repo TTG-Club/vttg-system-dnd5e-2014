@@ -33,12 +33,22 @@ function buildSpeakerChatOptions(speakerEntityId) {
   return speakerEntityId ? { speakerEntityId } : {};
 }
 
+/** Поля цели строки или шапки: имя и id сущности */
+function buildChatTargetFields(target) {
+  return target
+    ? {
+        target: target.name,
+        ...(target.entityId ? { targetEntityId: target.entityId } : {}),
+      }
+    : {};
+}
+
 /** Начало строки части: значок и название по виду части, цель — если названа */
-function buildDamageChatRowLabel(kind, targetName) {
+function buildDamageChatRowLabel(kind, rowTarget) {
   return {
     icon: kind.isHealing ? 'heal-icon' : 'damage-icon',
     name: 'kind',
-    ...(targetName ? { target: targetName } : {}),
+    ...buildChatTargetFields(rowTarget),
   };
 }
 
@@ -48,10 +58,10 @@ function buildUnappliedDamageValue(amount, detail) {
 }
 
 /** Шапка отдельной карточки: чем действовали и единственная цель */
-function buildActionChatHeader({ name, targetNames = [] }) {
+function buildActionChatHeader({ name, targets = [] }) {
   return {
     title: name,
-    ...(targetNames.length === 1 ? { target: targetNames[0] } : {}),
+    ...(targets.length === 1 ? buildChatTargetFields(targets[0]) : {}),
   };
 }
 
@@ -62,9 +72,9 @@ function headChatBlocks(header, blocks) {
   return first ? [{ ...first, ...header }, ...rest] : [{ ...header }];
 }
 
-/** Имя цели в строке — только когда целей несколько */
-function pickRowTargetName(targetName, targetCount) {
-  return targetCount > 1 ? targetName : undefined;
+/** Цель в строке — только когда целей несколько */
+function pickRowTarget(target, targetCount) {
+  return targetCount > 1 ? target : undefined;
 }
 
 /** Блок броска урона окном: строка с видом урона и брошенным числом без цели */
@@ -119,7 +129,10 @@ async function resolveWithoutTargets(parts, options = {}) {
       headChatBlocks,
       attachHpChangeDetails: (blocks) => blocks,
       isEntityHpShownToPlayers: () => true,
-      pickRowTargetName,
+      pickRowTarget,
+      buildChatTargetFields,
+      toChatTarget: (entityId, name) => ({ name, entityId }),
+      resolvePublicTargetName: (_entityId, name) => name,
       SPELL_NO_TARGETS_LABELS,
       SPELL_SUMMARY_LABELS: {},
       DAMAGE_DEDUCTION_LABELS: { header: 'Вычет' },
@@ -131,6 +144,9 @@ async function resolveWithoutTargets(parts, options = {}) {
       resolveGridCellSize: () => 5,
       resolveSelectedAttackTarget: () => null,
       resolveAttackerIgnoredResistances: () => [],
+      // Ключ применения у этих бросков не проверяется — контекст как есть
+      withSpellActionId: (context) => context,
+      withPartTargetPayload: (context) => context,
       isSaveAbility: () => false,
       getPartKindLabel: (part) => part.label,
       formatTargetGateSuffix: () => '',
@@ -259,6 +275,13 @@ it('лечение без цели остаётся обычным сообще�
   assert.equal(sent[0].options.speakerEntityId, 'caster');
 });
 
+/** Плашки исхода проверки — как в константах окна */
+const CHECK_OUTCOME_BADGES = {
+  success: { label: 'Успех', accent: 'success' },
+  fail: { label: 'Провал', accent: 'error' },
+  autoFail: { label: 'Автопровал', accent: 'error' },
+};
+
 /**
  * Бросает окном броска без броска попадания и отдаёт параметры сообщения.
  *
@@ -269,18 +292,28 @@ async function rollWindowWithoutAttack(window) {
   const sent = [];
   const rolls = [];
 
+  const props = {
+    rollLabel: 'Раздирание',
+    modifier: 0,
+    isHealing: window.isHealing ?? false,
+    skipChatMessage: false,
+    skipDamageApplication: false,
+    attackerId: window.attackerId,
+    targetDc: window.targetDc,
+  };
+
+  const resolveCheckOutcomeBadge = await loadHandler(
+    'src/client/ui/actor/DiceRollModal.vue',
+    'resolveCheckOutcomeBadge',
+    { props, CHECK_OUTCOME_BADGES },
+  );
+
   const performSimpleRoll = await loadHandler(
     'src/client/ui/actor/DiceRollModal.vue',
     'performSimpleRoll',
     {
-      props: {
-        rollLabel: 'Раздирание',
-        modifier: 0,
-        isHealing: window.isHealing ?? false,
-        skipChatMessage: false,
-        skipDamageApplication: false,
-        attackerId: window.attackerId,
-      },
+      props,
+      resolveCheckOutcomeBadge,
       rollFormula: { value: window.formula },
       effectiveFormula: { value: window.formula },
       bonusValue: { value: 0 },
@@ -364,4 +397,31 @@ it('бросок урона подписывается атакующим, а н
     }),
     { ...DAMAGE_CHAT_OPTIONS, speakerEntityId: 'familiar' },
   );
+});
+
+it('проверка со Сл — карточкой: что бросали шапкой, исход плашкой', async () => {
+  const success = await rollWindowWithoutAttack({
+    targetDc: 10,
+    returnsRoll: true,
+  });
+
+  // Блок собран в песочнице обработчика — сравнивается по содержимому
+  assert.deepEqual(JSON.parse(JSON.stringify(success.block)), {
+    title: 'Раздирание',
+    badge: CHECK_OUTCOME_BADGES.success,
+  });
+
+  const fail = await rollWindowWithoutAttack({
+    targetDc: 11,
+    returnsRoll: true,
+  });
+
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(fail.block.badge)),
+    CHECK_OUTCOME_BADGES.fail,
+  );
+
+  const plain = await rollWindowWithoutAttack({ returnsRoll: true });
+
+  assert.equal(plain.block, undefined, 'без Сл исхода нет — и карточки');
 });

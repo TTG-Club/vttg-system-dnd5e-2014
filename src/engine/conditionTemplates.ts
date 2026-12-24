@@ -22,9 +22,11 @@ import type {
 import type { ConditionKey, ConditionRef } from './conditionKeys.js';
 import type { WorldConditionDefinition } from './conditionRegistry.js';
 import type { ConditionEntry } from './consts.js';
+import type { EffectTrigger } from './effectTriggerTypes.js';
 
 import { generateId } from '@vtt/shared';
 
+import { isEffectDormant } from './activeEffectTypes.js';
 import { DEATH_CONDITION_KEY, isCanonConditionKey } from './conditionKeys.js';
 import { readWorldConditions } from './conditionRegistry.js';
 import { CONDITIONS } from './consts.js';
@@ -77,6 +79,24 @@ export interface ConditionEffectTemplate {
    * автор выхода не описал.
    */
   escape?: EffectEscape;
+  /**
+   * Снятие после броска атаки: «В засаде» кончается своей атакой. Правило
+   * состояния, как и выход из захвата: правка из мира его не отменяет.
+   */
+  consumeOn?: ActiveEffect['consumeOn'];
+  /**
+   * Срабатывания, которые состояние несёт само: «В засаде» снимается
+   * заклинанием с вербальным компонентом, «Застигнутый врасплох» — в конце
+   * своего первого хода. Правило состояния: правка из мира его не отменяет.
+   */
+  triggers?: readonly EffectTrigger[];
+  /**
+   * Состояние держит наложивший: «Схвачен» — схвачен КЕМ-ТО. Наложения от
+   * разных наложивших лежат рядом (вырваться — от каждого отдельно), повторное
+   * от того же — обновляет своё. Остальные одноимённые состояния не
+   * складываются вовсе. Правило состояния: правка из мира его не отменяет.
+   */
+  perSource?: true;
 }
 
 /**
@@ -85,7 +105,7 @@ export interface ConditionEffectTemplate {
  * движок не бросает, поэтому результат держащего бросающий называет как Сл
  * (`askDc`), а не кнопка молчит.
  */
-const GRAPPLED_ESCAPE: EffectEscape = {
+export const GRAPPLED_ESCAPE: EffectEscape = {
   cost: 'action',
   check: {
     skill: 'athletics',
@@ -94,6 +114,33 @@ const GRAPPLED_ESCAPE: EffectEscape = {
     askDc: true,
   },
 };
+
+/**
+ * Засада кончается заклинанием с вербальным компонентом: шум выдаёт
+ * спрятавшегося (PHB 2014, «Скрытность»). Своя атака снимает её полем `consumeOn`, «шум» и
+ * «нашли» — кнопками под сообщением о засаде.
+ */
+const HIDDEN_TRIGGERS: readonly EffectTrigger[] = [
+  {
+    id: 'hidden.verbalSpell',
+    event: 'spellCast',
+    condition: 'spell.verbal === true',
+    actions: [{ type: 'removeSelf' }],
+  },
+];
+
+/**
+ * «Застигнутый врасплох» (PHB 2014): в свой первый ход существо не
+ * перемещается и не совершает действий, а реакции возвращаются, когда этот ход
+ * окончен, — тогда состояние снимается само.
+ */
+const SURPRISED_TRIGGERS: readonly EffectTrigger[] = [
+  {
+    id: 'surprised.firstTurn',
+    event: 'turnEnd',
+    actions: [{ type: 'removeSelf' }],
+  },
+];
 
 // ── Шаблоны Conditions ────────────────────────────────────────
 
@@ -154,6 +201,17 @@ export const CONDITION_EFFECT_TEMPLATES: Record<
     changes: [],
     flags: ['speed.zero'],
     escape: GRAPPLED_ESCAPE,
+    perSource: true,
+  },
+
+  // Как «Невидимый», но без `vision.invisible`: с этим флагом система называет
+  // сущность невидимой, и ядро прячет её фишку от игроков, а спрятавшегося
+  // союзники видят. Врагам фишку прячет ведущий, как обычно
+  hidden: {
+    changes: [],
+    flags: ['attack.advantage', 'attacksAgainst.disadvantage'],
+    consumeOn: 'carrierAttack',
+    triggers: HIDDEN_TRIGGERS,
   },
 
   incapacitated: {
@@ -235,6 +293,12 @@ export const CONDITION_EFFECT_TEMPLATES: Record<
     // Ошеломлённый 2014 не может перемещаться — скорость 0, как у
     // Парализованного (в 2024 этот пункт убрали).
     flags: [...INCAPACITATED_FLAGS, 'speed.zero', ...HELPLESS_FLAGS],
+  },
+
+  surprised: {
+    changes: [],
+    flags: ['incapacitated', 'speed.zero'],
+    triggers: SURPRISED_TRIGGERS,
   },
 
   unconscious: {
@@ -400,6 +464,9 @@ export function listRuntimeConditions(): RuntimeCondition[] {
             hasLevels: canonTemplate.hasLevels,
             maxLevel: canonTemplate.maxLevel,
             escape: canonTemplate.escape,
+            consumeOn: canonTemplate.consumeOn,
+            triggers: canonTemplate.triggers,
+            perSource: canonTemplate.perSource,
           },
       isCanon: true,
       isOverridden: true,
@@ -477,6 +544,17 @@ export function getConditionTemplate(
   conditionKey: ConditionRef,
 ): ConditionEffectTemplate | undefined {
   return getRuntimeCondition(conditionKey)?.template;
+}
+
+/**
+ * Держит ли состояние наложивший: наложения от разных наложивших лежат
+ * рядом, а не заменяют друг друга ({@link ConditionEffectTemplate.perSource}).
+ *
+ * @param conditionKey - ключ состояния
+ * @returns `true` у «Схвачен» и других состояний «от кого-то»
+ */
+export function isPerSourceCondition(conditionKey: ConditionRef): boolean {
+  return getConditionTemplate(conditionKey)?.perSource === true;
 }
 
 // ── Exhaustion ────────────────────────────────────────────────
@@ -712,8 +790,37 @@ export function resolveEffectConditionKey(
 }
 
 /**
- * Несёт ли эффект состояние самой сущности. Аура, которая раздаёт состояние
- * другим, не в счёт: носителя она не метит.
+ * Настроенный ли это эффект, а не наложенное состояние: у применения и
+ * включения есть кнопка или переключатель, у ауры — радиус и круг
+ * получателей. Готовое состояние внутри не делает их наложенным состоянием:
+ * «Гнев природы» хранит «Опутанного» для целей, и снятие состояния с самого
+ * паладина не должно уносить его кнопку.
+ *
+ * @param effect - эффект сущности
+ * @returns `true` для применения, включения и ауры
+ */
+export function isConfiguredEffect(effect: ActiveEffect): boolean {
+  return effect.activation !== undefined || effect.aura !== undefined;
+}
+
+/**
+ * Метит ли эффект состоянием самого носителя. Не метят аура, которая раздаёт
+ * состояние другим, и спящий шаблон применения или включения: в нём
+ * состояние ждёт кнопки, а не действует.
+ *
+ * @param effect - эффект сущности
+ * @returns `true`, если состояние эффекта (если оно есть) лежит на носителе
+ */
+export function isConditionOnHolder(effect: ActiveEffect): boolean {
+  if (effect.aura && !effect.aura.applyToSelf) {
+    return false;
+  }
+
+  return !(effect.activation !== undefined && isEffectDormant(effect));
+}
+
+/**
+ * Несёт ли эффект состояние самой сущности (см. {@link isConditionOnHolder}).
  *
  * @param effect - активный эффект сущности
  * @param conditionKey - ключ состояния
@@ -724,8 +831,27 @@ export function isOwnConditionEffect(
   conditionKey: ConditionRef,
 ): boolean {
   return (
-    !(effect.aura && !effect.aura.applyToSelf)
+    isConditionOnHolder(effect)
     && resolveEffectConditionKey(effect) === conditionKey
+  );
+}
+
+/**
+ * Список эффектов без наложенного состояния. Шаблоны применения, включения и
+ * ауры с этим состоянием — не наложенное состояние, снятие их не трогает: у
+ * них своя строка с удалением.
+ *
+ * @param effects - эффекты сущности
+ * @param key - ключ снимаемого состояния
+ * @returns эффекты, которые остаются
+ */
+export function dropConditionEffects(
+  effects: readonly ActiveEffect[],
+  key: ConditionRef,
+): ActiveEffect[] {
+  return effects.filter(
+    (effect) =>
+      isConfiguredEffect(effect) || resolveEffectConditionKey(effect) !== key,
   );
 }
 
@@ -807,6 +933,14 @@ export function buildConditionActiveEffect(
 
   if (template.escape) {
     effect.escape = template.escape;
+  }
+
+  if (template.consumeOn) {
+    effect.consumeOn = template.consumeOn;
+  }
+
+  if (template.triggers && template.triggers.length > 0) {
+    effect.triggers = template.triggers.map((trigger) => ({ ...trigger }));
   }
 
   return effect;

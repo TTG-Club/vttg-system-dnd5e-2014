@@ -48,9 +48,11 @@ import type {
   AttackDamageAction,
   AttackDamageActionRefusal,
   AttackDamageModes,
+  AttackDamagePart,
   AttackDamageRecord,
   AttackDamageTarget,
   ChangedDamageModes,
+  ChatTarget,
   DnDSceneEntity,
   HpChangeRowPlacement,
 } from '@vtt/shared/system/dnd.js';
@@ -64,6 +66,7 @@ import {
   attachHpChangeDetails,
   ATTACK_DAMAGE_FOLLOW_UP_KIND,
   ATTACK_DAMAGE_REVERTED_FOLLOW_UP_KIND,
+  buildChatTargetFields,
   buildDamageChatBlock,
   buildDamageChatRowLabel,
   buildDamageLabel,
@@ -79,16 +82,18 @@ import {
   listRolledDiceValues,
   listUnrolledCritDice,
   parseAttackDamageRecord,
-  pickRowTargetName,
+  pickRowTarget,
   planDamageReroll,
+  planSneakAttackReapply,
+  raiseDiceToMinimum,
   readDamageModes,
   resolveAttackDamageActionRefusal,
   resolveEntityCurrentHp,
   resolveEntityTempHp,
+  resolvePublicEntityName,
   REVERT_CHAT_DAMAGE_PERMISSION,
   revertRecordedDamage,
   revertRecordedDeathSaves,
-  serializeAttackDamageRecord,
   supportsDamageModes,
   toRollerFormula,
   withCritDiceRolls,
@@ -101,9 +106,21 @@ import {
   ATTACK_DAMAGE_ACTION_LABELS,
   DAMAGE_DEDUCTION_LABELS,
 } from '../ui/actor/constants';
+import {
+  resolvePublicTargetName,
+  serializeChatDamageRecord,
+  toRecordChatTarget,
+} from './chatTargetNames';
 import { buildAttackDamageChatOptions } from './damageChatMessage';
+import { resolveTurnStamp } from './encounterTurn';
 import { changeEntityCombatState } from './entityCombatWrite';
 import { changeEntitySheet } from './entitySheetWrite';
+import {
+  isSneakAttackSpentNow,
+  refundSneakAttackOptions,
+  releaseSneakAttack,
+  spendSneakAttack,
+} from './sneakAttackUsage';
 import { getPartKindLabel } from './spellResolutionShared';
 
 /** Повторный урон одной цели: что с неё снято и чем это показать в чате */
@@ -133,16 +150,12 @@ const ATTACK_DAMAGE_REFUSAL_TITLES: Readonly<
 
 /**
  * Есть ли у роли пользователя право «Отмена урона из чата». Мастеру ядро
- * отвечает «да» всегда; ядро старше этого права проверку ролей системе не
- * отдаёт — там отмена остаётся мастеру.
+ * отвечает «да» всегда.
  *
  * @returns `true`, если пользователь вправе отменять урон своей атаки
  */
 function canRevertDamage(): boolean {
-  return (
-    typeof usePermissions === 'function'
-    && usePermissions().hasPermission.value(REVERT_CHAT_DAMAGE_PERMISSION)
-  );
+  return usePermissions().hasPermission.value(REVERT_CHAT_DAMAGE_PERMISSION);
 }
 
 /**
@@ -224,8 +237,7 @@ function readActionableRecord(
 }
 
 /**
- * Заменяет дополнение карточки. Ядро без замены дополнений действий не
- * регистрирует вовсе, поэтому отсутствие метода здесь — только страховка.
+ * Заменяет дополнение карточки.
  *
  * @param context - сообщение и заменяемое дополнение
  * @param replacement - новое дополнение
@@ -234,7 +246,7 @@ function replaceFollowUp(
   context: ChatFollowUpActionContext,
   replacement: ChatFollowUpInput,
 ): void {
-  useChatStore().replaceFollowUp?.(
+  useChatStore().replaceFollowUp(
     context.message.id,
     context.followUp.id,
     replacement,
@@ -265,7 +277,7 @@ function listRemovedEffectNames(
  * Строка об одной цели в отметке отмены: сколько хитов ей вернулось и какие
  * эффекты удара с неё сняты.
  *
- * @param name - имя цели
+ * @param name - имя цели для общего текста (`resolvePublicEntityName`)
  * @param before - цель до возврата
  * @param after - цель после возврата
  * @returns строка для чата
@@ -301,13 +313,13 @@ function formatRestoredLine(
  * временные хиты и хиты цели до и после. Имя цели — только когда целей несколько: единственную
  * называет шапка карточки атаки.
  *
- * @param targetName - имя цели для строки; нет — цель у удара одна
+ * @param rowTarget - цель для строки; нет — цель у удара одна
  * @param before - цель до возврата
  * @param after - цель после возврата
  * @returns строка блока карточки чата
  */
 function buildRestoredRow(
-  targetName: string | undefined,
+  rowTarget: ChatTarget | undefined,
   before: DnDSceneEntity,
   after: DnDSceneEntity,
 ): ChatBlockRow {
@@ -317,7 +329,7 @@ function buildRestoredRow(
   const restoredRow: ChatBlockRow = {
     icon: ATTACK_DAMAGE_ACTION_LABELS.revertIcon,
     name: ATTACK_DAMAGE_ACTION_LABELS.reverted,
-    ...(targetName ? { target: targetName } : {}),
+    ...buildChatTargetFields(rowTarget),
     ...formatHpChangeValue(
       resolveEntityCurrentHp(after) - resolveEntityCurrentHp(before),
       { isHealing: true },
@@ -398,11 +410,18 @@ export function revertAttackDamage(context: ChatFollowUpActionContext): void {
     changeEntityCombatState(target.entityId, (current) => {
       const restored = revertRecordedDamage(current, target);
 
-      lines.push(formatRestoredLine(current.name, current, restored));
+      // Запасной текст получают все — в нём скрытое имя не называется; в
+      // блоке имя настоящее и уходит вместе с id цели: спрячет его ядро
+      lines.push(
+        formatRestoredLine(resolvePublicEntityName(current), current, restored),
+      );
 
       rows.push(
         buildRestoredRow(
-          pickRowTargetName(current.name, record.targets.length),
+          pickRowTarget(
+            { name: current.name, entityId: current.id },
+            record.targets.length,
+          ),
           current,
           restored,
         ),
@@ -419,6 +438,16 @@ export function revertAttackDamage(context: ChatFollowUpActionContext): void {
     return;
   }
 
+  // Урон отменён — потраченная им Скрытая атака возвращается (в том же ходу),
+  // ресурс её приёмов («Раздирание разума») — всегда: он копится отдыхом
+  if (record.sneakAttackTurn && record.sourceId) {
+    releaseSneakAttack(record.sourceId, record.sneakAttackTurn);
+  }
+
+  if (record.sneakAttackOptionIds && record.sourceId) {
+    refundSneakAttackOptions(record.sourceId, record.sneakAttackOptionIds);
+  }
+
   replaceFollowUp(context, {
     type: 'text',
     content: lines.join('\n'),
@@ -426,7 +455,7 @@ export function revertAttackDamage(context: ChatFollowUpActionContext): void {
     // Окраска не трогается: карточка броска атаки выделена и без урона
     kind: ATTACK_DAMAGE_REVERTED_FOLLOW_UP_KIND,
     // Последствия удара отменены и повтору не нужны: он считает их заново
-    payload: serializeAttackDamageRecord({
+    payload: serializeChatDamageRecord({
       ...record,
       targets: record.targets.map(toBareTarget),
     }),
@@ -469,7 +498,12 @@ function buildRollFollowUp(
   const [part] = record.parts;
 
   const applyResult = {
-    actorName: reapplied.target.name,
+    // Имя идёт только в подпись броска, а её получают все: скрытое имя цели
+    // в неё не попадает (блок такой карточки цель не называет вовсе)
+    actorName: resolvePublicTargetName(
+      reapplied.target.entityId,
+      reapplied.target.name,
+    ),
     hpBefore: reapplied.applied.hpBefore,
     hpAfter: reapplied.applied.hpAfter,
     tempAbsorbed: reapplied.applied.tempLost,
@@ -513,16 +547,23 @@ function buildSummaryFollowUp(
   const hpRowByEntity = new Map<string, HpChangeRowPlacement>();
 
   /**
-   * Имя цели для строки сводки: только когда целей несколько — единственную
+   * Цель для строки сводки: только когда целей несколько — единственную
    * называет шапка карточки атаки.
    *
+   * @param entityId - id цели строки
    * @param targetName - имя цели строки
-   * @returns поле `target` строки или пусто
+   * @returns поля цели строки или пусто
    */
-  function rowTarget(targetName: string): Pick<ChatBlockRow, 'target'> {
-    const target = pickRowTargetName(targetName, reapplied.length);
-
-    return target ? { target } : {};
+  function rowTarget(
+    entityId: string,
+    targetName: string,
+  ): Pick<ChatBlockRow, 'target' | 'targetEntityId'> {
+    return buildChatTargetFields(
+      pickRowTarget(
+        toRecordChatTarget({ name: targetName, entityId }),
+        reapplied.length,
+      ),
+    );
   }
 
   record.parts.forEach((part, partIndex) => {
@@ -554,6 +595,7 @@ function buildSummaryFollowUp(
             isHealing: false,
             type: part.types[0],
             types: part.types,
+            label: part.label,
           }),
     );
 
@@ -568,14 +610,14 @@ function buildSummaryFollowUp(
     });
 
     blocks.push({
-      rows: hits.map(({ name, appliedPart }) => ({
+      rows: hits.map(({ name, entityId, appliedPart }) => ({
         ...(isDeduction
           ? {
               icon: DAMAGE_DEDUCTION_LABELS.icon,
               name: DAMAGE_DEDUCTION_LABELS.header,
             }
           : buildDamageChatRowLabel({ types: part.types })),
-        ...rowTarget(name),
+        ...rowTarget(entityId, name),
         ...(isDeduction
           ? { value: `${appliedPart.applied}` }
           : formatHpChangeValue(appliedPart.applied)),
@@ -586,13 +628,13 @@ function buildSummaryFollowUp(
       })),
     });
 
-    for (const { name, appliedPart } of hits) {
+    for (const { name, entityId, appliedPart } of hits) {
       const amount = isDeduction
         ? `${appliedPart.applied}`
         : `-${appliedPart.applied} HP${formatDamageDefenseSuffix(appliedPart.outcome)}`;
 
       lines.push(
-        `→ ${name}: ${formatDiceFormula(part.formula)} ${breakdown}${amount}`,
+        `→ ${resolvePublicTargetName(entityId, name)}: ${formatDiceFormula(part.formula)} ${breakdown}${amount}`,
       );
     }
   });
@@ -779,7 +821,7 @@ function buildModeRow(
     {
       ...buildDamageChatRowLabel(
         { types },
-        pickRowTargetName(view.target.name, record.targets.length),
+        pickRowTarget(toRecordChatTarget(view.target), record.targets.length),
       ),
       ...(badge ? { badge } : {}),
       ...formatHpChangeValue(view.damage),
@@ -808,7 +850,8 @@ function buildModesFollowUp(
     content: [
       record.label,
       ...views.map(
-        (view) => `→ ${view.target.name}: -${view.damage} HP${suffix}`,
+        (view) =>
+          `→ ${resolvePublicTargetName(view.target.entityId, view.target.name)}: -${view.damage} HP${suffix}`,
       ),
     ].join('\n'),
     blocks: [{ rows: views.map((view) => buildModeRow(record, view)) }],
@@ -961,9 +1004,34 @@ function rollMissingCritDice(
     unrolled.map(({ part, formula }) => {
       const roll = diceRollerStore.parseAndRoll(toRollerFormula(formula));
 
-      return { part, total: roll.total, values: listRolledDiceValues(roll) };
+      const dice = raisePartDice(
+        record.parts[part],
+        roll.total,
+        listRolledDiceValues(roll),
+      );
+
+      return { part, total: dice.amount, values: dice.values };
     }),
   );
+}
+
+/**
+ * Кости переброса части с её наименьшим значением («1 или 2 считайте за 3»):
+ * переброс из чата поднимает их так же, как окно броска.
+ *
+ * @param part - часть записи
+ * @param amount - итог броска
+ * @param values - значения костей
+ * @returns итог и значения после поднятия
+ */
+function raisePartDice(
+  part: AttackDamagePart | undefined,
+  amount: number,
+  values: readonly number[] | undefined,
+): { amount: number; values: number[] | undefined } {
+  return values
+    ? raiseDiceToMinimum(amount, values, part?.minDie)
+    : { amount, values: undefined };
 }
 
 /**
@@ -1089,11 +1157,23 @@ export function toggleAttackDamageCritical(
  * @param context - сообщение и дополнение с отметкой об отмене
  */
 export function reapplyAttackDamage(context: ChatFollowUpActionContext): void {
-  const record = readActionableRecord(context, 'reapply');
+  const storedRecord = readActionableRecord(context, 'reapply');
 
-  if (!record) {
+  if (!storedRecord) {
     return;
   }
+
+  // Лимит Скрытой атаки, возвращённый отменой, мог занять другой удар этого
+  // хода — тогда повтор идёт без её костей
+  const sneakAttackReapply = planSneakAttackReapply(
+    storedRecord,
+    resolveTurnStamp(),
+    storedRecord.sourceId
+      ? isSneakAttackSpentNow(storedRecord.sourceId)
+      : false,
+  );
+
+  const record = sneakAttackReapply.record;
 
   // До броска: запрет кубиков не дал бы показать урон, а хиты уже ушли бы
   if (useWorldStore().currentUserRestrictions.isDiceBanned) {
@@ -1110,12 +1190,13 @@ export function reapplyAttackDamage(context: ChatFollowUpActionContext): void {
 
     // Вычет («−1к8 к урону») роллер читает только с нулём впереди
     const roll = diceRollerStore.parseAndRoll(toRollerFormula(plan.formula));
+    const dice = raisePartDice(part, roll.total, listRolledDiceValues(roll));
 
     return {
-      roll,
+      roll: { ...roll, total: dice.amount },
       part: withRerolledDamage(part, plan, {
-        total: roll.total,
-        values: listRolledDiceValues(roll),
+        total: dice.amount,
+        values: dice.values,
       }),
     };
   });
@@ -1170,9 +1251,17 @@ export function reapplyAttackDamage(context: ChatFollowUpActionContext): void {
     return;
   }
 
+  // Урон нанесён заново — Скрытая атака в нём тратится снова, если ход тот
+  // же; в другом ходу лимит уже новый, и тратить его старым ударом нельзя
+  const sneakAttackTurn =
+    sneakAttackReapply.spend && record.sourceId
+      ? spendSneakAttack(record.sourceId)
+      : undefined;
+
   // Новая запись — с новыми снятыми хитами: следующая отмена вернёт их
   const nextRecord: AttackDamageRecord = {
     ...rerolledRecord,
+    sneakAttackTurn,
     targets: reapplied.map((entry) => entry.target),
   };
 

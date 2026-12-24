@@ -22,6 +22,7 @@
     applyEffectChangeModeChoice,
     canStepEffectChangeValue,
     DEFAULT_EFFECT_CHANGE_PRIORITY,
+    describeChangeValue,
     describeEffectChangeCondition,
     describeEffectChangeKey,
     describeEffectChangeValueHint,
@@ -29,21 +30,27 @@
     EFFECT_MODIFIER_MENU,
     EFFECT_TARGET_LIBRARY,
     EFFECT_VALUE_SUGGESTIONS,
+    findEffectChangeValueError,
     getChangeValueOptions,
     getEffectChangeModeChoice,
     getEffectChangeShownValue,
     isDiceFormulaValue,
+    isDistanceEffectChangeKey,
     isEffectModifierSubmenu,
     isEffectTargetKey,
+    isIgnoredAlternativesCondition,
+    isMultiOptionValueKey,
     isNoOpEffectChange,
-    isOptionValueKey,
     isRollTimeDiceKey,
+    joinWeaponOverrideList,
     MAX_EFFECT_CHANGE_STEP,
+    SNEAK_ATTACK_DAMAGE_KEY,
+    SNEAK_ATTACK_DICE_KEY,
+    splitWeaponOverrideList,
     toStoredEffectChangeValue,
-    validateChangeOptionValue,
-    validateFormula,
   } from '@vtt/shared/system/dnd.js';
 
+  import { useWorldDistance } from '../../../composables/worldDistance';
   import {
     ACTIVE_EFFECT_DEFAULTS,
     SCROLLABLE_DROPDOWN_UI,
@@ -60,6 +67,7 @@
     EFFECT_CHANGE_STEP_LABELS,
     EFFECT_MODIFIERS_STEP_LABELS,
     EFFECT_TEMPLATES_MODAL_IDS,
+    SNEAK_ATTACK_KEY_HINTS,
   } from '../constants';
   import { EFFECT_CHANGE_STEP_PER_OPTIONS } from '../effectFormOptions';
 
@@ -67,6 +75,8 @@
     /** Показывать приоритет у всех строк */
     showPriorityField: boolean;
   }>();
+
+  const { measure, isFeetWorld } = useWorldDistance();
 
   const changes = defineModel<EffectChange[]>('changes', { required: true });
 
@@ -77,45 +87,6 @@
   const openLibrary = ref<{ kind: ChangeLibraryKind; index: number } | null>(
     null,
   );
-
-  /**
-   * Ошибка значения строки — подписью под полем.
-   *
-   * Нечитаемое значение («40 фт», опечатка) движок не применяет, и понять это
-   * по листу невозможно. Сохранять такую строку не запрещаем — иначе старые
-   * записи стало бы не сохранить, — но молчать о ней нельзя. Строка без ключа
-   * заведена ради условия, значения у неё ещё нет.
-   *
-   * @param change - строка модификатора
-   * @returns текст ошибки либо `undefined`
-   */
-  function valueError(change: EffectChange): string | undefined {
-    if (change.key === '') {
-      return undefined;
-    }
-
-    // Замена свойства оружия и тип урона заклинаний — не формула: кость или
-    // слово из списка
-    if (isOptionValueKey(change.key)) {
-      return validateChangeOptionValue(change.key, change.value);
-    }
-
-    // Кость числом не считается: её катает бросок — если он у ключа вообще
-    // есть. Кость в «Классе доспеха» движок молча пропустил бы
-    if (isDiceFormulaValue(change.value)) {
-      if (!isRollTimeDiceKey(change.key)) {
-        return EFFECT_CHANGE_ROW_LABELS.diceNotRolledError;
-      }
-
-      return change.mode === 'add'
-        ? undefined
-        : EFFECT_CHANGE_ROW_LABELS.diceModeError;
-    }
-
-    const result = validateFormula(change.value);
-
-    return result.valid ? undefined : result.error;
-  }
 
   /**
    * Подсказка под шагом строки. Шаг двигает число; у формулы и пустого
@@ -149,6 +120,24 @@
    * @returns текст пояснения либо пустая строка
    */
   function describeValueHelp(change: EffectChange): string {
+    if (isDistanceInOtherUnit(change)) {
+      return EFFECT_CHANGE_ROW_LABELS.distanceInFeetHint;
+    }
+
+    if (change.key === SNEAK_ATTACK_DAMAGE_KEY) {
+      return EFFECT_CHANGE_ROW_LABELS.sneakAttackDamageHint;
+    }
+
+    if (change.key === SNEAK_ATTACK_DICE_KEY) {
+      return EFFECT_CHANGE_ROW_LABELS.sneakAttackDiceHint;
+    }
+
+    const sneakAttackHint = SNEAK_ATTACK_KEY_HINTS[change.key];
+
+    if (sneakAttackHint) {
+      return sneakAttackHint;
+    }
+
     if (change.key.startsWith(DAMAGE_CHANGE_KEY_PREFIX)) {
       return EFFECT_CHANGE_ROW_LABELS.damageFormulaHint;
     }
@@ -168,11 +157,27 @@
    * @returns подпись либо пустая строка, если значение понятно и так
    */
   function describeValueLabel(change: EffectChange): string {
-    const readable = describeEffectChangeValueHint(change);
+    // Расстояние в мире не в футах: значение записано в футах правил, и
+    // подпись показывает его в единице мира даже для простого числа
+    const readable =
+      isDistanceInOtherUnit(change) && change.value.trim()
+        ? describeChangeValue(change, measure.value)
+        : describeEffectChangeValueHint(change, measure.value);
 
     return readable
       ? `${EFFECT_CHANGE_ROW_LABELS.valueReadablePrefix}${readable}`
       : '';
+  }
+
+  /**
+   * Расстояние ли значение строки, а мир меряет не футами: число строки — в
+   * футах правил, и форма это поясняет.
+   *
+   * @param change - строка модификатора
+   * @returns `true` для скоростей и прыжков в метрическом мире
+   */
+  function isDistanceInOtherUnit(change: EffectChange): boolean {
+    return !isFeetWorld.value && isDistanceEffectChangeKey(change.key);
   }
 
   /** Строки с вычисленными подписями и видимостью полей */
@@ -186,8 +191,16 @@
         keyLabel: change.key
           ? describeEffectChangeKey(change.key)
           : EFFECT_CHANGE_ROW_LABELS.keyPlaceholder,
-        valueError: valueError(change),
+        // Нечитаемое значение («40 фт», опечатка) движок не применяет:
+        // сохранять не запрещаем — старые записи стало бы не сохранить, — но
+        // молчать о нём нельзя
+        valueError: findEffectChangeValueError(change),
         valueOptions: getChangeValueOptions(change.key),
+        // Характеристика и тип урона оружия — несколькими пунктами: «лучшая
+        // из» и «тип на выбор»; одно значение — замена, как раньше
+        multiValue: isMultiOptionValueKey(change.key)
+          ? splitWeaponOverrideList(change.value)
+          : undefined,
         // «Вычесть» — только в форме: в данных это «Добавить» с минусом
         modeChoice: getEffectChangeModeChoice(change),
         shownValue: getEffectChangeShownValue(change),
@@ -197,6 +210,9 @@
           || change.priority !== DEFAULT_EFFECT_CHANGE_PRIORITY,
         conditionLabel: condition
           ? `${EFFECT_CHANGE_ROW_LABELS.conditionOnlyPrefix}${describeEffectChangeCondition(condition)}`
+          : '',
+        conditionWarning: isIgnoredAlternativesCondition(change)
+          ? EFFECT_CHANGE_ROW_LABELS.alternativesIgnoredWarning
           : '',
         valueLabel: describeValueLabel(change),
         valueHelp: describeValueHelp(change),
@@ -312,6 +328,16 @@
         value: toStoredEffectChangeValue(change, String(value)),
       });
     }
+  }
+
+  /**
+   * Меняет значение-список строки: выбранные пункты через запятую.
+   *
+   * @param index - номер строки
+   * @param values - выбранные значения
+   */
+  function updateMultiValue(index: number, values: string[]): void {
+    updateChange(index, { value: joinWeaponOverrideList(values) });
   }
 
   /**
@@ -474,7 +500,7 @@
 <template>
   <div class="flex flex-col gap-2">
     <div class="flex items-center justify-between gap-2">
-      <span class="text-xs font-medium text-default">
+      <span class="text-sm text-toned">
         {{ EFFECT_MODIFIERS_STEP_LABELS.changesTitle }}
       </span>
 
@@ -508,7 +534,7 @@
 
     <p
       v-if="rows.length === 0"
-      class="rounded-md border border-dashed border-default px-3 py-2 text-center text-xs text-dimmed"
+      class="py-2 text-center text-xs text-dimmed"
     >
       {{ EFFECT_MODIFIERS_STEP_LABELS.changesEmpty }}
     </p>
@@ -574,7 +600,23 @@
       <UFormField :error="row.valueError">
         <div class="flex flex-col gap-1">
           <UTooltip
-            v-if="row.valueOptions"
+            v-if="row.valueOptions && row.multiValue"
+            :text="EFFECT_CHANGE_ROW_LABELS.multiValue"
+          >
+            <USelect
+              :model-value="row.multiValue"
+              :items="row.valueOptions"
+              value-key="value"
+              multiple
+              size="sm"
+              class="w-full"
+              :portal="false"
+              @update:model-value="updateMultiValue(row.index, $event)"
+            />
+          </UTooltip>
+
+          <UTooltip
+            v-else-if="row.valueOptions"
             :text="EFFECT_CHANGE_ROW_LABELS.value"
           >
             <USelect
@@ -661,6 +703,13 @@
           class="text-xs text-muted"
         >
           {{ row.conditionLabel }}
+        </p>
+
+        <p
+          v-if="row.conditionWarning"
+          class="text-xs text-warning"
+        >
+          {{ row.conditionWarning }}
         </p>
       </div>
 

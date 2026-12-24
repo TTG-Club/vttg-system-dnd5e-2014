@@ -9,8 +9,12 @@ import type { AttackDamageRecord } from '@vtt/shared/system/dnd.js';
 import {
   ATTACK_DAMAGE_FOLLOW_UP_KIND,
   buildActionChatHeader,
-  serializeAttackDamageRecord,
 } from '@vtt/shared/system/dnd.js';
+
+import {
+  serializeChatDamageRecord,
+  toRecordChatTarget,
+} from './chatTargetNames';
 
 /**
  * Параметры отправки сообщения боя: лента чата отмечает такое сообщение
@@ -86,7 +90,7 @@ export function buildAttackDamageChatOptions(
   return {
     ...base,
     kind: ATTACK_DAMAGE_FOLLOW_UP_KIND,
-    payload: serializeAttackDamageRecord(record),
+    payload: serializeChatDamageRecord(record),
   };
 }
 
@@ -99,7 +103,7 @@ interface DamageChatStore {
     cardData?: undefined,
     options?: ChatSendOptions,
   ) => unknown;
-  appendToMessage?: (
+  appendToMessage: (
     messageId: string,
     content: string,
     type?: 'text' | 'roll',
@@ -131,7 +135,7 @@ function withStandaloneHeader(
       ...rollData.block,
       ...buildActionChatHeader({
         name: record.label,
-        targetNames: record.targets.map((target) => target.name),
+        targets: record.targets.map(toRecordChatTarget),
       }),
     },
   };
@@ -139,8 +143,8 @@ function withStandaloneHeader(
 
 /**
  * Отправляет урон в чат: дописывает его в карточку броска атаки, а без неё
- * (урон без броска попадания, старое ядро без дописывания или дописать не
- * вышло) — отдельным сообщением с окраской урона.
+ * (урон без броска попадания или дописать не вышло) — отдельным сообщением с
+ * окраской урона.
  *
  * @param chatStore - стор чата ядра
  * @param attackMessageId - id сообщения с броском атаки; нет — урон без атаки
@@ -163,7 +167,7 @@ export function sendDamageToChat(
 ): void {
   if (
     attackMessageId
-    && chatStore.appendToMessage?.(
+    && chatStore.appendToMessage(
       attackMessageId,
       content,
       type,
