@@ -130,16 +130,66 @@ it('restores the type and the part lost by the site', () => {
   ]);
 });
 
-it('keeps damage the site has already read', () => {
-  const extra = fixAttack(
-    '7 (1к6 + 4) колющего урона. Если бык переместился, цель получает ещё 7 (2к6) колющего урона.',
-    [
-      { formula: '1к6+4', type: 'piercing' },
-      { formula: '2к6', type: 'piercing' },
-    ],
+it('skips the alternative and reads the part after it', () => {
+  const longsword = { formula: '1к8+1', type: 'slashing' };
+  const radiant = { formula: '4к6', type: 'radiant' };
+
+  for (const alternative of [
+    ' или 6 (1к10 + 1) рубящего урона, если используется двумя руками,',
+    ', либо, если находится в увеличенном состоянии, 10 (2к8 + 1) рубящего урона,',
+    ' (колющего в облике паука)',
+  ]) {
+    assert.deepEqual(
+      parseHit(
+        `5 (1к8 + 1) рубящего урона${alternative} плюс 14 (4к6) урона излучением.`,
+      ),
+      [longsword, radiant],
+    );
+  }
+
+  assert.deepEqual(
+    parseHit(
+      '5 (1к8 + 1) рубящего урона плюс 14 (4к6) урона излучением, или 10 (2к8 + 1) рубящего урона плюс 28 (8к6) урона излучением при увеличенном размере.',
+    ),
+    [longsword, radiant],
   );
 
-  assert.equal(extra.fixed, extra.original);
+  assert.deepEqual(
+    parseHit(
+      '5 (1к8 + 1) рубящего урона или 6 (1к10 + 1) рубящего урона, если используется двумя руками, плюс 14 (4к6) урона излучением, если цель — нежить.',
+    ),
+    [longsword],
+  );
+});
+
+it('drops conditional damage the site adds to every hit', () => {
+  const base = { formula: '1к6+4', type: 'piercing' };
+
+  for (const [tail, extra] of [
+    [
+      '. Если бык переместился, цель получает ещё 7 (2к6) колющего урона.',
+      { formula: '2к6', type: 'piercing' },
+    ],
+    [
+      ', и цель схвачена. До окончания захвата она получает 7 (1к6 + 4) колющего урона в начале каждого хода.',
+      base,
+    ],
+  ]) {
+    const { fixed } = fixAttack(`7 (1к6 + 4) колющего урона${tail}`, [
+      base,
+      extra,
+    ]);
+
+    assert.deepEqual(fixed.system.actions[0].damageParts, [base]);
+  }
+});
+
+it('keeps damage that matches the text or cannot be read from it', () => {
+  const same = fixAttack('7 (1к6 + 4) колющего урона.', [
+    { formula: '1к6+4', type: 'piercing' },
+  ]);
+
+  assert.equal(same.fixed, same.original);
 
   const unknownType = fixAttack('10 (3к6) урона случайного типа.', [
     { formula: '3к6' },

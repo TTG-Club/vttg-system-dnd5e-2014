@@ -8,7 +8,6 @@
 
   import { computed, ref, toRef } from 'vue';
 
-  import { ItemImageField } from '@/shared_ui/components';
   import RichTextEditor from '@/shared_ui/components/RichTextEditor.vue';
   import { useModalManager } from '@/shared_ui/composables/useModalManager';
   import {
@@ -25,6 +24,10 @@
   } from '@vtt/shared/system/dnd.js';
 
   import { formatDamageTileFormula } from '../../composables/damageTypeChoice';
+  import {
+    HostItemImageField,
+    isItemImageSupported,
+  } from '../../composables/hostItemImage';
   import { createItemFormCloseHandler } from '../../composables/itemFormClose';
   import { useCustomBonusSaveError } from '../../composables/useCustomBonusSaveError';
   import { useResolvedStats } from '../../composables/useResolvedStats';
@@ -451,7 +454,8 @@
                 </div>
 
                 <!-- Своя картинка вместо значка -->
-                <ItemImageField
+                <HostItemImageField
+                  v-if="isItemImageSupported"
                   v-model="image"
                   :icon="weaponIcon"
                   :name="name"

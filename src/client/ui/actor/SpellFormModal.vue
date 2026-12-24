@@ -8,7 +8,6 @@
 
   import { computed, ref, watch } from 'vue';
 
-  import { ItemImageField } from '@/shared_ui/components';
   import RichTextEditor from '@/shared_ui/components/RichTextEditor.vue';
   import UDraggableModal from '@/shared_ui/components/UDraggableModal.vue';
   import { useModalManager } from '@/shared_ui/composables/useModalManager';
@@ -22,6 +21,10 @@
     SPELL_USES_RECOVERY_OPTIONS,
   } from '@vtt/shared/system/dnd.js';
 
+  import {
+    HostItemImageField,
+    isItemImageSupported,
+  } from '../../composables/hostItemImage';
   import { useSpellForm } from '../../composables/useSpellForm';
   import {
     DETAIL_COLUMN_CLASS,
@@ -463,7 +466,8 @@
                 </div>
 
                 <!-- Своя картинка вместо значка -->
-                <ItemImageField
+                <HostItemImageField
+                  v-if="isItemImageSupported"
                   v-model="image"
                   :icon="SPELL_ICON"
                   :name="name"

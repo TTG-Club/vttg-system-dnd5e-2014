@@ -11,7 +11,6 @@
 
   import { computed } from 'vue';
 
-  import { ItemImage } from '@/shared_ui/components';
   import {
     canHoldInOffHand,
     isAwaitingAttunement,
@@ -20,6 +19,7 @@
     isVersatileWeapon,
   } from '@vtt/shared/system/dnd.js';
 
+  import ItemImage from '../../ui/ItemImage.vue';
   import {
     EQUIPMENT_BADGE_HINTS,
     EQUIPMENT_BADGE_LABELS,

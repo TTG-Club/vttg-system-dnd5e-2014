@@ -3,16 +3,16 @@
 
   import { computed } from 'vue';
 
-  import { ItemImage } from '@/shared_ui/components';
-  import { useItemImageUrl } from '@/shared_ui/composables';
   import {
     EQUIPMENT_CATEGORY_ICONS,
     formatItemCost,
   } from '@vtt/shared/system/dnd.js';
 
+  import { useItemImageUrl } from '../../composables/hostItemImage';
   import { useContextMenu } from '../../composables/useContextMenu';
   import { useListRowClass } from '../../composables/useListRowClass';
   import { useSystemDataStore } from '../../stores/systemDataStore';
+  import ItemImage from '../../ui/ItemImage.vue';
   import {
     EQUIPMENT_STAT_LABELS,
     GAME_ITEM_MIME,
