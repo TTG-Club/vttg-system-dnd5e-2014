@@ -15,10 +15,15 @@
  * Поля, которые сайт и система понимают по-разному, переводит
  * `scripts/lib/compendiumFixes.mjs`.
  *
+ * Оружия, доспехов, снаряжения и магических предметов в этой выгрузке нет — их
+ * карточки скрипт берёт со страниц сайта (`scripts/lib/items/`). Сайт отвечает
+ * не чаще 200 раз в минуту, поэтому скачивание идёт минут пятнадцать. Если предметы
+ * появятся в самой выгрузке, карточки не скачиваются.
+ *
  * Использование:
  *
  *   npm run compendium
- *   COMPENDIUM_ORIGIN=https://dev.ttg.club npm run compendium   # другой адрес сайта
+ *   COMPENDIUM_ORIGIN=https://5e14.ttg.club npm run compendium   # другой адрес сайта
  */
 import {
   mkdirSync,
@@ -31,6 +36,16 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { fixCompendiumRecord } from './lib/compendiumFixes.mjs';
+import {
+  collectRecordPaths,
+  rewriteRecordLinks,
+} from './lib/items/compendiumLinks.mjs';
+import {
+  addItemSources,
+  convertSiteItems,
+} from './lib/items/convertSiteItems.mjs';
+import { ITEM_SECTION_GROUP } from './lib/items/itemSections.mjs';
+import { downloadSiteItems } from './lib/items/siteItemsClient.mjs';
 
 const ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 
@@ -38,7 +53,7 @@ const ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const COMPENDIUM_DIR = path.join(ROOT, 'compendium');
 
 /** Адрес старого сайта, отдающего компендиум 2014. */
-const ORIGIN = process.env.COMPENDIUM_ORIGIN ?? 'https://ttg.club';
+const ORIGIN = process.env.COMPENDIUM_ORIGIN ?? 'https://5e14.ttg.club';
 
 /** Ручка выгрузки: без курсора сайт отдаёт компендиум целиком. */
 const CHANGES_PATH = '/api/v2/vttg/changes';
@@ -52,6 +67,9 @@ const PACK_NAME = 'TTG Club 2014';
 
 const PACK_MANIFEST_FILE = 'manifest.json';
 const SECTION_MANIFEST_FILE = 'section.json';
+/** Типы записей, которые скрипт собирает из карточек сайта */
+const ITEM_TYPES = new Set(['weapon', 'equipment', 'tool']);
+
 const DEFAULT_SECTION_ICON = 'tabler:cards';
 
 /**
@@ -219,24 +237,59 @@ function resolveSectionNode(node, onDisk, used) {
   return folder;
 }
 
+/**
+ * Дополняет выгрузку предметами: записями, разделом дерева и источниками.
+ *
+ * @param changes - ответ `/changes`
+ * @returns записи, разделы и источники пака и адреса страниц-повторов
+ */
+async function collectPack(changes) {
+  const records = changes.upserts
+    .map((change) => change?.data)
+    .filter((data) => isFilledString(data?.id) && isFilledString(data?.type));
+
+  const sections = changes.sections ?? [];
+  const sources = changes.sources ?? [];
+
+  if (records.some(({ type }) => ITEM_TYPES.has(type))) {
+    return { records, sections, sources, aliases: new Map() };
+  }
+
+  const cards = await downloadSiteItems(ORIGIN, (message) => {
+    console.log(`[compendium] ${message}`);
+  });
+
+  const { items, aliases } = convertSiteItems(cards, ORIGIN);
+
+  return {
+    records: [...records, ...items],
+    sections: [...sections, ITEM_SECTION_GROUP],
+    sources: addItemSources(cards, sources),
+    aliases,
+  };
+}
+
 const changes = await fetchChanges();
+
+const pack = await collectPack(changes).catch((error) =>
+  fail(error instanceof Error ? error.message : String(error)),
+);
+
+const linkIndex = {
+  paths: collectRecordPaths(pack.records),
+  aliases: pack.aliases,
+};
 
 rmSync(COMPENDIUM_DIR, { recursive: true, force: true });
 
 const counts = new Map();
 
-for (const change of changes.upserts) {
-  const data = change?.data;
-
-  if (!isFilledString(data?.id) || !isFilledString(data?.type)) {
-    continue;
-  }
-
+for (const data of pack.records) {
   const folder = sanitizePathSegment(data.section ?? data.type);
 
   writeJsonFile(
     path.join(COMPENDIUM_DIR, folder, `${sanitizePathSegment(data.id)}.json`),
-    fixCompendiumRecord(data),
+    rewriteRecordLinks(fixCompendiumRecord(data), linkIndex),
   );
 
   counts.set(folder, (counts.get(folder) ?? 0) + 1);
@@ -250,7 +303,7 @@ const onDisk = new Set(counts.keys());
 const used = new Set();
 const sections = [];
 
-for (const node of changes.sections ?? []) {
+for (const node of pack.sections) {
   const ref = resolveSectionNode(node, onDisk, used);
 
   if (ref !== null) {
@@ -276,7 +329,7 @@ writeJsonFile(path.join(COMPENDIUM_DIR, PACK_MANIFEST_FILE), {
   readOnly: true,
   syncedUntil: changes.until,
   sections,
-  sources: changes.sources ?? [],
+  sources: pack.sources,
 });
 
 const summary = [...counts]
