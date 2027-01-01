@@ -794,9 +794,44 @@ export interface ActorClassEntry {
   spellcastingAbility?: AbilityType;
   /** Тип заклинателя (копия из ClassDefinition.spellcasting.type) */
   casterType?: CasterType;
+  /**
+   * С какого уровня класс колдует (копия из ClassDefinition.spellcasting
+   * .startLevel). У записей, сделанных до появления поля, его нет: уровень даёт
+   * {@link getHalfCasterStartLevel}.
+   */
+  spellcastingStartLevel?: number;
 }
 
 // ── Утилиты ──────────────────────────────────────────────────
+
+/** Паладин и следопыт PHB 2014 колдуют со 2 уровня */
+const DEFAULT_HALF_CASTER_START_LEVEL = 2;
+
+/**
+ * Половинные заклинатели, которые начинают раньше обычного, по ключу класса:
+ * для листов, сохранённых до появления
+ * {@link ActorClassEntry.spellcastingStartLevel}.
+ */
+const HALF_CASTER_START_LEVELS: Readonly<Record<string, number>> = {
+  artificer: 1,
+};
+
+/**
+ * С какого уровня колдует половинный заклинатель. От этого зависят и предел
+ * подготовки, и ячейки: изобретатель начинает с 1 уровня, паладин — со 2.
+ *
+ * @param entry - запись класса на листе
+ * @returns уровень класса, с которого есть заклинания
+ */
+export function getHalfCasterStartLevel(
+  entry: Pick<ActorClassEntry, 'classKey' | 'spellcastingStartLevel'>,
+): number {
+  return (
+    entry.spellcastingStartLevel
+    ?? HALF_CASTER_START_LEVELS[entry.classKey]
+    ?? DEFAULT_HALF_CASTER_START_LEVEL
+  );
+}
 
 /**
  * Опознаёт ASI по ключу умения — запасной вариант для записей без флага

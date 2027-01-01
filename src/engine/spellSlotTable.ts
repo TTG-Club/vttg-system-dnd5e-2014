@@ -16,7 +16,7 @@ import {
   getActorAbilityModifiers,
   getActorProficiencyBonus,
 } from './calculations.js';
-import { getCustomBonusLevels } from './classTypes.js';
+import { getCustomBonusLevels, getHalfCasterStartLevel } from './classTypes.js';
 import {
   getCustomBonusesValue,
   parseCustomBonuses,
@@ -114,7 +114,8 @@ export const MULTICLASS_CASTER_SLOTS: Record<number, SpellSlotArray> = {
  *
  * Со второго уровня, а не с первого: в редакции 2014 паладин и следопыт
  * получают «Использование заклинаний» на 2 уровне, на 1 уровне ячеек нет.
- * Дальше таблица совпадает с редакцией 2024.
+ * Дальше таблица совпадает с редакцией 2024. Изобретатель колдует с 1 уровня:
+ * его первую строку даёт {@link FIRST_LEVEL_HALF_CASTER_SLOTS}.
  */
 export const HALF_CASTER_SLOTS: Record<number, SpellSlotArray> = {
   1: [0, 0, 0, 0, 0, 0, 0, 0, 0],
@@ -164,6 +165,11 @@ export const THIRD_CASTER_SLOTS: Record<number, SpellSlotArray> = {
   19: [4, 3, 3, 1, 0, 0, 0, 0, 0],
   20: [4, 3, 3, 1, 0, 0, 0, 0, 0],
 };
+
+/** Ячейки 1 уровня у половинного заклинателя, который колдует сразу (TCE) */
+const FIRST_LEVEL_HALF_CASTER_SLOTS: SpellSlotArray = [
+  2, 0, 0, 0, 0, 0, 0, 0, 0,
+];
 
 // ── Пакт (Колдун) ──
 
@@ -221,29 +227,44 @@ function copySlots(slots: SpellSlotArray): SpellSlotArray {
 // ── Маппинг тип заклинателя → таблица ──
 
 /**
+ * Колдует ли половинный заклинатель с 1 уровня, как изобретатель. У такого
+ * класса есть ячейки на 1 уровне, а в мультиклассе половина округляется вверх.
+ *
+ * @param entry - запись класса на листе
+ * @returns true — заклинания есть с 1 уровня
+ */
+function isFirstLevelHalfCaster(entry: ActorClassEntry): boolean {
+  return getHalfCasterStartLevel(entry) <= 1;
+}
+
+/**
  * Вклад класса в уровень заклинателя мультикласса (правила D&D 2014).
  *
  * Половинный и треть-заклинатель округляют ВНИЗ: так в PHB 2014 («половина
  * уровней паладина и следопыта с округлением вниз»). Паладин 5 идёт за
  * заклинателя 2, паладин 1 не даёт ничего — ячеек на 1 уровне у него нет.
  * В редакции 2024 половинный округлял вверх, потому что его ячейки начинались
- * с 1 уровня.
+ * с 1 уровня. По той же причине вверх округляет изобретатель (TCE).
  *
  * Колдун в счёт не идёт: его Магия договора существует отдельно от общих ячеек.
  *
  * @param casterType - тип заклинателя класса
- * @param level - уровень в этом классе
+ * @param entry - запись класса на листе
  * @returns вклад в уровень заклинателя мультикласса
  */
 function getCasterLevelContribution(
   casterType: CasterType,
-  level: number,
+  entry: ActorClassEntry,
 ): number {
+  const { level } = entry;
+
   switch (casterType) {
     case 'full':
       return level;
     case 'half':
-      return Math.floor(level / 2);
+      return isFirstLevelHalfCaster(entry)
+        ? Math.ceil(level / 2)
+        : Math.floor(level / 2);
     case 'third':
       return Math.floor(level / 3);
     default:
@@ -299,8 +320,9 @@ export function getSpellSlots(
  * Вычисляет caster level для мультикласса (правила D&D 2014).
  *
  * Полный заклинатель отдаёт весь свой уровень, половинный — половину,
- * треть-заклинатель — треть, оба с округлением ВНИЗ. Магия
- * договора колдуна в счёт не идёт: её ячейки считаются отдельно.
+ * треть-заклинатель — треть, оба с округлением ВНИЗ; изобретатель, который
+ * колдует с 1 уровня, округляет ВВЕРХ. Магия договора колдуна в счёт не идёт:
+ * её ячейки считаются отдельно.
  *
  * @param classes - массив классов актора
  * @param casterTypeMap - карта определений классов (key → CasterType)
@@ -315,7 +337,7 @@ export function getMulticlassCasterLevel(
   for (const entry of classes) {
     const casterType = casterTypeMap.get(entry.classKey) ?? 'none';
 
-    casterLevel += getCasterLevelContribution(casterType, entry.level);
+    casterLevel += getCasterLevelContribution(casterType, entry);
   }
 
   return casterLevel;
@@ -345,9 +367,18 @@ export function computeSpellSlots(
 
   // Одноклассовый — используем таблицу конкретного типа
   if (classes.length === 1) {
-    const casterType = casterTypeMap.get(classes[0].classKey) ?? 'none';
+    const [entry] = classes;
+    const casterType = casterTypeMap.get(entry.classKey) ?? 'none';
 
-    return getSpellSlots(casterType, classes[0].level);
+    if (
+      casterType === 'half'
+      && entry.level === 1
+      && isFirstLevelHalfCaster(entry)
+    ) {
+      return copySlots(FIRST_LEVEL_HALF_CASTER_SLOTS);
+    }
+
+    return getSpellSlots(casterType, entry.level);
   }
 
   // Мультикласс — один общий запас по таблице мультиклассового заклинателя

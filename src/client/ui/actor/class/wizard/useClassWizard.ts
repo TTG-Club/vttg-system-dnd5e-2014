@@ -1982,6 +1982,7 @@ export function useClassWizard(
           ? {
               spellcastingAbility: spellcasting.ability,
               casterType: spellcasting.type,
+              spellcastingStartLevel: spellcasting.startLevel,
             }
           : {}),
       });
@@ -1991,6 +1992,9 @@ export function useClassWizard(
         level: nextLevel.value,
         ...(spellcasting && !classes[existingIndex].casterType
           ? { casterType: spellcasting.type }
+          : {}),
+        ...(spellcasting
+          ? { spellcastingStartLevel: spellcasting.startLevel }
           : {}),
       };
     }
@@ -3361,6 +3365,10 @@ export function useClassWizard(
               casterType: effectiveSpellcasting.type,
             }
           : {}),
+        // Пишется на каждом уровне: у листов старых миров поля ещё нет
+        ...(effectiveSpellcasting
+          ? { spellcastingStartLevel: effectiveSpellcasting.startLevel }
+          : {}),
       };
     } else {
       // Новый класс
@@ -3387,6 +3395,7 @@ export function useClassWizard(
           ? {
               spellcastingAbility: effectiveSpellcasting.ability,
               casterType: effectiveSpellcasting.type,
+              spellcastingStartLevel: effectiveSpellcasting.startLevel,
             }
           : {}),
       });
