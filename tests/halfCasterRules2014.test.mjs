@@ -65,6 +65,66 @@ it('паладин 1 уровня не добавляет ячеек волше�
   );
 });
 
+/**
+ * Ячейки листа с этими классами.
+ *
+ * @param {...object} classes - записи классов
+ * @returns {number[]} ячейки по кругам
+ */
+function slotsOf(...classes) {
+  return engine.computeSpellSlots(classes, engine.buildCasterTypeMap(classes));
+}
+
+it('изобретатель получает две ячейки на 1 уровне, дальше идёт по общей таблице', () => {
+  assert.deepEqual(
+    slotsOf(entry('artificer', 1, 'half')),
+    [2, 0, 0, 0, 0, 0, 0, 0, 0],
+  );
+
+  assert.deepEqual(
+    slotsOf(entry('artificer', 2, 'half')),
+    [2, 0, 0, 0, 0, 0, 0, 0, 0],
+  );
+
+  assert.deepEqual(
+    slotsOf(entry('artificer', 5, 'half')),
+    [4, 2, 0, 0, 0, 0, 0, 0, 0],
+  );
+
+  assert.deepEqual(
+    slotsOf(entry('paladin', 1, 'half')),
+    [0, 0, 0, 0, 0, 0, 0, 0, 0],
+  );
+});
+
+it('изобретатель в мультиклассе округляет половину уровня вверх', () => {
+  // Волшебник 3 + изобретатель 1 — заклинатель 4 уровня
+  assert.deepEqual(
+    slotsOf(entry('wizard', 3, 'full'), entry('artificer', 1, 'half')),
+    [4, 3, 0, 0, 0, 0, 0, 0, 0],
+  );
+
+  // Изобретатель 3 + паладин 3: 2 + 1
+  assert.deepEqual(
+    slotsOf(entry('artificer', 3, 'half'), entry('paladin', 3, 'half')),
+    [4, 2, 0, 0, 0, 0, 0, 0, 0],
+  );
+});
+
+it('уровень начала магии из записи листа важнее ключа класса', () => {
+  const copy = {
+    ...entry('artificer-copy', 1, 'half'),
+    spellcastingStartLevel: 1,
+  };
+
+  assert.deepEqual(slotsOf(copy), [2, 0, 0, 0, 0, 0, 0, 0, 0]);
+
+  assert.deepEqual(
+    slotsOf({ ...copy, classKey: 'artificer', spellcastingStartLevel: 2 }),
+    [0, 0, 0, 0, 0, 0, 0, 0, 0],
+  );
+});
+
 const prepared = await loadEngineBundle(
   `export * from './src/engine/preparedSpells.ts';`,
 );
@@ -101,6 +161,43 @@ it('паладин 2014 готовит Харизму плюс половину 
       charisma: 3,
     }),
     5,
+  );
+});
+
+it('изобретатель готовит заклинания с 1 уровня, половина уровня округляется вниз', () => {
+  const artificerDefinition = () => ({
+    tableColumns: [],
+    levelTable: [],
+    spellcasting: { type: 'half', ability: 'intelligence', startLevel: 1 },
+  });
+
+  const limitAt = (level, intelligence) =>
+    prepared.getClassPreparedValue(
+      [{ level, casterType: 'half', spellcastingAbility: 'intelligence' }],
+      artificerDefinition,
+      'spells',
+      { intelligence },
+    );
+
+  assert.equal(limitAt(1, 3), 3);
+  assert.equal(limitAt(2, 3), 4);
+  assert.equal(limitAt(3, 3), 4);
+  assert.equal(limitAt(1, 0), 1);
+});
+
+it('паладин с записью класса из компендиума на 1 уровне не готовит', () => {
+  assert.equal(
+    prepared.getClassPreparedValue(
+      [{ level: 1, casterType: 'half', spellcastingAbility: 'charisma' }],
+      () => ({
+        tableColumns: [],
+        levelTable: [],
+        spellcasting: { type: 'half', ability: 'charisma', startLevel: 2 },
+      }),
+      'spells',
+      { charisma: 3 },
+    ),
+    null,
   );
 });
 

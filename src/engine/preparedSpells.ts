@@ -19,7 +19,10 @@ import type {
 import type { Spell } from './dndEntities.js';
 import type { AbilityType, DnDPreparedLimit } from './types.js';
 
-import { findSubclassDefinition } from './classTypes.js';
+import {
+  findSubclassDefinition,
+  getHalfCasterStartLevel,
+} from './classTypes.js';
 import { CANTRIP_SPELL_LEVEL } from './spellTypes.js';
 
 /** Поля заклинания, от которых зависит его подготовка */
@@ -321,9 +324,6 @@ function parseCellNumber(value: unknown): number | null {
   return Number.isFinite(parsed) ? parsed : null;
 }
 
-/** С какого уровня класса половинный заклинатель готовит заклинания (PHB 2014) */
-const HALF_CASTER_START_LEVEL = 2;
-
 /** Меньше одного заклинания формула подготовки не даёт (PHB 2014) */
 const MIN_FALLBACK_PREPARED = 1;
 
@@ -333,15 +333,18 @@ const MIN_FALLBACK_PREPARED = 1;
  * в книге 2014 у них не колонка, а формула).
  *
  * Полный заклинатель готовит модификатор своей характеристики плюс уровень
- * класса, половинный — модификатор плюс половину уровня с округлением вниз и
- * только со 2 уровня. Меньше одного заклинания не бывает.
+ * класса, половинный — модификатор плюс половину уровня с округлением вниз.
+ * Начинает половинный с уровня из записи класса: паладин — со 2, изобретатель —
+ * с 1. Меньше одного заклинания не бывает.
  *
  * @param entry - класс листа
+ * @param definition - определение класса из компендиума; undefined — записи нет
  * @param abilityMods - модификаторы характеристик листа; нет — считаются нулём
  * @returns число подготовленных или null, если формула к классу не относится
  */
 function getFallbackPreparedValue(
   entry: ActorClassEntry,
+  definition: ClassDefinition | undefined,
   abilityMods: Partial<Record<AbilityType, number>> | undefined,
 ): number | null {
   if (!entry.spellcastingAbility) {
@@ -354,7 +357,10 @@ function getFallbackPreparedValue(
     return Math.max(MIN_FALLBACK_PREPARED, modifier + entry.level);
   }
 
-  if (entry.casterType === 'half' && entry.level >= HALF_CASTER_START_LEVEL) {
+  const startLevel =
+    definition?.spellcasting?.startLevel ?? getHalfCasterStartLevel(entry);
+
+  if (entry.casterType === 'half' && entry.level >= startLevel) {
     return Math.max(
       MIN_FALLBACK_PREPARED,
       modifier + Math.floor(entry.level / 2),
@@ -474,7 +480,9 @@ export function getClassPreparedValue(
     // каждом классе своё, общей формулы, из которой его можно было бы вывести,
     // в книге нет.
     const fallbackValue =
-      kind === 'spells' ? getFallbackPreparedValue(entry, abilityMods) : null;
+      kind === 'spells'
+        ? getFallbackPreparedValue(entry, definition, abilityMods)
+        : null;
 
     if (fallbackValue !== null) {
       total = (total ?? 0) + fallbackValue;
