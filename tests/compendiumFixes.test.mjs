@@ -43,6 +43,46 @@ it('race and subrace without increases stay as they are', () => {
   assert.equal(fixCompendiumRecord(subrace), subrace);
 });
 
+it('monk is not a caster, shaman casts from level 2', () => {
+  const monk = {
+    type: 'class',
+    key: 'monk',
+    spellcasting: { type: 'pact', ability: 'constitution', startLevel: 1 },
+  };
+
+  const shaman = {
+    type: 'class',
+    key: 'shaman',
+    spellcasting: { type: 'pact', ability: 'wisdom', startLevel: 1 },
+  };
+
+  const warlock = { ...shaman, key: 'warlock' };
+
+  assert.equal(fixCompendiumRecord(monk).spellcasting, null);
+  assert.equal(fixCompendiumRecord(shaman).spellcasting.startLevel, 2);
+  assert.equal(fixCompendiumRecord(warlock), warlock);
+});
+
+it('pact subclasses become casters, already marked ones stay', () => {
+  const marked = { key: 'wu_jen', spellcasting: { type: 'third' } };
+  const other = { key: 'open_hand' };
+
+  const fixed = fixCompendiumRecord({
+    type: 'class',
+    key: 'blood_hunter',
+    subclasses: [{ key: 'profane_soul' }, marked, other],
+  });
+
+  assert.deepEqual(fixed.subclasses[0].spellcasting, {
+    type: 'pact',
+    ability: 'wisdom',
+    startLevel: 3,
+  });
+
+  assert.equal(fixed.subclasses[1], marked);
+  assert.equal(fixed.subclasses[2], other);
+});
+
 it('dexterity is removed from the creature initiative bonus', () => {
   for (const [dexterity, bonus] of [
     [14, 2],

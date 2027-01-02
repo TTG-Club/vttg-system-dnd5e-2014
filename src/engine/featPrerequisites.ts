@@ -20,7 +20,7 @@ import type {
   FeatPrerequisiteRef,
 } from './featTypes.js';
 
-import { getTotalLevel } from './classTypes.js';
+import { getClassesSpellcastingAbility, getTotalLevel } from './classTypes.js';
 import { ABILITY_LABELS } from './consts.js';
 
 /** Итог проверки требований черты. */
@@ -182,7 +182,7 @@ function hasClassFeature(
 
   return (
     requirement === 'spellcasting'
-    && (actor.system.classes ?? []).some((entry) => entry.spellcastingAbility)
+    && getClassesSpellcastingAbility(actor.system.classes) !== undefined
   );
 }
 

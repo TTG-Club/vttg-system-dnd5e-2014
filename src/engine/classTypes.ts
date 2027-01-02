@@ -833,6 +833,95 @@ export function getHalfCasterStartLevel(
   );
 }
 
+/** С какого уровня колдуют подклассы с магией договора */
+const PACT_SUBCLASS_START_LEVEL = 3;
+
+/**
+ * Подклассы с магией договора у незаклинательных классов и их заклинательная
+ * характеристика: «Путь Ву Джен», «Орден осквернённых душ», «Старожил».
+ * Компендиум прежних версий не говорил, что они колдуют, и у сохранённых с ним
+ * листов записи класса об этом не знают.
+ */
+const PACT_SUBCLASS_ABILITIES: ReadonlyMap<string, AbilityType> = new Map([
+  ['wu_jen', 'wisdom'],
+  ['profane_soul', 'wisdom'],
+  ['old_timer', 'wisdom'],
+]);
+
+/** Поля записи класса, по которым видно, как он колдует */
+type ClassEntryCasting = Pick<
+  ActorClassEntry,
+  'classKey' | 'level' | 'subclassKey' | 'spellcastingAbility' | 'casterType'
+>;
+
+/**
+ * Записан ли монах заклинателем по ошибке: компендиум прежних версий давал ему
+ * магию договора от Телосложения, и она осталась на сохранённых листах.
+ *
+ * @param entry - запись класса на листе
+ * @returns true — магии у класса нет
+ */
+function isMistakenMonkCaster(entry: ClassEntryCasting): boolean {
+  return (
+    entry.classKey === 'monk'
+    && entry.casterType === 'pact'
+    && entry.spellcastingAbility === 'constitution'
+  );
+}
+
+/**
+ * Характеристика подкласса с магией договора, о которой запись листа не знает.
+ *
+ * @param entry - запись класса на листе
+ * @returns характеристика; undefined — подкласс не из таких либо ещё не колдует
+ */
+function getPactSubclassAbility(
+  entry: ClassEntryCasting,
+): AbilityType | undefined {
+  return entry.subclassKey && entry.level >= PACT_SUBCLASS_START_LEVEL
+    ? PACT_SUBCLASS_ABILITIES.get(entry.subclassKey)
+    : undefined;
+}
+
+/**
+ * Тип заклинателя записи класса с поправкой на ошибки прежних компендиумов.
+ *
+ * @param entry - запись класса на листе
+ * @returns тип заклинателя; undefined — класс не колдует
+ */
+export function getEntryCasterType(
+  entry: ClassEntryCasting,
+): CasterType | undefined {
+  if (isMistakenMonkCaster(entry)) {
+    return undefined;
+  }
+
+  return entry.casterType ?? (getPactSubclassAbility(entry) && 'pact');
+}
+
+/**
+ * Заклинательная характеристика листа по классам — у первого колдующего, с
+ * поправкой на ошибки прежних компендиумов.
+ *
+ * @param classes - классы листа
+ * @returns характеристика; undefined — колдующих классов нет
+ */
+export function getClassesSpellcastingAbility(
+  classes: readonly ClassEntryCasting[] | undefined,
+): AbilityType | undefined {
+  for (const entry of classes ?? []) {
+    const ability = isMistakenMonkCaster(entry)
+      ? undefined
+      : (entry.spellcastingAbility ?? getPactSubclassAbility(entry));
+
+    if (ability) {
+      return ability;
+    }
+  }
+
+  return undefined;
+}
+
 /**
  * Опознаёт ASI по ключу умения — запасной вариант для записей без флага
  * {@link ClassFeature.abilityImprovement}: старые паки компендиума и классы,

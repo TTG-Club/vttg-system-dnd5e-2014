@@ -38,7 +38,7 @@ import type {
 import { generateId } from '@vtt/shared';
 
 import { withActivationDefaults } from './activeEffectTypes.js';
-import { getTotalLevel } from './classTypes.js';
+import { getClassesSpellcastingAbility, getTotalLevel } from './classTypes.js';
 import { ABILITY_OPTIONS, isAbilityType } from './consts.js';
 import {
   COUNTER_COUNT_MIN,
@@ -1259,12 +1259,9 @@ function featSpellcastingModifier(
   actor: DnDActor,
   context: FormulaContext,
 ): number | undefined {
-  const casterClass = (actor.system.classes ?? []).find(
-    (entry) => entry.spellcastingAbility,
-  );
-
   const ability =
-    resolveFeatSpellcastingAbility(feat) ?? casterClass?.spellcastingAbility;
+    resolveFeatSpellcastingAbility(feat)
+    ?? getClassesSpellcastingAbility(actor.system.classes);
 
   if (!ability) {
     return undefined;
