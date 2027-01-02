@@ -16,7 +16,11 @@ import {
   getActorAbilityModifiers,
   getActorProficiencyBonus,
 } from './calculations.js';
-import { getCustomBonusLevels, getHalfCasterStartLevel } from './classTypes.js';
+import {
+  getCustomBonusLevels,
+  getEntryCasterType,
+  getHalfCasterStartLevel,
+} from './classTypes.js';
 import {
   getCustomBonusesValue,
   parseCustomBonuses,
@@ -173,8 +177,14 @@ const FIRST_LEVEL_HALF_CASTER_SLOTS: SpellSlotArray = [
 
 // ── Пакт (Колдун) ──
 
+/** Ячейки договора на одном уровне: сколько их и какого они круга */
+interface PactSlotRow {
+  count: number;
+  level: number;
+}
+
 /** Таблица ячеек для колдуна: уровень → [количество, круг] */
-export const PACT_SLOTS: Record<number, { count: number; level: number }> = {
+export const PACT_SLOTS: Record<number, PactSlotRow> = {
   1: { count: 1, level: 1 },
   2: { count: 2, level: 1 },
   3: { count: 2, level: 2 },
@@ -196,6 +206,49 @@ export const PACT_SLOTS: Record<number, { count: number; level: number }> = {
   19: { count: 4, level: 5 },
   20: { count: 4, level: 5 },
 };
+
+/** Ступень роста ячеек договора: с какого уровня класса действует строка */
+type PactSlotStep = PactSlotRow & { from: number };
+
+/**
+ * Рост ячеек договора у подклассов, которые колдуют слабее колдуна. Ключ —
+ * подкласс; между ступенями действует последняя достигнутая.
+ */
+const SUBCLASS_PACT_SLOTS: ReadonlyMap<string, readonly PactSlotStep[]> =
+  new Map<string, readonly PactSlotStep[]>([
+    [
+      'wu_jen',
+      [
+        { from: 3, count: 1, level: 1 },
+        { from: 4, count: 2, level: 1 },
+        { from: 7, count: 2, level: 2 },
+        { from: 13, count: 2, level: 3 },
+        { from: 19, count: 2, level: 4 },
+      ],
+    ],
+    [
+      'profane_soul',
+      [
+        { from: 3, count: 1, level: 1 },
+        { from: 5, count: 2, level: 1 },
+        { from: 7, count: 2, level: 2 },
+        { from: 11, count: 2, level: 3 },
+        { from: 16, count: 2, level: 4 },
+      ],
+    ],
+    [
+      'old_timer',
+      [
+        { from: 3, count: 1, level: 1 },
+        { from: 4, count: 2, level: 1 },
+        { from: 7, count: 2, level: 2 },
+      ],
+    ],
+  ]);
+
+/** Шаман колдует со 2 уровня, дальше его ячейки растут как у колдуна */
+const SHAMAN_CLASS_KEY = 'shaman';
+const SHAMAN_START_LEVEL = 2;
 
 /** Пустой массив ячеек (нет заклинаний) */
 const EMPTY_SLOTS: SpellSlotArray = [0, 0, 0, 0, 0, 0, 0, 0, 0];
@@ -404,8 +457,10 @@ export function buildCasterTypeMap(
   const casterTypeMap = new Map<string, CasterType>();
 
   for (const entry of classes) {
-    if (entry.casterType) {
-      casterTypeMap.set(entry.classKey, entry.casterType);
+    const casterType = getEntryCasterType(entry);
+
+    if (casterType) {
+      casterTypeMap.set(entry.classKey, casterType);
     }
   }
 
@@ -573,10 +628,7 @@ export function getMaxSpellSlotLevel(
     }
   });
 
-  const pactClass = classes.find((entry) => entry.casterType === 'pact');
-  const pactInfo = pactClass ? PACT_SLOTS[pactClass.level] : undefined;
-
-  return pactInfo && pactInfo.level > maxLevel ? pactInfo.level : maxLevel;
+  return Math.max(maxLevel, getPactSlotInfo(classes).level);
 }
 
 /**
@@ -603,23 +655,16 @@ export function getAvailableSpellLevels(
   const availableLevels = new Set<number>();
 
   // 1. Проверяем Pact Slots
-  const pactClass = (actor.system?.classes ?? []).find(
-    (entry) => entry.casterType === 'pact',
-  );
+  const pactInfo = getPactSlotInfo(actor.system?.classes ?? []);
 
-  if (pactClass) {
-    const pactInfo = PACT_SLOTS[pactClass.level];
+  if (pactInfo.max > 0) {
+    hasAnyMaxSlots = true;
 
-    if (pactInfo) {
-      hasAnyMaxSlots = true;
-
-      if (pactInfo.level >= minLevel) {
-        const pactUsed = actor.system?.pactSlotsUsed ?? 0;
-
-        if (pactUsed < pactInfo.count) {
-          availableLevels.add(pactInfo.level);
-        }
-      }
+    if (
+      pactInfo.level >= minLevel
+      && (actor.system?.pactSlotsUsed ?? 0) < pactInfo.max
+    ) {
+      availableLevels.add(pactInfo.level);
     }
   }
 
@@ -660,29 +705,54 @@ export function getAvailableSpellLevels(
 }
 
 /**
- * Возвращает информацию о Pact-слотах для актора (Warlock).
+ * Ячейки договора одной записи класса: у подкласса со своим ростом — по нему,
+ * у остальных — по таблице колдуна.
  *
- * Использует таблицу PACT_SLOTS для определения уровня и количества ячеек.
+ * @param entry - запись класса на листе
+ * @returns ячейки; undefined — магии договора у класса нет либо ещё рано
+ */
+function getEntryPactSlots(entry: ActorClassEntry): PactSlotRow | undefined {
+  if (getEntryCasterType(entry) !== 'pact') {
+    return undefined;
+  }
+
+  const steps = entry.subclassKey
+    ? SUBCLASS_PACT_SLOTS.get(entry.subclassKey)
+    : undefined;
+
+  if (steps) {
+    return steps.findLast((step) => step.from <= entry.level);
+  }
+
+  const startLevel =
+    entry.classKey === SHAMAN_CLASS_KEY
+      ? SHAMAN_START_LEVEL
+      : (entry.spellcastingStartLevel ?? 1);
+
+  return entry.level >= startLevel ? PACT_SLOTS[entry.level] : undefined;
+}
+
+/**
+ * Возвращает информацию о Pact-слотах для актора: колдун, шаман и подклассы с
+ * магией договора. Счётчик потраченных на листе один, поэтому из нескольких
+ * таких классов берётся первый.
  *
  * @param classes - массив классов актора
  * @returns объект с максимальным количеством и уровнем Pact-слотов
  */
-export function getPactSlotInfo(
-  classes: ReadonlyArray<{ casterType?: string; level: number }>,
-): { max: number; level: number } {
-  const pactClass = classes.find((entry) => entry.casterType === 'pact');
+export function getPactSlotInfo(classes: readonly ActorClassEntry[]): {
+  max: number;
+  level: number;
+} {
+  for (const entry of classes) {
+    const slots = getEntryPactSlots(entry);
 
-  if (!pactClass) {
-    return { max: 0, level: 0 };
+    if (slots) {
+      return { max: slots.count, level: slots.level };
+    }
   }
 
-  const pactInfo = PACT_SLOTS[pactClass.level];
-
-  if (!pactInfo) {
-    return { max: 0, level: 0 };
-  }
-
-  return { max: pactInfo.count, level: pactInfo.level };
+  return { max: 0, level: 0 };
 }
 
 /** Сколько кругов ячеек у персонажа: счётчик потраченных — по одному на круг */

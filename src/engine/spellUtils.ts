@@ -42,7 +42,10 @@ import {
   getCreatureProficiencyBonus,
   getWeaponDamageParts,
 } from './calculations.js';
-import { getCustomBonusLevels } from './classTypes.js';
+import {
+  getClassesSpellcastingAbility,
+  getCustomBonusLevels,
+} from './classTypes.js';
 import { getConditionEntry } from './conditionTemplates.js';
 import {
   CREATURE_TYPE_LABELS,
@@ -252,13 +255,7 @@ export function findSpellcastingAbility(
   }
 
   if (isActorEntity(actor)) {
-    const casterClass = actor.system.classes?.find(
-      (entry) => entry.spellcastingAbility != null,
-    );
-
-    if (casterClass?.spellcastingAbility) {
-      return casterClass.spellcastingAbility;
-    }
+    return getClassesSpellcastingAbility(actor.system.classes) ?? null;
   }
 
   return null;

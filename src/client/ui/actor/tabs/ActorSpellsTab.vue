@@ -40,8 +40,10 @@
     damagePartIsHealing,
     findSpellCastBlock,
     findSubclassDefinition,
+    getClassesSpellcastingAbility,
     getClassPreparedValue,
     getCustomBonusLevels,
+    getEntryCasterType,
     getPactSlotInfo,
     getPreparedLimitBreakdown,
     getSpellAttackBreakdown,
@@ -182,11 +184,7 @@
       return props.actor.system.spellcastingAbility;
     }
 
-    const casterClass = props.actor.system?.classes?.find(
-      (entry) => entry.spellcastingAbility != null,
-    );
-
-    return casterClass?.spellcastingAbility ?? null;
+    return getClassesSpellcastingAbility(props.actor.system?.classes) ?? null;
   });
 
   /** Настройка заклинательства листа; поля нет у листов старых миров */
@@ -581,9 +579,9 @@
    */
   const isSpellcaster = computed(
     () =>
-      (props.actor.system?.classes ?? []).some(
-        (entry) =>
-          entry.spellcastingAbility != null || entry.casterType != null,
+      getClassesSpellcastingAbility(props.actor.system?.classes) != null
+      || (props.actor.system?.classes ?? []).some(
+        (entry) => getEntryCasterType(entry) != null,
       )
       || props.actor.system?.spellcastingAbility != null
       || (props.actor.spells?.length ?? 0) > 0,

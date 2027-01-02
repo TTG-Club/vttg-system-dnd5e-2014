@@ -26,6 +26,7 @@
   import { Z_INDEX } from '@/shared_ui/consts';
   import {
     ABILITY_OPTIONS,
+    getClassesSpellcastingAbility,
     getCustomBonusLevels,
     getSpellAttackBreakdown,
     getSpellSaveDCBreakdown,
@@ -140,13 +141,9 @@
   }
 
   /** Характеристика из первого заклинательного класса (режим «по классу») */
-  const classAbility = computed<AbilityType | null>(() => {
-    const casterClass = actorRef.value.system?.classes?.find(
-      (entry) => entry.spellcastingAbility != null,
-    );
-
-    return casterClass?.spellcastingAbility ?? null;
-  });
+  const classAbility = computed<AbilityType | null>(
+    () => getClassesSpellcastingAbility(actorRef.value.system?.classes) ?? null,
+  );
 
   /**
    * Подсказка «характеристику задаёт класс»: «Определяется по классу: ХАР.».

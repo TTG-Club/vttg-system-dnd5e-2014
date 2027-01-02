@@ -10,6 +10,10 @@
  * - `initiativeBonus` существа: сайт пишет туда модификатор Ловкости, а в
  *   системе это добавка СВЕРХ Ловкости.
  *
+ * У классов сайт ошибается в магии: монах записан заклинателем договора, шаман
+ * колдует с 1 уровня вместо 2, а подклассы с ячейками договора заклинателями не
+ * названы.
+ *
  * Урон атак существ, который сайт не разобрал, читает из описаний
  * `creatureAttackDamage.mjs`.
  */
@@ -55,6 +59,61 @@ function removeDexterityFromInitiative(record) {
   return { ...record, system: { ...system, initiativeBonus: 0 } };
 }
 
+/** Подклассы с магией договора; их ячейки считает `spellSlotTable.ts` */
+const PACT_SUBCLASS_KEYS = new Set(['wu_jen', 'profane_soul', 'old_timer']);
+
+/** Магия этих подклассов: ячейки договора от Мудрости с 3 уровня */
+const PACT_SUBCLASS_SPELLCASTING = {
+  type: 'pact',
+  ability: 'wisdom',
+  startLevel: 3,
+};
+
+/** С какого уровня колдует шаман: на 1 в его таблице прочерки */
+const SHAMAN_START_LEVEL = 2;
+
+/**
+ * Исправляет магию класса. Каждая правка трогает только известную ошибку: если
+ * сайт её исправит, запись останется как есть.
+ *
+ * @param record - запись класса
+ * @returns запись с верной магией либо та же запись
+ */
+function fixClassSpellcasting(record) {
+  const { key, spellcasting, subclasses } = record;
+
+  if (
+    key === 'monk'
+    && spellcasting?.type === 'pact'
+    && spellcasting.ability === 'constitution'
+  ) {
+    return { ...record, spellcasting: null };
+  }
+
+  if (key === 'shaman' && spellcasting?.startLevel === 1) {
+    return {
+      ...record,
+      spellcasting: { ...spellcasting, startLevel: SHAMAN_START_LEVEL },
+    };
+  }
+
+  const isUnmarked = (subclass) =>
+    PACT_SUBCLASS_KEYS.has(subclass.key) && !subclass.spellcasting;
+
+  if (!subclasses?.some(isUnmarked)) {
+    return record;
+  }
+
+  return {
+    ...record,
+    subclasses: subclasses.map((subclass) =>
+      isUnmarked(subclass)
+        ? { ...subclass, spellcasting: { ...PACT_SUBCLASS_SPELLCASTING } }
+        : subclass,
+    ),
+  };
+}
+
 /**
  * Приводит запись сайта к тому, как её читает система. Исходная запись не
  * меняется.
@@ -64,6 +123,8 @@ function removeDexterityFromInitiative(record) {
  */
 export function fixCompendiumRecord(record) {
   switch (record.type) {
+    case 'class':
+      return fixClassSpellcasting(record);
     case 'species':
       return markFullAbilityIncreases(record);
     case 'creature':

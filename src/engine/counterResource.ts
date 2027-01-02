@@ -25,6 +25,7 @@ import type { AbilityType, ActorCounterState } from './types.js';
 
 import { z } from 'zod';
 
+import { getClassesSpellcastingAbility } from './classTypes.js';
 import { isAbilityType } from './consts.js';
 import { counterIdentity } from './counterIds.js';
 import { resolveActorStats } from './effectPipeline.js';
@@ -353,9 +354,7 @@ export function counterAbilityModifierFormula(ability: AbilityType): string {
  * @param actor - лист персонажа
  */
 export function buildCounterFormulaContext(actor: DnDActor): FormulaContext {
-  const ability = (actor.system.classes ?? []).find(
-    (entry) => entry.spellcastingAbility,
-  )?.spellcastingAbility;
+  const ability = getClassesSpellcastingAbility(actor.system.classes);
 
   const stats = resolveActorStats(actor);
 
